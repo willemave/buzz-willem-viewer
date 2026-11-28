@@ -59,6 +59,9 @@ export function createDiffPanel(React, deps) {
     const [refreshTick, setRefreshTick] = React.useState(0);
 
     const [files, setFiles] = React.useState([]);
+    // Tracks the exact approved canonical repo that produced `files` so patch loading
+    // never runs with a stale file list against a newly selected unapproved repo.
+    const [approvedListRepo, setApprovedListRepo] = React.useState("");
     const [compareLabel, setCompareLabel] = React.useState("");
     const [activeFile, setActiveFile] = React.useState(parsed?.file || "");
     const [loadingFiles, setLoadingFiles] = React.useState(true);
@@ -198,6 +201,8 @@ export function createDiffPanel(React, deps) {
       setLoadingFiles(true);
       setListError(null);
       setPendingApproval(null);
+      setApprovedListRepo("");
+      setFiles([]);
 
       (async () => {
         if (isChatDiff) {
@@ -279,6 +284,7 @@ export function createDiffPanel(React, deps) {
           filterFiles,
         });
         if (cancelled) return;
+        setApprovedListRepo(repoCheck.canonical);
         setFiles(result.files);
         setCompareLabel(result.label);
         setActiveFile((prev) => {
@@ -323,9 +329,9 @@ export function createDiffPanel(React, deps) {
     );
     const currentFile = files[currentIndex];
 
-    // Load active file's patch.
+    // Load active file's patch — strictly bound to the approved repo that produced `files`.
     React.useEffect(() => {
-      if (!currentFile || pendingApproval) {
+      if (!currentFile || pendingApproval || loadingFiles) {
         setPatchText("");
         setPatchBinary(false);
         setPatchTruncated(false);
@@ -340,13 +346,13 @@ export function createDiffPanel(React, deps) {
         setPatchLoading(false);
         return;
       }
-      if (!git || !selectedRepo) return;
+      if (!git || !approvedListRepo) return;
 
       let cancelled = false;
       setPatchLoading(true);
       setPatchError(null);
       setPatchTruncated(false);
-      loadFilePatch(git, ctx.host, selectedRepo, currentFile, {
+      loadFilePatch(git, ctx.host, approvedListRepo, currentFile, {
         mode,
         base: baseRef || undefined,
         head: headRef || "HEAD",
@@ -369,7 +375,7 @@ export function createDiffPanel(React, deps) {
       return () => {
         cancelled = true;
       };
-    }, [currentFile, pendingApproval, isChatDiff, isDiffFile, selectedRepo, mode, baseRef, headRef, refreshTick]);
+    }, [currentFile, pendingApproval, loadingFiles, isChatDiff, isDiffFile, approvedListRepo, mode, baseRef, headRef, refreshTick]);
 
     const totals = React.useMemo(() => {
       let add = 0;
@@ -658,14 +664,17 @@ export function createDiffPanel(React, deps) {
             },
             "Split",
           ),
-          !isChatDiff && !isDiffFile && selectedRepo && currentFile && currentFile.status !== "deleted" && open
+          !isChatDiff && !isDiffFile && approvedListRepo && currentFile && currentFile.status !== "deleted" && open
             ? h(
                 "button",
                 {
                   type: "button",
                   className: "bwv-btn",
-                  onClick: () =>
-                    open(buildFileTarget({ path: currentFile.path, root: selectedRepo })),
+                  onClick: () => {
+                    const ref = opaqueRepoId(approvedListRepo);
+                    repoRegistry.remember(ref, approvedListRepo);
+                    open(buildFileTarget({ path: currentFile.path, ref }));
+                  },
                 },
                 "Open file",
               )

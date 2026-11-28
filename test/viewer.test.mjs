@@ -390,14 +390,6 @@ test("composer-bridge: strictly enforces session scope and thread isolation, str
     },
     focus: () => calls.push(["focus-thread-1"]),
   });
-  bridge.register("scope-a", "chan-1", "root-2", {
-    disabled: false,
-    insertText: (text) => {
-      calls.push(["thread-2", text]);
-      return true;
-    },
-    focus: () => calls.push(["focus-thread-2"]),
-  });
 
   const block = formatCommentBlock({
     kind: "browser",
@@ -432,16 +424,31 @@ test("composer-bridge: strictly enforces session scope and thread isolation, str
   assert.equal(exact.destination, "thread");
   assert.equal(calls[0][0], "thread-1");
 
-  // Once root-1 closes while root-2 is still open, root-1 MUST NOT drop into the channel composer.
+  // Closing the ONLY thread composer MUST NOT fall back into the channel composer.
   offThread1();
-  const closedThread = await bridge.deliver({
+  const closedOnlyThread = await bridge.deliver({
     scope: "scope-a",
     channelId: "chan-1",
     threadRootId: "root-1",
     text: block,
     host: { writeClipboardText: async (t) => (copied = t) },
   });
-  assert.equal(closedThread.mode, "clipboard");
+  assert.equal(closedOnlyThread.mode, "clipboard");
+
+  // Top-level message link (never mounted as a thread, no thread composers open) reaches channel draft.
+  const topLevel = await bridge.deliver({
+    scope: "scope-a",
+    channelId: "chan-1",
+    threadRootId: "top-level-msg-id",
+    text: block,
+  });
+  assert.equal(topLevel.mode, "composer");
+  assert.equal(topLevel.destination, "channel");
+
+  // File target with opaque ref never leaks absolute paths.
+  const fileUrl = buildFileTarget({ path: "src/app.ts", ref: opaqueRepoId("/Users/willem/repo"), line: 10 });
+  assert.ok(!fileUrl.includes("/Users/willem"));
+  assert.equal(parseViewerTarget(fileUrl).ref, opaqueRepoId("/Users/willem/repo"));
 
   // Different scope never matches scope-a.
   const wrongScope = await bridge.deliver({

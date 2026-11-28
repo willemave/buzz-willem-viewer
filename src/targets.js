@@ -334,10 +334,11 @@ export function opaqueRepoId(canonicalDir) {
   return `wt_${hex.slice(0, 12)}`;
 }
 
-export function buildFileTarget({ path, root, line, endLine } = {}) {
+export function buildFileTarget({ path, ref, root, line, endLine } = {}) {
   const params = new URLSearchParams();
   if (path) params.set("path", path);
-  if (root) params.set("root", root);
+  if (ref) params.set("ref", ref);
+  else if (root) params.set("root", root);
   if (line) params.set("line", String(line));
   if (endLine) params.set("endLine", String(endLine));
   return `${FILE_PREFIX}?${params.toString()}`;
@@ -403,6 +404,7 @@ export function parseViewerTarget(raw, { allowWeb = true, allowLocal = true } = 
       return {
         kind: fileKind === "diff" ? "diff-file" : "file",
         path: anchor.path,
+        ref: q.get("ref") || undefined,
         root: q.get("root") || undefined,
         fileKind,
         line: Number.isFinite(lineParam) && lineParam > 0 ? lineParam : anchor.line,

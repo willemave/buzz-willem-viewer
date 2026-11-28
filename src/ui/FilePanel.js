@@ -12,6 +12,7 @@ import {
   isBrowsableWebUrl,
   isPathInsideRoot,
   mimeForPath,
+  opaqueRepoId,
   resolveInsideRoot,
 } from "../targets.js";
 
@@ -118,18 +119,19 @@ export function createFilePanel(React, deps) {
   const JsonNode = createJsonTree(React);
 
   return function FilePanel({ parsed, context, channelContext, activeScope, open }) {
-    const { ctx, git, settingsStore, composerBridge } = deps;
+    const { ctx, git, settingsStore, composerBridge, repoRegistry } = deps;
     const settings = React.useSyncExternalStore(
       settingsStore.subscribe,
       settingsStore.snapshot,
       settingsStore.snapshot,
     );
     const themeType = useColorMode(React);
+    const initialRoot = (parsed.ref && repoRegistry.lookup(parsed.ref)) || parsed.root || "";
 
     const panelRef = React.useRef(null);
     const [roots, setRoots] = React.useState([]);
     const [rootsLoaded, setRootsLoaded] = React.useState(false);
-    const [selectedRoot, setSelectedRoot] = React.useState(parsed.root || "");
+    const [selectedRoot, setSelectedRoot] = React.useState(initialRoot);
     const [resolvedPath, setResolvedPath] = React.useState("");
     const [pendingApproval, setPendingApproval] = React.useState(null);
     const [bytes, setBytes] = React.useState(null);
@@ -172,7 +174,7 @@ export function createFilePanel(React, deps) {
           candidates.push({ dir: canonical, label: label || baseName(canonical) });
         };
 
-        if (parsed.root) await add(parsed.root, baseName(parsed.root));
+        if (initialRoot) await add(initialRoot, baseName(initialRoot));
         const approved = await canonicalizeRoots(ctx.host, [
           ...(settings.approvedRoots || []),
           ...(settings.extraRoots || []),
@@ -300,9 +302,11 @@ export function createFilePanel(React, deps) {
         const root = selectedRoot || baseDir;
         const safePath = baseDir ? resolveInsideRoot(root, `${baseDir}/${href}`) : resolveInsideRoot(root, href);
         if (!safePath) return false;
-        return open(buildFileTarget({ path: safePath, root: selectedRoot || undefined }));
+        const ref = selectedRoot ? opaqueRepoId(selectedRoot) : undefined;
+        if (ref && selectedRoot) repoRegistry.remember(ref, selectedRoot);
+        return open(buildFileTarget({ path: safePath, ref }));
       },
-      [open, resolvedPath, parsed.path, selectedRoot],
+      [open, resolvedPath, parsed.path, selectedRoot, repoRegistry],
     );
 
     const renderCodeView = () =>
@@ -557,6 +561,18 @@ export function createFilePanel(React, deps) {
     const canToggleRaw =
       fileKind === "markdown" || fileKind === "html" || fileKind === "json" || fileKind === "csv";
 
+    const commentTargetUrl = React.useMemo(() => {
+      if (isAbs) return "";
+      const ref = selectedRoot ? opaqueRepoId(selectedRoot) : undefined;
+      if (ref && selectedRoot) repoRegistry.remember(ref, selectedRoot);
+      return buildFileTarget({
+        path: parsed.path,
+        ref,
+        line: parsed.line,
+        endLine: parsed.endLine,
+      });
+    }, [isAbs, selectedRoot, parsed.path, parsed.line, parsed.endLine, repoRegistry]);
+
     return h(
       "div",
       { ref: panelRef, className: "bwv-panel" },
@@ -602,13 +618,8 @@ export function createFilePanel(React, deps) {
       h(CommentStrip, {
         kind: "file",
         title: baseName(parsed.path),
-        url: buildFileTarget({
-          path: parsed.path,
-          root: selectedRoot || undefined,
-          line: parsed.line,
-          endLine: parsed.endLine,
-        }),
-        filePath: parsed.path,
+        url: commentTargetUrl,
+        filePath: isAbs ? baseName(parsed.path) : parsed.path,
         lineRange: commentCtx.lineRange,
         initialQuote: commentCtx.quote,
         openSignal: commentCtx.signal,

@@ -3,6 +3,9 @@ import { stripUrlCredentials } from "./targets.js";
 /** Tracks mounted conversation composers strictly scoped by (scope, channelId, threadRootId). */
 export function createComposerBridge() {
   const handles = new Map();
+  // Remembers every thread key that has mounted so closing the only thread composer
+  // never redirects its comments to the parent channel composer.
+  const knownThreads = new Set();
   const listeners = new Set();
 
   const keyFor = (scope, channelId, threadRootId) =>
@@ -14,6 +17,7 @@ export function createComposerBridge() {
   function register(scope, channelId, threadRootId, handle) {
     const key = keyFor(scope, channelId, threadRootId);
     handles.set(key, handle);
+    if (scope && channelId && threadRootId) knownThreads.add(key);
     notify();
     return () => {
       if (handles.get(key) === handle) {
@@ -24,30 +28,26 @@ export function createComposerBridge() {
   }
 
   /**
-   * Resolves a mounted composer ONLY within the verified session scope.
-   * Never crosses session scopes, and never silently reroutes a closed thread
-   * into the channel composer when another thread is open or when a thread
-   * composer is explicitly expected.
+   * Resolves a mounted composer strictly within the verified session scope.
+   * Never crosses session scopes, and never reroutes a closed thread to the channel composer.
    */
   function resolve(scope, channelId, threadRootId) {
     if (!scope || !channelId) return undefined;
     if (threadRootId) {
-      const exact = handles.get(keyFor(scope, channelId, threadRootId));
+      const exactKey = keyFor(scope, channelId, threadRootId);
+      const exact = handles.get(exactKey);
       if (exact && !exact.disabled) return { handle: exact, destination: "thread" };
-      // Only allow channel fallback when no thread composers are active in this channel
-      // (covers continuous personal chats where top-level messages carry rootId = row.id).
+      // If this thread was ever mounted as a real thread, never fall back to the channel composer.
+      if (knownThreads.has(exactKey)) return undefined;
+      // Top-level links in continuous personal chats carry rootId = row.id without a thread composer.
       const prefix = `${scope}::${channelId}::`;
-      let hasAnyThread = false;
       for (const [key, candidate] of handles.entries()) {
         if (!candidate.disabled && key.startsWith(prefix) && key !== prefix) {
-          hasAnyThread = true;
-          break;
+          return undefined;
         }
       }
-      if (!hasAnyThread) {
-        const channelTop = handles.get(prefix);
-        if (channelTop && !channelTop.disabled) return { handle: channelTop, destination: "channel" };
-      }
+      const channelTop = handles.get(prefix);
+      if (channelTop && !channelTop.disabled) return { handle: channelTop, destination: "channel" };
       return undefined;
     }
     const channelTop = handles.get(keyFor(scope, channelId, ""));
