@@ -1,0 +1,474 @@
+import { baseName, normalizePosixPath } from "./targets.js";
+
+export const MAX_PATCH_BYTES = 250_000;
+export const MAX_LIST_BYTES = 8 * 1024 * 1024;
+export const DEFAULT_TIMEOUT_MS = 20_000;
+
+const SAFE_GIT_FLAGS = [
+  "--no-pager",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.quotepath=false",
+];
+
+const STATUS_MAP = {
+  A: "added",
+  D: "deleted",
+  R: "renamed",
+  C: "copied",
+  M: "modified",
+  T: "modified",
+  U: "modified",
+};
+
+/** Safe git runner wrapping ctx.host.spawn("git", ...) with output & timeout caps. */
+export function createGitRunner(spawn) {
+  return async function git(args, { limit = 2 * 1024 * 1024, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+    const out = [];
+    const err = [];
+    let size = 0;
+    let stopped = null;
+    let childRef = null;
+
+    const stop = (reason) => {
+      if (!stopped) stopped = reason;
+      if (childRef) childRef.kill().catch(() => {});
+    };
+
+    const child = await spawn("git", {
+      args: [...SAFE_GIT_FLAGS, ...args],
+      cwd: "~",
+      env: {
+        GIT_OPTIONAL_LOCKS: "0",
+        GIT_TERMINAL_PROMPT: "0",
+        LC_ALL: "C",
+      },
+      onStdout(data) {
+        size += data.length;
+        if (size > limit) stop("big");
+        else out.push(data);
+      },
+      onStderr(data) {
+        if (err.length < 32) err.push(data);
+      },
+    });
+    childRef = child;
+    if (stopped) child.kill().catch(() => {});
+
+    const timer = setTimeout(() => stop("slow"), timeoutMs);
+    await child.end().catch(() => {});
+    let code;
+    try {
+      code = await child.exited;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (stopped === "big") throw new Error("Output exceeded viewer size limit.");
+    if (stopped === "slow") throw new Error("git command timed out.");
+    if (code !== 0) {
+      const msg = err.join("").trim().split("\n")[0];
+      throw new Error(msg || `git exited with code ${code}`);
+    }
+    return out.join("");
+  };
+}
+
+/** Converts `~/foo` to `foo` relative to `~` for `git -C`. */
+export function gitDirArg(folder) {
+  const m = /^~(?:[\\/](.*))?$/.exec(String(folder || "").trim());
+  return m ? m[1] || "." : String(folder || "").trim();
+}
+
+/** Extracts workspace folders from Buzz's managed workspace block or plain Markdown Canvas paths. */
+export function parseCanvasFolders(canvasMarkdown) {
+  if (!canvasMarkdown || typeof canvasMarkdown !== "string") return [];
+  const folders = [];
+  const seen = new Set();
+  const add = (raw) => {
+    const clean = String(raw || "").replace(/[),.;:]+$/, "").trim();
+    if (!clean || clean.includes("\0") || /(?:^|\/)\.\.(?:\/|$)/.test(clean)) return;
+    if (!/^(?:\/|~(?:\/|$))/.test(clean)) return;
+    const norm = normalizePosixPath(clean);
+    if (seen.has(norm)) return;
+    seen.add(norm);
+    if (folders.length < 20) folders.push(norm);
+  };
+
+  // Official Buzz workspace Canvas metadata header: <!-- buzz-session-workspace:v1 {"folders":[...]} -->
+  const metaMatch = /^<!--\s*buzz-session-workspace:v1\s+([\s\S]*?)\s*-->/.exec(canvasMarkdown.trimStart());
+  if (metaMatch) {
+    try {
+      const parsed = JSON.parse(metaMatch[1]);
+      if (Array.isArray(parsed?.folders)) {
+        for (const folder of parsed.folders) add(folder);
+      }
+    } catch {
+      // Malformed header JSON; fall back to Markdown line scan.
+    }
+  }
+
+  const lines = canvasMarkdown.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("<!--")) continue;
+    const candidates = [];
+    for (const m of line.matchAll(/`((?:\/|~\/)[^`\n]+)`/g)) candidates.push(m[1]);
+    const listMatch = /^(?:[-*+]|\d+\.)\s+((?:\/|~\/)\S+)/.exec(line);
+    if (listMatch) candidates.push(listMatch[1]);
+    if (/^(?:\/|~\/)\S+$/.test(line)) candidates.push(line);
+    for (const cand of candidates) add(cand);
+    if (folders.length >= 20) break;
+  }
+  return folders;
+}
+
+/** Parses `git worktree list --porcelain -z` into structured worktree entries. */
+export function parseWorktreePorcelainZ(output) {
+  if (!output) return [];
+  const tokens = output.split("\0");
+  const list = [];
+  let current = null;
+
+  const commit = () => {
+    if (!current || !current.dir || current.bare || current.prunable) return;
+    const name = baseName(current.dir);
+    const branch = current.branch || (current.detached ? `detached@${(current.head || "").slice(0, 7)}` : "");
+    list.push({
+      dir: current.dir,
+      head: current.head || "",
+      branch: current.branch || "",
+      detached: Boolean(current.detached),
+      isMain: list.length === 0,
+      name,
+      label: branch ? `${name} (${branch})` : name,
+    });
+  };
+
+  for (const token of tokens) {
+    if (token === "") {
+      commit();
+      current = null;
+      continue;
+    }
+    if (token.startsWith("worktree ")) {
+      commit();
+      current = { dir: token.slice("worktree ".length) };
+    } else if (!current) {
+      continue;
+    } else if (token.startsWith("HEAD ")) {
+      current.head = token.slice("HEAD ".length);
+    } else if (token.startsWith("branch refs/heads/")) {
+      current.branch = token.slice("branch refs/heads/".length);
+    } else if (token === "bare") {
+      current.bare = true;
+    } else if (token === "detached") {
+      current.detached = true;
+    } else if (token === "prunable" || token.startsWith("prunable ")) {
+      current.prunable = true;
+    }
+  }
+  commit();
+  return list;
+}
+
+/** Discovers all git worktrees reachable from the given workspace folders. */
+export async function discoverWorktrees(git, folders) {
+  const seenDirs = new Set();
+  const worktrees = [];
+
+  for (const folder of folders) {
+    if (!folder) continue;
+    try {
+      const top = (await git(["-C", gitDirArg(folder), "rev-parse", "--show-toplevel"])).trim();
+      if (!top) continue;
+      let entries = [];
+      try {
+        const raw = await git(["-C", top, "worktree", "list", "--porcelain", "-z"]);
+        entries = parseWorktreePorcelainZ(raw);
+      } catch {
+        const branch = (await git(["-C", top, "rev-parse", "--abbrev-ref", "HEAD"]).catch(() => "")).trim();
+        const name = baseName(top);
+        entries = [
+          {
+            dir: top,
+            head: "",
+            branch: branch === "HEAD" ? "" : branch,
+            detached: branch === "HEAD",
+            isMain: true,
+            name,
+            label: branch && branch !== "HEAD" ? `${name} (${branch})` : name,
+          },
+        ];
+      }
+      const repoName = baseName(entries[0]?.dir || top);
+      for (const entry of entries) {
+        if (seenDirs.has(entry.dir)) continue;
+        seenDirs.add(entry.dir);
+        worktrees.push({ ...entry, repoName });
+      }
+    } catch {
+      // Folder is not a git repo or is unreadable; skip cleanly.
+    }
+  }
+  return worktrees;
+}
+
+/** Resolves the repository's default base branch (origin/HEAD, main, master, or HEAD~1). */
+export async function resolveBaseRef(git, dir) {
+  const at = ["-C", dir];
+  try {
+    const sym = (await git([...at, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"])).trim();
+    if (sym) return sym;
+  } catch {
+    // Fall through to local branch probes.
+  }
+  for (const candidate of ["main", "master", "origin/main", "origin/master"]) {
+    try {
+      await git([...at, "rev-parse", "--verify", "-q", candidate]);
+      return candidate;
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return "HEAD~1";
+}
+
+export async function listRefs(git, dir) {
+  try {
+    const raw = await git([
+      "-C",
+      dir,
+      "for-each-ref",
+      "--sort=-committerdate",
+      "--format=%(refname:short)",
+      "refs/heads",
+      "refs/remotes",
+    ]);
+    return raw
+      .split("\n")
+      .map((s) => s.trim())
+      .filter((s) => s && !s.endsWith("/HEAD"))
+      .slice(0, 60);
+  } catch {
+    return [];
+  }
+}
+
+/** Parses NUL-delimited `--name-status -z` and `--numstat -z` outputs into ChangedFile[]. */
+export function parseGitChangedFiles(nameStatusZ, numstatZ) {
+  const nameTokens = nameStatusZ ? nameStatusZ.split("\0") : [];
+  const countTokens = numstatZ ? numstatZ.split("\0") : [];
+  const files = [];
+
+  for (let n = 0, c = 0; n < nameTokens.length - 1; c++) {
+    const rawStatus = nameTokens[n++] || "M";
+    const letter = rawStatus.charAt(0);
+    const isRename = letter === "R" || letter === "C";
+    const from = isRename ? nameTokens[n++] : undefined;
+    const path = nameTokens[n++] || "";
+    const countLine = countTokens[c] || "";
+    const [added = "0", deleted = "0", inlinePath = ""] = countLine.split("\t");
+    if (!inlinePath) {
+      // Rename/copy numstat emits `added\tdeleted\t\0from\0to\0`.
+      c += 2;
+    }
+    const binary = added === "-";
+    files.push({
+      path,
+      ...(from ? { from } : {}),
+      status: STATUS_MAP[letter] || "modified",
+      additions: binary ? 0 : Number(added) || 0,
+      deletions: binary ? 0 : Number(deleted) || 0,
+      binary,
+      untracked: false,
+    });
+  }
+  return files;
+}
+
+/** Lists changed files for a worktree under the selected comparison mode. */
+export async function listDiffFiles(git, dir, { mode = "working", base, head, filterFiles = [] } = {}) {
+  const at = ["-C", dir];
+  const baseArgs = ["--no-ext-diff", "--no-textconv", "--no-color", "-M", "-z"];
+  let diffArgs = [];
+  let includeUntracked = false;
+  let resolvedLabel = "";
+
+  if (mode === "staged") {
+    diffArgs = ["diff", "--cached", ...baseArgs];
+    resolvedLabel = "Staged changes";
+  } else if (mode === "unstaged") {
+    diffArgs = ["diff", ...baseArgs];
+    resolvedLabel = "Unstaged changes";
+  } else if (mode === "branch") {
+    const baseRef = base || (await resolveBaseRef(git, dir));
+    const headRef = head || "HEAD";
+    diffArgs = ["diff", ...baseArgs, `${baseRef}...${headRef}`];
+    resolvedLabel = `${baseRef}...${headRef}`;
+  } else if (mode === "range" && base) {
+    const headRef = head || "HEAD";
+    diffArgs = ["diff", ...baseArgs, `${base}..${headRef}`];
+    resolvedLabel = `${base}..${headRef}`;
+  } else {
+    // Working tree: all uncommitted changes (staged + unstaged + untracked).
+    includeUntracked = true;
+    const hasHead = await git([...at, "rev-parse", "--verify", "-q", "HEAD"]).then(
+      () => true,
+      () => false,
+    );
+    diffArgs = hasHead ? ["diff", ...baseArgs, "HEAD"] : ["diff", "--cached", ...baseArgs];
+    resolvedLabel = "Working tree";
+  }
+
+  const pathspec =
+    filterFiles.length > 0 ? ["--", ...filterFiles.map((f) => `:(top,literal)${f}`)] : [];
+
+  const [nameStatus, numstat] = await Promise.all([
+    git([...at, ...diffArgs, "--name-status", ...pathspec], { limit: MAX_LIST_BYTES }),
+    git([...at, ...diffArgs, "--numstat", ...pathspec], { limit: MAX_LIST_BYTES }),
+  ]);
+
+  const files = parseGitChangedFiles(nameStatus, numstat);
+
+  if (includeUntracked) {
+    try {
+      const untrackedRaw = await git(
+        [...at, "ls-files", "--others", "--exclude-standard", "-z", ...pathspec],
+        { limit: MAX_LIST_BYTES },
+      );
+      const existing = new Set(files.map((f) => f.path));
+      for (const path of untrackedRaw.split("\0").filter(Boolean)) {
+        if (existing.has(path)) continue;
+        files.push({
+          path,
+          status: "added",
+          additions: 0,
+          deletions: 0,
+          binary: false,
+          untracked: true,
+        });
+      }
+    } catch {
+      // Untracked scan failed; return tracked diff files cleanly.
+    }
+  }
+
+  return { files, label: resolvedLabel };
+}
+
+/** Builds a synthetic unified patch for an untracked file from its UTF-8 content. */
+export function buildUntrackedPatch(filePath, bytes) {
+  // Detect binary via NUL byte in first 8 KiB.
+  const sampleLen = Math.min(bytes.length, 8192);
+  for (let i = 0; i < sampleLen; i++) {
+    if (bytes[i] === 0) return null;
+  }
+  const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+  if (text.length > MAX_PATCH_BYTES) {
+    return { truncated: true, text: text.slice(0, MAX_PATCH_BYTES) };
+  }
+  const rawLines = text.replace(/\r\n/g, "\n").split("\n");
+  if (rawLines.length > 0 && rawLines.at(-1) === "") rawLines.pop();
+  const count = rawLines.length;
+  const body = rawLines.map((line) => `+${line}`).join("\n");
+  const patch = [
+    `diff --git a/${filePath} b/${filePath}`,
+    "new file mode 100644",
+    "--- /dev/null",
+    `+++ b/${filePath}`,
+    `@@ -0,0 +1,${count} @@`,
+    body,
+  ].join("\n");
+  return { truncated: false, patch, additions: count };
+}
+
+/** Loads a single file's unified patch for the given worktree & comparison mode. */
+export async function loadFilePatch(git, host, dir, file, { mode = "working", base, head } = {}) {
+  if (file.binary) return { binary: true, patch: "" };
+
+  if (file.untracked) {
+    if (host?.readFile) {
+      const bytes = await host.readFile(file.path, { cwd: dir });
+      const built = buildUntrackedPatch(file.path, bytes);
+      if (!built) return { binary: true, patch: "" };
+      if (built.truncated) return { truncated: true, patch: built.text };
+      return { binary: false, patch: built.patch };
+    }
+    return { binary: false, patch: "" };
+  }
+
+  const at = ["-C", dir];
+  const flags = [
+    "diff",
+    "--patch",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "-M",
+  ];
+
+  let refArgs = [];
+  if (mode === "staged") refArgs = ["--cached"];
+  else if (mode === "unstaged") refArgs = [];
+  else if (mode === "branch") {
+    const baseRef = base || (await resolveBaseRef(git, dir));
+    refArgs = [`${baseRef}...${head || "HEAD"}`];
+  } else if (mode === "range" && base) {
+    refArgs = [`${base}..${head || "HEAD"}`];
+  } else {
+    const hasHead = await git([...at, "rev-parse", "--verify", "-q", "HEAD"]).then(
+      () => true,
+      () => false,
+    );
+    refArgs = hasHead ? ["HEAD"] : ["--cached"];
+  }
+
+  const paths = [file.from, file.path]
+    .filter(Boolean)
+    .map((p) => `:(top,literal)${p}`);
+
+  const patch = await git([...at, ...flags, ...refArgs, "--", ...paths], {
+    limit: MAX_PATCH_BYTES,
+  });
+  return { binary: false, patch };
+}
+
+/** Reads workspace folders from the active channel's Canvas plus user-configured extra roots. */
+export async function getWorkspaceFolders(ctx, channelId, extraRoots = []) {
+  const folders = [];
+  const seen = new Set();
+  const add = (p) => {
+    const norm = normalizePosixPath(String(p || "").trim());
+    if (!norm || seen.has(norm)) return;
+    seen.add(norm);
+    folders.push(norm);
+  };
+
+  if (channelId && ctx?.relay?.snapshot) {
+    try {
+      const snap = ctx.relay.snapshot();
+      const canvasApi = snap?.session?.canvas;
+      if (canvasApi?.read) {
+        const doc = await canvasApi.read(channelId);
+        // Only trust Canvas folders authored by the signed-in owner when author metadata is present.
+        const ownerTrusted =
+          !doc ||
+          typeof doc === "string" ||
+          !doc.pubkey ||
+          !snap.viewer ||
+          doc.pubkey === snap.viewer;
+        const content = ownerTrusted ? (typeof doc === "string" ? doc : doc?.content) : "";
+        for (const folder of parseCanvasFolders(content)) add(folder);
+      }
+    } catch {
+      // Canvas unavailable or channel has no canvas; fall through to extraRoots.
+    }
+  }
+
+  for (const extra of extraRoots || []) add(extra);
+  return folders;
+}

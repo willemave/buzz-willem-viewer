@@ -1,0 +1,465 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { spawn as nodeSpawn } from "node:child_process";
+
+import {
+  buildBrowserTarget,
+  buildDiffTarget,
+  buildFileTarget,
+  classifyPath,
+  extractChatDiffs,
+  findInlinePathRanges,
+  isBrowsableWebUrl,
+  isPathInsideRoot,
+  parseViewerTarget,
+  resolveInsideRoot,
+  stripLineAnchor,
+  summarizePatchFiles,
+} from "../src/targets.js";
+import {
+  buildUntrackedPatch,
+  createGitRunner,
+  discoverWorktrees,
+  listDiffFiles,
+  loadFilePatch,
+  parseCanvasFolders,
+} from "../src/git.js";
+import { createComposerBridge, formatCommentBlock } from "../src/composer-bridge.js";
+import { createSettingsStore } from "../src/settings.js";
+
+function createHostSpawn() {
+  return async function hostSpawn(program, options = {}) {
+    const child = nodeSpawn(program, options.args || [], {
+      cwd: options.cwd === "~" ? process.env.HOME || tmpdir() : options.cwd,
+      env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", ...(options.env || {}) },
+    });
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (d) => options.onStdout?.(d));
+    child.stderr.on("data", (d) => options.onStderr?.(d));
+    const exited = new Promise((resolve) => child.on("close", (code) => resolve(code)));
+    return {
+      async write(data) {
+        child.stdin.write(data);
+      },
+      async end(data) {
+        if (data) child.stdin.write(data);
+        child.stdin.end();
+      },
+      async kill() {
+        child.kill("SIGKILL");
+      },
+      exited,
+    };
+  };
+}
+
+test("targets: classifies all supported file types and line anchors", () => {
+  assert.equal(classifyPath("changes.patch"), "diff");
+  assert.equal(classifyPath("docs/PLAN.md"), "markdown");
+  assert.equal(classifyPath("report.pdf"), "pdf");
+  assert.equal(classifyPath("preview/index.html"), "html");
+  assert.equal(classifyPath("data/config.json"), "json");
+  assert.equal(classifyPath("metrics.csv"), "csv");
+  assert.equal(classifyPath("mock.png"), "image");
+  assert.equal(classifyPath("diagram.svg"), "image");
+  assert.equal(classifyPath("demo.mp4"), "video");
+  assert.equal(classifyPath("clip.mp3"), "audio");
+  assert.equal(classifyPath("src/index.tsx"), "code");
+  assert.equal(classifyPath("archive.bin"), "unknown");
+
+  assert.deepEqual(stripLineAnchor("src/app.ts#L10-L24"), {
+    path: "src/app.ts",
+    line: 10,
+    endLine: 24,
+  });
+  assert.deepEqual(stripLineAnchor("./src/app.ts:42"), {
+    path: "./src/app.ts",
+    line: 42,
+    endLine: undefined,
+  });
+});
+
+test("targets: parses diff, file, relative, file://, and web targets safely", () => {
+  const diffUrl = buildDiffTarget({
+    repo: "/tmp/repo",
+    mode: "branch",
+    base: "main",
+    head: "HEAD",
+    files: ["src/a.ts", "src/b.ts"],
+    file: "src/a.ts",
+    line: 15,
+  });
+  const parsedDiff = parseViewerTarget(diffUrl);
+  assert.equal(parsedDiff.kind, "diff");
+  assert.equal(parsedDiff.repo, "/tmp/repo");
+  assert.equal(parsedDiff.mode, "branch");
+  assert.deepEqual(parsedDiff.files, ["src/a.ts", "src/b.ts"]);
+  assert.equal(parsedDiff.line, 15);
+
+  const rel = parseViewerTarget("./docs/spec.md#L12");
+  assert.equal(rel.kind, "file");
+  assert.equal(rel.fileKind, "markdown");
+  assert.equal(rel.path, "./docs/spec.md");
+  assert.equal(rel.line, 12);
+
+  const fileUrl = parseViewerTarget("file:///Users/willem/my%20doc.pdf");
+  assert.equal(fileUrl.kind, "file");
+  assert.equal(fileUrl.fileKind, "pdf");
+  assert.equal(fileUrl.path, "/Users/willem/my doc.pdf");
+
+  const web = parseViewerTarget("https://diffs.com/docs");
+  assert.equal(web.kind, "browser");
+  assert.equal(web.url, "https://diffs.com/docs");
+
+  // Reject reserved internal panel hosts and URLs with embedded credentials.
+  assert.equal(isBrowsableWebUrl("https://changeset.buzz.changesets.invalid/?turn=1"), false);
+  assert.equal(isBrowsableWebUrl("https://user:secret@example.org/"), false);
+  assert.equal(parseViewerTarget("https://changeset.buzz.changesets.invalid/?turn=1"), null);
+});
+
+test("targets: blocks path traversal and sibling-prefix escapes", () => {
+  assert.equal(resolveInsideRoot("/repo/app", "src/index.ts"), "/repo/app/src/index.ts");
+  assert.equal(resolveInsideRoot("/repo/app", "./a/../b.ts"), "/repo/app/b.ts");
+  assert.equal(resolveInsideRoot("/repo/app", "../../etc/passwd"), null);
+  assert.equal(isPathInsideRoot("/repo/app-evil/secret.txt", "/repo/app"), false);
+  assert.equal(isPathInsideRoot("/repo/app/src/ok.ts", "/repo/app"), true);
+});
+
+test("targets: detects inline prose paths without false positives on URLs", () => {
+  const prose = "Check ./src/viewer.ts:42 and /Users/willem/spec.pdf but ignore https://diffs.com/a.ts";
+  const ranges = findInlinePathRanges(prose);
+  const tokens = ranges.map((r) => prose.slice(r.start, r.end));
+  assert.deepEqual(tokens, ["./src/viewer.ts:42", "/Users/willem/spec.pdf"]);
+});
+
+test("targets: extracts and summarizes multi-file chat diff blocks", () => {
+  const msg = [
+    "Here is the patch:",
+    "```diff",
+    "diff --git a/src/a.ts b/src/a.ts",
+    "--- a/src/a.ts",
+    "+++ b/src/a.ts",
+    "@@ -1,2 +1,2 @@",
+    "-const x = 1;",
+    "+const x = 2;",
+    " export { x };",
+    "diff --git a/src/b.ts b/src/b.ts",
+    "new file mode 100644",
+    "--- /dev/null",
+    "+++ b/src/b.ts",
+    "@@ -0,0 +1,1 @@",
+    "+export const y = 3;",
+    "```",
+  ].join("\n");
+
+  const blocks = extractChatDiffs(msg);
+  assert.equal(blocks.length, 1);
+  const files = summarizePatchFiles(blocks[0]);
+  assert.equal(files.length, 2);
+  assert.equal(files[0].path, "src/a.ts");
+  assert.equal(files[0].additions, 1);
+  assert.equal(files[0].deletions, 1);
+  assert.equal(files[1].path, "src/b.ts");
+  assert.equal(files[1].status, "added");
+  assert.equal(files[1].additions, 1);
+});
+
+test("git: discovers linked worktrees and computes staged, unstaged, untracked, rename, binary, and branch diffs", async () => {
+  const sandbox = mkdtempSync(join(tmpdir(), "bwv-git-test-"));
+  const mainRepo = join(sandbox, "main-repo");
+  const linkedWt = join(sandbox, "wt-feature");
+
+  const runGit = (cwd, args) =>
+    execFileSync("git", args, {
+      cwd,
+      env: {
+        ...process.env,
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@local",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@local",
+      },
+      encoding: "utf8",
+    });
+
+  try {
+    execFileSync("mkdir", ["-p", mainRepo]);
+    runGit(mainRepo, ["init", "-b", "main"]);
+    writeFileSync(join(mainRepo, "app.ts"), "export const a = 1;\n");
+    writeFileSync(join(mainRepo, "old.txt"), "rename me\n");
+    runGit(mainRepo, ["add", "."]);
+    runGit(mainRepo, ["commit", "-m", "initial"]);
+
+    // Add a linked worktree on a feature branch with a committed change + working edits.
+    runGit(mainRepo, ["worktree", "add", "-b", "feature/viewer", linkedWt]);
+    writeFileSync(join(linkedWt, "app.ts"), "export const a = 2;\n");
+    runGit(linkedWt, ["add", "app.ts"]);
+    runGit(linkedWt, ["commit", "-m", "branch edit"]);
+
+    // Staged rename + unstaged edit + untracked file + binary file in linkedWt.
+    runGit(linkedWt, ["mv", "old.txt", "renamed.txt"]);
+    writeFileSync(join(linkedWt, "app.ts"), "export const a = 3;\n");
+    writeFileSync(join(linkedWt, "untracked.md"), "# New note\nLine 2\n");
+    writeFileSync(join(linkedWt, "blob.bin"), Buffer.from([0, 1, 2, 3, 0, 255]));
+
+    const git = createGitRunner(createHostSpawn());
+    const worktrees = await discoverWorktrees(git, [mainRepo]);
+    assert.equal(worktrees.length, 2);
+    assert.ok(worktrees.some((w) => w.branch === "main"));
+    assert.ok(worktrees.some((w) => w.branch === "feature/viewer"));
+
+    const wtDir = worktrees.find((w) => w.branch === "feature/viewer").dir;
+
+    const working = await listDiffFiles(git, wtDir, { mode: "working" });
+    const paths = working.files.map((f) => f.path).sort();
+    assert.deepEqual(paths, ["app.ts", "blob.bin", "renamed.txt", "untracked.md"]);
+
+    const staged = await listDiffFiles(git, wtDir, { mode: "staged" });
+    assert.equal(staged.files.length, 1);
+    assert.equal(staged.files[0].status, "renamed");
+    assert.equal(staged.files[0].path, "renamed.txt");
+
+    const unstaged = await listDiffFiles(git, wtDir, { mode: "unstaged" });
+    assert.equal(unstaged.files.length, 1);
+    assert.equal(unstaged.files[0].path, "app.ts");
+
+    const branch = await listDiffFiles(git, wtDir, { mode: "branch", base: "main", head: "HEAD" });
+    assert.equal(branch.files.length, 1);
+    assert.equal(branch.files[0].path, "app.ts");
+
+    // Verify synthetic untracked patch & binary detection.
+    const hostMock = {
+      readFile: async (p, { cwd }) => {
+        const fs = await import("node:fs/promises");
+        return new Uint8Array(await fs.readFile(join(cwd || "", p)));
+      },
+    };
+    const untrackedFile = working.files.find((f) => f.path === "untracked.md");
+    const untrackedPatch = await loadFilePatch(git, hostMock, wtDir, untrackedFile, { mode: "working" });
+    assert.equal(untrackedPatch.binary, false);
+    assert.match(untrackedPatch.patch, /\+# New note/);
+
+    const binaryFile = working.files.find((f) => f.path === "blob.bin");
+    const binaryPatch = await loadFilePatch(git, hostMock, wtDir, binaryFile, { mode: "working" });
+    assert.equal(binaryPatch.binary, true);
+
+    assert.equal(buildUntrackedPatch("bin", new Uint8Array([0, 1, 2])), null);
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test("git: parses workspace folders from Buzz managed Canvas header and markdown", () => {
+  const managed = [
+    '<!-- buzz-session-workspace:v1 {"folders":["/Users/willem/My Repos/app"]} -->',
+    "## Project folders",
+    "- `/Users/willem/.buzz/REPOS/buzz-app`",
+    "- ~/projects/demo",
+    "- ../escape/should-be-ignored",
+  ].join("\n");
+  assert.deepEqual(parseCanvasFolders(managed), [
+    "/Users/willem/My Repos/app",
+    "/Users/willem/.buzz/REPOS/buzz-app",
+    "~/projects/demo",
+  ]);
+});
+
+test("composer-bridge: routes to exact (scope, channel, thread), falls back to channel or clipboard, strips credentials", async () => {
+  const bridge = createComposerBridge();
+  const calls = [];
+  const offThread = bridge.register("scope-a", "chan-1", "root-1", {
+    disabled: false,
+    insertText: (text) => {
+      calls.push(["thread", text]);
+      return true;
+    },
+    focus: () => calls.push(["focus-thread"]),
+  });
+  bridge.register("scope-a", "chan-1", "", {
+    disabled: false,
+    insertText: (text) => {
+      calls.push(["channel", text]);
+      return true;
+    },
+    focus: () => calls.push(["focus-channel"]),
+  });
+
+  const block = formatCommentBlock({
+    kind: "browser",
+    title: "Docs",
+    url: "https://alice:secret@diffs.com/docs",
+    quote: "Line A\nLine B",
+    note: "Can we check this?",
+  });
+  assert.ok(!block.includes("secret"));
+  assert.match(block, /\*\*Comment on \[Docs\]\(https:\/\/diffs\.com\/docs\)\*\*/);
+  assert.match(block, /> Line A\n> Line B/);
+
+  const res1 = await bridge.deliver({ scope: "scope-a", channelId: "chan-1", threadRootId: "root-1", text: block });
+  assert.equal(res1.mode, "composer");
+  assert.equal(res1.destination, "thread");
+  assert.equal(calls[0][0], "thread");
+
+  offThread();
+  const res2 = await bridge.deliver({ scope: "scope-a", channelId: "chan-1", threadRootId: "root-1", text: block });
+  assert.equal(res2.mode, "composer");
+  assert.equal(res2.destination, "channel");
+  assert.equal(calls[2][0], "channel");
+
+  let copied = "";
+  const res3 = await bridge.deliver({
+    scope: "scope-b",
+    channelId: "chan-1",
+    text: block,
+    host: { writeClipboardText: async (t) => (copied = t) },
+  });
+  assert.equal(res3.mode, "clipboard");
+  assert.equal(copied, block);
+});
+
+test("settings: persists, normalizes, and resets defaults", () => {
+  const backing = new Map();
+  const storage = {
+    getItem: (k) => backing.get(k) ?? null,
+    setItem: (k, v) => backing.set(k, v),
+  };
+  const store = createSettingsStore(storage);
+  assert.equal(store.snapshot().openWebLinksInViewer, true);
+  store.update({ openWebLinksInViewer: false, defaultDiffStyle: "split", extraRoots: ["  ~/repo  ", ""] });
+  assert.equal(store.snapshot().openWebLinksInViewer, false);
+  assert.equal(store.snapshot().defaultDiffStyle, "split");
+  assert.deepEqual(store.snapshot().extraRoots, ["~/repo"]);
+  store.reset();
+  assert.equal(store.snapshot().openWebLinksInViewer, true);
+  assert.equal(store.snapshot().defaultDiffStyle, "auto");
+});
+
+test("built plugin.js: loads cleanly as ESM and registers all Buzz contributions with correct precedence", async () => {
+  // Minimal browser global expected by pdfjs-dist in WKWebView/Chromium.
+  if (typeof globalThis.DOMMatrix === "undefined") {
+    globalThis.DOMMatrix = class DOMMatrix {};
+  }
+  const mod = await import("../plugin.js");
+  assert.ok(Array.isArray(mod.inject));
+  assert.equal(typeof mod.apply, "function");
+
+  const panels = [];
+  const links = [];
+  const inlines = [];
+  const accessories = [];
+  const tools = [];
+  const agentTools = [];
+  const instructions = [];
+  const settingsCards = [];
+
+  const mockCtx = {
+    react: {
+      createElement: () => null,
+      Fragment: Symbol("Fragment"),
+      useState: (v) => [typeof v === "function" ? v() : v, () => {}],
+      useEffect: () => {},
+      useLayoutEffect: () => {},
+      useMemo: (fn) => fn(),
+      useCallback: (fn) => fn,
+      useRef: (v) => ({ current: v }),
+      useSyncExternalStore: (_s, get) => get(),
+    },
+    effect: () => () => {},
+    panels: {
+      register: (p) => panels.push(p),
+      useTabTitle: () => {},
+    },
+    conversation: {
+      registerLink: (l) => links.push(l),
+      registerInline: (i) => inlines.push(i),
+      registerAccessory: (a) => accessories.push(a),
+      registerTool: (t) => tools.push(t),
+      ui: {},
+    },
+    browser: {
+      available: true,
+      View: () => null,
+    },
+    host: {
+      spawn: createHostSpawn(),
+      readFile: async () => new Uint8Array(),
+      resolveDirectory: async (p) => p,
+      writeClipboardText: async () => {},
+    },
+    relay: {
+      snapshot: () => ({ status: "ready", session: {} }),
+      subscribe: () => () => {},
+    },
+    agents: {
+      addInstructions: (inst) => instructions.push(inst),
+      addTool: (t) => agentTools.push(t),
+    },
+    settingsCards: {
+      register: (card) => settingsCards.push(card),
+    },
+  };
+
+  mod.apply(mockCtx);
+
+  assert.equal(panels.length, 2);
+  const viewerPanel = panels.find((p) => p.id === "viewer");
+  const browserPanel = panels.find((p) => p.id === "browser");
+  assert.equal(viewerPanel.order, 0);
+  assert.equal(viewerPanel.inline, false);
+  assert.equal(viewerPanel.keepOpen, true);
+  assert.equal(viewerPanel.matches(buildDiffTarget({ mode: "working" })), true);
+  assert.equal(viewerPanel.matches("./src/index.js"), true);
+  assert.equal(viewerPanel.matches("https://example.org"), false);
+
+  // Browser catch-all sits at order 100 so Docs/GitHub/Builderlab keep winning at order 0.
+  assert.equal(browserPanel.order, 100);
+  assert.equal(browserPanel.inline, false);
+  assert.equal(browserPanel.matches("https://diffs.com"), true);
+  assert.equal(browserPanel.matches("https://changeset.buzz.changesets.invalid/?turn=1"), false);
+  assert.equal(browserPanel.matches(buildBrowserTarget("https://diffs.com")), false);
+
+  assert.equal(links.length, 2);
+  assert.equal(inlines.length, 1);
+  assert.equal(accessories.length, 1);
+  assert.equal(accessories[0].placement, "message");
+  assert.equal(tools.length, 1);
+  assert.equal(instructions.length, 1);
+  assert.ok(Buffer.byteLength(instructions[0].text, "utf8") < 4096);
+  assert.equal(agentTools.length, 1);
+  assert.equal(agentTools[0].name, "viewer_diff_link");
+  const toolReply = JSON.parse(
+    await agentTools[0].call({}, {}, { repo: "/tmp/repo", mode: "branch", base: "main", files: ["a.ts", "b.ts"] }),
+  );
+  assert.match(toolReply.markdown, /^\[View diff \(2 files\)\]\(viewer:\/\/diff\?/);
+  assert.equal(settingsCards.length, 1);
+});
+
+test("pdfjs-dist: parses a real PDF completely offline via globalThis.pdfjsWorker", async () => {
+  if (typeof globalThis.DOMMatrix === "undefined") {
+    globalThis.DOMMatrix = class DOMMatrix {};
+  }
+  const pdfjs = await import("pdfjs-dist/build/pdf.min.mjs");
+  const worker = await import("pdfjs-dist/build/pdf.worker.min.mjs");
+  globalThis.pdfjsWorker = worker;
+  const minimalPdf = Buffer.from(
+    "%PDF-1.4\n1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj\n3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>endobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer<< /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF\n",
+  );
+  const doc = await pdfjs.getDocument({
+    data: new Uint8Array(minimalPdf),
+    useWorkerFetch: false,
+    isEvalSupported: false,
+  }).promise;
+  try {
+    assert.equal(doc.numPages, 1);
+    const page = await doc.getPage(1);
+    assert.deepEqual(page.view, [0, 0, 200, 200]);
+  } finally {
+    await doc.destroy();
+  }
+});
