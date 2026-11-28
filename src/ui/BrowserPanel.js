@@ -1,5 +1,4 @@
 import { isBrowsableWebUrl, stripUrlCredentials } from "../targets.js";
-import { createCommentStrip } from "./CommentStrip.js";
 
 function normalizeAddressInput(raw) {
   const value = String(raw || "").trim();
@@ -13,43 +12,32 @@ function normalizeAddressInput(raw) {
 
 export function createBrowserPanel(React, deps) {
   const h = React.createElement;
-  const CommentStrip = createCommentStrip(React);
+  const { CommentStrip } = deps;
 
   return function BrowserPanel({ parsed, context, channelContext }) {
     const { ctx, composerBridge, BrowserView } = deps;
     const initialUrl = parsed.url || "";
     const [activeUrl, setActiveUrl] = React.useState(initialUrl);
     const [urlInput, setUrlInput] = React.useState(initialUrl);
-    const [liveUrl, setLiveUrl] = React.useState(initialUrl);
-    const [liveTitle, setLiveTitle] = React.useState("");
 
     React.useEffect(() => {
       if (parsed.url) {
         setActiveUrl(parsed.url);
         setUrlInput(parsed.url);
-        setLiveUrl(parsed.url);
       }
     }, [parsed.url]);
 
     const browserAvailable = Boolean(ctx.browser?.available && BrowserView);
     const canBrowse = isBrowsableWebUrl(activeUrl);
-
-    const externalHref = stripUrlCredentials(liveUrl || activeUrl);
+    const externalHref = stripUrlCredentials(activeUrl);
 
     const submitUrl = (e) => {
       e.preventDefault();
       const next = normalizeAddressInput(urlInput);
       if (isBrowsableWebUrl(next)) {
         setActiveUrl(next);
-        setLiveUrl(next);
       }
     };
-
-    // Feature-detect future host captureSelection hook if Buzz exposes it on ctx.browser.
-    const captureSelection =
-      typeof ctx.browser?.captureSelection === "function"
-        ? () => ctx.browser.captureSelection()
-        : null;
 
     return h(
       "div",
@@ -88,12 +76,7 @@ export function createBrowserPanel(React, deps) {
               { className: "bwv-browser-stage" },
               h(BrowserView, {
                 url: activeUrl,
-                label: liveTitle || activeUrl,
-                // Forward-compatible callback if host adds live status reporting.
-                onStatusChange: (status) => {
-                  if (status?.url) setLiveUrl(status.url);
-                  if (status?.title) setLiveTitle(status.title);
-                },
+                label: activeUrl,
               }),
             )
           : h(
@@ -119,14 +102,13 @@ export function createBrowserPanel(React, deps) {
             ),
       h(CommentStrip, {
         kind: "browser",
-        title: liveTitle,
-        url: stripUrlCredentials(liveUrl || activeUrl),
+        title: "",
+        url: externalHref,
         scope: channelContext?.scope,
         channelId: context?.channelId || channelContext?.channelId,
         threadRootId: context?.rootId || channelContext?.threadId,
         composerBridge,
         host: ctx.host,
-        onCaptureSelection: captureSelection,
         extraActions: canBrowse
           ? h(
               "a",

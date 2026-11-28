@@ -13,7 +13,6 @@ import {
   mimeForPath,
   resolveInsideRoot,
 } from "../targets.js";
-import { createCommentStrip } from "./CommentStrip.js";
 
 function parseCsv(text, delimiter = ",") {
   const rows = [];
@@ -114,7 +113,7 @@ function createJsonTree(React) {
 export function createFilePanel(React, deps) {
   const h = React.createElement;
   const PdfViewer = createPdfViewer(React);
-  const CommentStrip = createCommentStrip(React);
+  const { CommentStrip } = deps;
   const JsonNode = createJsonTree(React);
 
   return function FilePanel({ parsed, context, channelContext, open }) {
@@ -126,7 +125,9 @@ export function createFilePanel(React, deps) {
     );
     const themeType = useColorMode(React);
 
+    const panelRef = React.useRef(null);
     const [roots, setRoots] = React.useState([]);
+    const [rootsLoaded, setRootsLoaded] = React.useState(false);
     const [selectedRoot, setSelectedRoot] = React.useState(parsed.root || "");
     const [resolvedPath, setResolvedPath] = React.useState("");
     const [pendingApproval, setPendingApproval] = React.useState(null);
@@ -149,8 +150,10 @@ export function createFilePanel(React, deps) {
     // Discover candidate roots for relative paths.
     React.useEffect(() => {
       let cancelled = false;
+      setRootsLoaded(false);
       (async () => {
-        const folders = await getWorkspaceFolders(ctx, context?.channelId, settings.extraRoots);
+        const channelId = context?.channelId || channelContext?.channelId;
+        const folders = await getWorkspaceFolders(ctx, channelId, settings.extraRoots);
         const candidates = [];
         const seen = new Set();
         const add = async (dir, label) => {
@@ -179,12 +182,15 @@ export function createFilePanel(React, deps) {
         if (!isAbs && candidates.length > 0 && !selectedRoot) {
           setSelectedRoot(candidates[0].dir);
         }
-      })().catch(() => {});
+        setRootsLoaded(true);
+      })().catch(() => {
+        if (!cancelled) setRootsLoaded(true);
+      });
 
       return () => {
         cancelled = true;
       };
-    }, [context?.channelId, parsed.root, settings.extraRoots, isAbs]);
+    }, [context?.channelId, channelContext?.channelId, parsed.root, settings.extraRoots, isAbs]);
 
     // Read file bytes with canonical containment checks for relative paths.
     React.useEffect(() => {
@@ -193,6 +199,7 @@ export function createFilePanel(React, deps) {
         setLoading(false);
         return;
       }
+      if (!rootsLoaded) return;
 
       let cancelled = false;
       setLoading(true);
@@ -212,22 +219,25 @@ export function createFilePanel(React, deps) {
               "No workspace folder configured for this chat. Add a repository folder to the channel Canvas or under Settings → Plugins → Willem Viewer.",
             );
           }
-          const safeJoined = resolveInsideRoot(activeRoot, parsed.path);
+          const canonicalRoot = ctx.host.resolveDirectory
+            ? await ctx.host.resolveDirectory(activeRoot, { create: false })
+            : activeRoot;
+          const safeJoined = resolveInsideRoot(canonicalRoot, parsed.path);
           if (!safeJoined) {
             throw new Error(`Blocked path outside workspace root: ${parsed.path}`);
           }
-          let canonicalRoot = activeRoot;
+          let finalPath = safeJoined;
           if (ctx.host.resolveDirectory) {
             const parent = dirName(safeJoined);
             const canonicalParent = await ctx.host.resolveDirectory(parent, { create: false });
-            canonicalRoot = await ctx.host.resolveDirectory(activeRoot, { create: false });
             if (!isPathInsideRoot(canonicalParent, canonicalRoot)) {
               throw new Error(`Blocked symlink path outside approved root: ${parsed.path}`);
             }
+            finalPath = `${canonicalParent}/${baseName(safeJoined)}`;
           }
           // Reject tracked git symlinks (mode 120000) so readFile cannot follow a final-component symlink escape.
           if (git) {
-            const relInside = safeJoined.slice(canonicalRoot.length).replace(/^\/+/, "");
+            const relInside = finalPath.slice(canonicalRoot.length).replace(/^\/+/, "");
             const stage = await git(
               ["-C", canonicalRoot, "ls-files", "--stage", "--", `:(top,literal)${relInside}`],
             ).catch(() => "");
@@ -236,7 +246,7 @@ export function createFilePanel(React, deps) {
             }
           }
           approvalRoot = canonicalRoot;
-          targetPath = safeJoined;
+          targetPath = finalPath;
           cwd = canonicalRoot;
         } else {
           let canonicalParent = dirName(parsed.path);
@@ -248,8 +258,18 @@ export function createFilePanel(React, deps) {
           approvalRoot = matchingRoot ? matchingRoot.dir : canonicalParent;
         }
 
-        const approvedList = [...(settings.approvedRoots || []), ...(settings.extraRoots || [])];
-        const isApproved = approvedList.some((root) => isPathInsideRoot(approvalRoot, root));
+        // Canonicalize extraRoots so tilde paths match canonical approvalRoot.
+        const rawApproved = [...(settings.approvedRoots || []), ...(settings.extraRoots || [])];
+        const canonicalApproved = [];
+        for (const root of rawApproved) {
+          if (ctx.host.resolveDirectory && root.startsWith("~")) {
+            const resolved = await ctx.host.resolveDirectory(root, { create: false }).catch(() => root);
+            canonicalApproved.push(resolved);
+          } else {
+            canonicalApproved.push(root);
+          }
+        }
+        const isApproved = canonicalApproved.some((root) => isPathInsideRoot(approvalRoot, root));
         if (!isApproved) {
           if (!cancelled) {
             setPendingApproval({ root: approvalRoot, path: targetPath });
@@ -273,7 +293,7 @@ export function createFilePanel(React, deps) {
       return () => {
         cancelled = true;
       };
-    }, [parsed.path, isAbs, selectedRoot, roots, settings.approvedRoots, settings.extraRoots]);
+    }, [parsed.path, isAbs, selectedRoot, roots, rootsLoaded, settings.approvedRoots, settings.extraRoots]);
 
     // Manage Blob URL lifecycle for image/video/audio previews.
     React.useEffect(() => {
@@ -311,10 +331,10 @@ export function createFilePanel(React, deps) {
       };
     }, [text, fileKind, rawMode, parsed.path, themeType]);
 
-    // Scroll to #L anchor line on load.
+    // Scroll to #L anchor line on load within this panel container.
     React.useEffect(() => {
-      if (!parsed.line || loading) return;
-      const row = document.querySelector(`[data-bwv-line="${parsed.line}"]`);
+      if (!parsed.line || loading || !panelRef.current) return;
+      const row = panelRef.current.querySelector(`[data-bwv-line="${parsed.line}"]`);
       row?.scrollIntoView?.({ block: "center" });
     }, [parsed.line, loading, tokens]);
 
@@ -324,8 +344,10 @@ export function createFilePanel(React, deps) {
         if (isBrowsableWebUrl(href)) return open(buildBrowserTarget(href));
         if (isAbsoluteLocalPath(href)) return open(buildFileTarget({ path: href }));
         const baseDir = dirName(resolvedPath || parsed.path);
-        const joined = baseDir ? resolveInsideRoot(selectedRoot || baseDir, `${baseDir}/${href}`) || `${baseDir}/${href}` : href;
-        return open(buildFileTarget({ path: joined, root: selectedRoot || undefined }));
+        const root = selectedRoot || baseDir;
+        const safePath = baseDir ? resolveInsideRoot(root, `${baseDir}/${href}`) : resolveInsideRoot(root, href);
+        if (!safePath) return false;
+        return open(buildFileTarget({ path: safePath, root: selectedRoot || undefined }));
       },
       [open, resolvedPath, parsed.path, selectedRoot],
     );
@@ -453,16 +475,14 @@ export function createFilePanel(React, deps) {
       }
 
       if (fileKind === "html") {
-        // Static sandboxed preview: empty sandbox + strict CSP meta blocks scripts AND external network requests.
+        // Static sandboxed preview: strip meta-refresh redirects and prepend CSP unconditionally.
         const cspMeta =
           '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:;">';
-        const safeHtml = /<head\b[^>]*>/i.test(text)
-          ? text.replace(/<head\b[^>]*>/i, (m) => `${m}${cspMeta}`)
-          : `${cspMeta}${text}`;
+        const sanitized = text.replace(/<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, "");
         return h("iframe", {
           className: "bwv-iframe",
           sandbox: "",
-          srcDoc: safeHtml,
+          srcDoc: `${cspMeta}\n${sanitized}`,
           title: baseName(parsed.path),
         });
       }
@@ -497,7 +517,7 @@ export function createFilePanel(React, deps) {
             h("input", {
               type: "search",
               className: "bwv-input bwv-grow",
-              placeholder: `Filter ${rows.length - 1} rows…`,
+              placeholder: `Filter ${Math.max(0, rows.length - 1)} rows…`,
               value: csvFilter,
               onChange: (e) => setCsvFilter(e.target.value),
             }),
@@ -586,7 +606,7 @@ export function createFilePanel(React, deps) {
 
     return h(
       "div",
-      { className: "bwv-panel" },
+      { ref: panelRef, className: "bwv-panel" },
       h(
         "div",
         { className: "bwv-header" },

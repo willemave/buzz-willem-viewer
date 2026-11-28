@@ -10,9 +10,12 @@ import {
   baseName,
   buildDiffTarget,
   buildFileTarget,
+  dirName,
+  isAbsoluteLocalPath,
+  isPathInsideRoot,
+  resolveInsideRoot,
   summarizePatchFiles,
 } from "../targets.js";
-import { createCommentStrip } from "./CommentStrip.js";
 
 const SPLIT_BREAKPOINT_PX = 760;
 const RAIL_BREAKPOINT_PX = 880;
@@ -28,7 +31,7 @@ const STATUS_LETTER = {
 export function createDiffPanel(React, deps) {
   const h = React.createElement;
   const PierreDiffView = createPierreDiffView(React);
-  const CommentStrip = createCommentStrip(React);
+  const { CommentStrip } = deps;
 
   return function DiffPanel({ target, parsed, context, channelContext, open }) {
     const { ctx, git, settingsStore, composerBridge, chatDiffStore } = deps;
@@ -62,8 +65,10 @@ export function createDiffPanel(React, deps) {
 
     const [patchText, setPatchText] = React.useState("");
     const [patchBinary, setPatchBinary] = React.useState(false);
+    const [patchTruncated, setPatchTruncated] = React.useState(false);
     const [patchLoading, setPatchLoading] = React.useState(false);
     const [patchError, setPatchError] = React.useState(null);
+    const [pendingApproval, setPendingApproval] = React.useState(null);
 
     const [commentCtx, setCommentCtx] = React.useState({
       filePath: "",
@@ -104,7 +109,8 @@ export function createDiffPanel(React, deps) {
       let cancelled = false;
 
       (async () => {
-        const folders = await getWorkspaceFolders(ctx, context?.channelId, settings.extraRoots);
+        const channelId = context?.channelId || channelContext?.channelId;
+        const folders = await getWorkspaceFolders(ctx, channelId, settings.extraRoots);
         if (parsed?.repo && !folders.includes(parsed.repo)) {
           folders.unshift(parsed.repo);
         }
@@ -128,7 +134,7 @@ export function createDiffPanel(React, deps) {
       return () => {
         cancelled = true;
       };
-    }, [isChatDiff, isDiffFile, context?.channelId, parsed?.repo, settings.extraRoots, refreshTick]);
+    }, [isChatDiff, isDiffFile, context?.channelId, channelContext?.channelId, parsed?.repo, settings.extraRoots, refreshTick]);
 
     // Load git refs for branch/range pickers when selectedRepo changes.
     React.useEffect(() => {
@@ -142,11 +148,31 @@ export function createDiffPanel(React, deps) {
       };
     }, [isChatDiff, isDiffFile, selectedRepo]);
 
+    const isRootApproved = React.useCallback(
+      async (candidateDir) => {
+        if (!candidateDir) return { approved: false, canonical: "" };
+        const canonical = ctx.host?.resolveDirectory
+          ? await ctx.host.resolveDirectory(candidateDir, { create: false }).catch(() => candidateDir)
+          : candidateDir;
+        const rawApproved = [...(settings.approvedRoots || []), ...(settings.extraRoots || [])];
+        for (const root of rawApproved) {
+          const resolved =
+            ctx.host?.resolveDirectory && root.startsWith("~")
+              ? await ctx.host.resolveDirectory(root, { create: false }).catch(() => root)
+              : root;
+          if (isPathInsideRoot(canonical, resolved)) return { approved: true, canonical };
+        }
+        return { approved: false, canonical };
+      },
+      [ctx.host, settings.approvedRoots, settings.extraRoots],
+    );
+
     // Load file list (either chat-diff, local .diff file, or live git worktree).
     React.useEffect(() => {
       let cancelled = false;
       setLoadingFiles(true);
       setListError(null);
+      setPendingApproval(null);
 
       (async () => {
         if (isChatDiff) {
@@ -167,7 +193,33 @@ export function createDiffPanel(React, deps) {
 
         if (isDiffFile) {
           if (!ctx.host?.readFile) throw new Error("File access requires Buzz desktop.");
-          const bytes = await ctx.host.readFile(parsed.path);
+          let targetPath = parsed.path;
+          let cwd;
+          if (!isAbsoluteLocalPath(parsed.path)) {
+            const channelId = context?.channelId || channelContext?.channelId;
+            const folders = await getWorkspaceFolders(ctx, channelId, settings.extraRoots);
+            const activeRoot = folders[0];
+            if (!activeRoot) {
+              throw new Error("No workspace folder configured to resolve this patch path.");
+            }
+            const canonicalRoot = ctx.host.resolveDirectory
+              ? await ctx.host.resolveDirectory(activeRoot, { create: false })
+              : activeRoot;
+            const safeJoined = resolveInsideRoot(canonicalRoot, parsed.path);
+            if (!safeJoined) throw new Error(`Blocked patch path outside workspace: ${parsed.path}`);
+            targetPath = safeJoined;
+            cwd = canonicalRoot;
+          }
+          const parent = dirName(targetPath);
+          const check = await isRootApproved(cwd || parent);
+          if (!check.approved) {
+            if (!cancelled) {
+              setPendingApproval({ root: check.canonical, detail: targetPath });
+              setLoadingFiles(false);
+            }
+            return;
+          }
+          const bytes = await ctx.host.readFile(targetPath, cwd ? { cwd } : {});
           const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
           const summary = summarizePatchFiles(text);
           if (cancelled) return;
@@ -187,6 +239,16 @@ export function createDiffPanel(React, deps) {
           setFiles([]);
           setCompareLabel("No workspace repository found");
           setLoadingFiles(false);
+          return;
+        }
+
+        const repoCheck = await isRootApproved(selectedRepo);
+        if (!repoCheck.approved) {
+          if (!cancelled) {
+            setPendingApproval({ root: repoCheck.canonical, detail: selectedRepo });
+            setFiles([]);
+            setLoadingFiles(false);
+          }
           return;
         }
 
@@ -229,6 +291,10 @@ export function createDiffPanel(React, deps) {
       headRef,
       filterKey,
       refreshTick,
+      isRootApproved,
+      context?.channelId,
+      channelContext?.channelId,
+      settings.extraRoots,
     ]);
 
     const currentIndex = Math.max(
@@ -239,14 +305,16 @@ export function createDiffPanel(React, deps) {
 
     // Load active file's patch.
     React.useEffect(() => {
-      if (!currentFile) {
+      if (!currentFile || pendingApproval) {
         setPatchText("");
         setPatchBinary(false);
+        setPatchTruncated(false);
         setPatchError(null);
         return;
       }
       if (isChatDiff || isDiffFile) {
         setPatchBinary(Boolean(currentFile.binary));
+        setPatchTruncated(false);
         setPatchText(currentFile.patch || "");
         setPatchError(null);
         setPatchLoading(false);
@@ -257,6 +325,7 @@ export function createDiffPanel(React, deps) {
       let cancelled = false;
       setPatchLoading(true);
       setPatchError(null);
+      setPatchTruncated(false);
       loadFilePatch(git, ctx.host, selectedRepo, currentFile, {
         mode,
         base: baseRef || undefined,
@@ -265,6 +334,7 @@ export function createDiffPanel(React, deps) {
         .then((res) => {
           if (cancelled) return;
           setPatchBinary(Boolean(res.binary));
+          setPatchTruncated(Boolean(res.truncated));
           setPatchText(res.patch || "");
           setPatchLoading(false);
         })
@@ -279,7 +349,7 @@ export function createDiffPanel(React, deps) {
       return () => {
         cancelled = true;
       };
-    }, [currentFile, isChatDiff, isDiffFile, selectedRepo, mode, baseRef, headRef, refreshTick]);
+    }, [currentFile, pendingApproval, isChatDiff, isDiffFile, selectedRepo, mode, baseRef, headRef, refreshTick]);
 
     const totals = React.useMemo(() => {
       let add = 0;
@@ -392,7 +462,11 @@ export function createDiffPanel(React, deps) {
                   className: "bwv-select bwv-grow",
                   "aria-label": "Worktree",
                   value: selectedRepo,
-                  onChange: (e) => setSelectedRepo(e.target.value),
+                  onChange: (e) => {
+                    setSelectedRepo(e.target.value);
+                    setBaseRef("");
+                    setHeadRef("HEAD");
+                  },
                 },
                 worktrees.length === 0
                   ? h("option", { value: "" }, "No git worktrees in channel")
@@ -591,7 +665,39 @@ export function createDiffPanel(React, deps) {
               if (drawerOpen) setDrawerOpen(false);
             },
           },
-          listError
+          pendingApproval
+            ? h(
+                "div",
+                { className: "bwv-scroll" },
+                h(
+                  "div",
+                  { className: "bwv-card" },
+                  h("div", { className: "bwv-title" }, "Approve repository before viewing diff"),
+                  h(
+                    "div",
+                    { className: "bwv-muted" },
+                    "Chat links never grant local repository access automatically. Approve this folder once to inspect its diffs:",
+                  ),
+                  h("div", { className: "bwv-chip", title: pendingApproval.root }, pendingApproval.root),
+                  h(
+                    "div",
+                    { className: "bwv-row", style: { marginTop: "6px" } },
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "bwv-btn bwv-btn-primary",
+                        onClick: () =>
+                          settingsStore.update({
+                            approvedRoots: [...new Set([...(settings.approvedRoots || []), pendingApproval.root])],
+                          }),
+                      },
+                      "Approve folder & open diff",
+                    ),
+                  ),
+                ),
+              )
+            : listError
             ? h("div", { className: "bwv-error", role: "alert" }, listError)
             : loadingFiles
               ? h("div", { className: "bwv-empty" }, "Loading diff…")
@@ -605,6 +711,17 @@ export function createDiffPanel(React, deps) {
                   )
                 : patchBinary
                   ? h("div", { className: "bwv-empty" }, `Binary file (${currentFile.path}): no text diff.`)
+                  : patchTruncated
+                    ? h(
+                        "div",
+                        { className: "bwv-scroll" },
+                        h(
+                          "div",
+                          { className: "bwv-muted", style: { marginBottom: "8px" } },
+                          `${currentFile.path} exceeded the diff size limit — showing truncated preview:`,
+                        ),
+                        h("pre", { className: "bwv-raw-diff" }, patchText),
+                      )
                   : patchError
                     ? h("div", { className: "bwv-error", role: "alert" }, patchError)
                     : patchLoading

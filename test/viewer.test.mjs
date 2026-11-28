@@ -27,6 +27,7 @@ import {
   listDiffFiles,
   loadFilePatch,
   parseCanvasFolders,
+  validateGitRef,
 } from "../src/git.js";
 import { createComposerBridge, formatCommentBlock } from "../src/composer-bridge.js";
 import { createSettingsStore } from "../src/settings.js";
@@ -130,8 +131,9 @@ test("targets: blocks path traversal and sibling-prefix escapes", () => {
   assert.equal(isPathInsideRoot("/repo/app/src/ok.ts", "/repo/app"), true);
 });
 
-test("targets: detects inline prose paths without false positives on URLs", () => {
-  const prose = "Check ./src/viewer.ts:42 and /Users/willem/spec.pdf but ignore https://diffs.com/a.ts";
+test("targets: detects inline prose paths without false positives on URLs or bare domains", () => {
+  const prose =
+    "Check ./src/viewer.ts:42 and /Users/willem/spec.pdf but ignore https://diffs.com/a.ts and localhost/index.html and foo.com/app.js";
   const ranges = findInlinePathRanges(prose);
   const tokens = ranges.map((r) => prose.slice(r.start, r.end));
   assert.deepEqual(tokens, ["./src/viewer.ts:42", "/Users/willem/spec.pdf"]);
@@ -268,19 +270,16 @@ test("git: parses workspace folders from Buzz managed Canvas header and markdown
     "/Users/willem/.buzz/REPOS/buzz-app",
     "~/projects/demo",
   ]);
+  assert.equal(validateGitRef("feature/viewer-1"), "feature/viewer-1");
+  assert.throws(() => validateGitRef("--output=/tmp/pwn"), /Invalid git ref/);
+  assert.throws(() => validateGitRef("main..HEAD"), /Invalid git ref/);
+  assert.throws(() => validateGitRef("HEAD@{0}"), /Invalid git ref/);
 });
 
-test("composer-bridge: routes to exact (scope, channel, thread), falls back to channel or clipboard, strips credentials", async () => {
+test("composer-bridge: routes to exact (scope, channel, thread), prefers thread even without scope, strips credentials", async () => {
   const bridge = createComposerBridge();
   const calls = [];
-  const offThread = bridge.register("scope-a", "chan-1", "root-1", {
-    disabled: false,
-    insertText: (text) => {
-      calls.push(["thread", text]);
-      return true;
-    },
-    focus: () => calls.push(["focus-thread"]),
-  });
+  // Register channel composer FIRST, then thread composer SECOND to verify two-pass scope-less lookup.
   bridge.register("scope-a", "chan-1", "", {
     disabled: false,
     insertText: (text) => {
@@ -289,17 +288,30 @@ test("composer-bridge: routes to exact (scope, channel, thread), falls back to c
     },
     focus: () => calls.push(["focus-channel"]),
   });
+  const offThread = bridge.register("scope-a", "chan-1", "root-1", {
+    disabled: false,
+    insertText: (text) => {
+      calls.push(["thread", text]);
+      return true;
+    },
+    focus: () => calls.push(["focus-thread"]),
+  });
 
   const block = formatCommentBlock({
     kind: "browser",
-    title: "Docs",
+    title: "[Docs] Guide",
     url: "https://alice:secret@diffs.com/docs",
     quote: "Line A\nLine B",
     note: "Can we check this?",
   });
   assert.ok(!block.includes("secret"));
-  assert.match(block, /\*\*Comment on \[Docs\]\(https:\/\/diffs\.com\/docs\)\*\*/);
+  assert.match(block, /\*\*Comment on \[Docs Guide\]\(https:\/\/diffs\.com\/docs\)\*\*/);
   assert.match(block, /> Line A\n> Line B/);
+
+  // Scope-less lookup (link-opened panel) must still match thread before channel.
+  const resNoScope = await bridge.deliver({ channelId: "chan-1", threadRootId: "root-1", text: block });
+  assert.equal(resNoScope.mode, "composer");
+  assert.equal(resNoScope.destination, "thread");
 
   const res1 = await bridge.deliver({ scope: "scope-a", channelId: "chan-1", threadRootId: "root-1", text: block });
   assert.equal(res1.mode, "composer");
@@ -310,7 +322,7 @@ test("composer-bridge: routes to exact (scope, channel, thread), falls back to c
   const res2 = await bridge.deliver({ scope: "scope-a", channelId: "chan-1", threadRootId: "root-1", text: block });
   assert.equal(res2.mode, "composer");
   assert.equal(res2.destination, "channel");
-  assert.equal(calls[2][0], "channel");
+  assert.equal(calls[4][0], "channel");
 
   let copied = "";
   const res3 = await bridge.deliver({
@@ -424,7 +436,7 @@ test("built plugin.js: loads cleanly as ESM and registers all Buzz contributions
   assert.equal(browserPanel.matches("https://changeset.buzz.changesets.invalid/?turn=1"), false);
   assert.equal(browserPanel.matches(buildBrowserTarget("https://diffs.com")), false);
 
-  assert.equal(links.length, 2);
+  assert.equal(links.length, 1);
   assert.equal(inlines.length, 1);
   assert.equal(accessories.length, 1);
   assert.equal(accessories[0].placement, "message");

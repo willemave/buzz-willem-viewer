@@ -16,6 +16,7 @@ import {
   summarizePatchFiles,
 } from "./targets.js";
 import { createBrowserPanel } from "./ui/BrowserPanel.js";
+import { createCommentStrip } from "./ui/CommentStrip.js";
 import { createDiffPanel } from "./ui/DiffPanel.js";
 import { createFilePanel } from "./ui/FilePanel.js";
 import { createSettingsCard } from "./ui/SettingsCard.js";
@@ -59,7 +60,6 @@ export function apply(ctx) {
   const runtime = {
     git: ctx.host?.spawn ? createGitRunner(ctx.host.spawn.bind(ctx.host)) : null,
     BrowserView: ctx.browser?.View || null,
-    browserAvailable: Boolean(ctx.browser?.available),
   };
 
   const wireOptional = (services, fn) => {
@@ -78,6 +78,7 @@ export function apply(ctx) {
 
   ctx.effect(() => injectViewerStyles());
 
+  const CommentStrip = createCommentStrip(React);
   const deps = {
     ctx,
     get git() {
@@ -86,6 +87,7 @@ export function apply(ctx) {
     get BrowserView() {
       return runtime.BrowserView;
     },
+    CommentStrip,
     settingsStore,
     composerBridge,
     chatDiffStore,
@@ -110,21 +112,15 @@ export function apply(ctx) {
     );
 
     const tabTitle = React.useMemo(() => {
-      if (!parsed) return "Viewer";
+      if (!parsed || parsed.kind === "browser") return undefined;
       if (parsed.kind === "diff") return parsed.file ? `Diff · ${baseName(parsed.file)}` : "Changes";
       if (parsed.kind === "chat-diff") return "Chat diff";
       if (parsed.kind === "diff-file") return `Diff · ${baseName(parsed.path)}`;
       if (parsed.kind === "file") return baseName(parsed.path) || "File";
-      if (parsed.kind === "browser") {
-        try {
-          return parsed.url ? new URL(parsed.url).hostname : "Browser";
-        } catch {
-          return "Browser";
-        }
-      }
       return "Viewer";
     }, [parsed]);
 
+    // Let BrowserHostView own the live webpage tab title for browser tabs.
     ctx.panels.useTabTitle?.(tabTitle);
 
     if (!parsed) {
@@ -186,11 +182,13 @@ export function apply(ctx) {
     component: ViewerRouter,
   });
 
-  // 2. Fallback browser panel & link decorator (order 100 catch-all): wired via ctx.inject(["browser"]).
+  // 2. Fallback browser panel (order 100 catch-all): wired via ctx.inject(["browser"]).
+  // Leave web link presentation to Buzz's bundled buzz.links renderer so authored link labels stay intact.
   wireOptional(["browser"], (scope) => {
-    // Capture View once per browser service instance so React keeps component identity stable.
-    runtime.BrowserView = scope.browser.View;
-    runtime.browserAvailable = Boolean(scope.browser.available);
+    // Capture View only once so React keeps a stable component identity and never remounts Wry.
+    if (!runtime.BrowserView && scope.browser?.View) {
+      runtime.BrowserView = scope.browser.View;
+    }
 
     scope.panels.register({
       id: "browser",
@@ -204,33 +202,6 @@ export function apply(ctx) {
         return isBrowsableWebUrl(url);
       },
       component: ViewerRouter,
-    });
-
-    scope.conversation.registerLink({
-      id: "viewer-web-link",
-      title: "Side-panel web link",
-      order: 100,
-      matches: (url) => {
-        if (!scope.browser.available) return false;
-        if (!settingsStore.snapshot().openWebLinksInViewer) return false;
-        return isBrowsableWebUrl(url);
-      },
-      component: ({ url }) => {
-        let short = url;
-        try {
-          const parsed = new URL(url);
-          const path = parsed.pathname === "/" ? "" : parsed.pathname;
-          short = `${parsed.hostname}${path.length > 36 ? `${path.slice(0, 35)}…` : path}`;
-        } catch {
-          // Keep raw URL on parse fallback.
-        }
-        return h(
-          "span",
-          { className: "bwv-link-chip" },
-          h("span", null, short),
-          h("span", { className: "bwv-link-badge" }, "WEB"),
-        );
-      },
     });
   });
 
@@ -310,11 +281,13 @@ export function apply(ctx) {
         settingsStore.snapshot,
         settingsStore.snapshot,
       );
-      if (!settings.showChatPatchButtons || !message) return null;
 
       const combinedPatch = React.useMemo(() => {
-        if (typeof message.diff === "string" && message.diff.trim()) return message.diff;
-        if (message.diff && typeof message.diff.patch === "string") return message.diff.patch;
+        if (!message) return "";
+        // Buzz's typed ChannelMessage.diff stores metadata while message.content holds the patch text.
+        if (message.diff && typeof message.content === "string" && message.content.trim()) {
+          return message.content;
+        }
         const blocks = extractChatDiffs(message.content);
         return blocks.length > 0 ? blocks.join("\n") : "";
       }, [message]);
@@ -324,7 +297,7 @@ export function apply(ctx) {
         [combinedPatch],
       );
 
-      if (!combinedPatch) return null;
+      if (!settings.showChatPatchButtons || !combinedPatch) return null;
 
       return h(
         "button",

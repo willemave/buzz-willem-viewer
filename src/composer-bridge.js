@@ -31,14 +31,18 @@ export function createComposerBridge() {
     }
     const channelTop = handles.get(keyFor(scope, channelId, ""));
     if (channelTop && !channelTop.disabled) return { handle: channelTop, destination: "channel" };
-    // Fallback when scope wasn't supplied by older panel host.
+    // Two-pass fallback when scope wasn't supplied by a link-opened panel:
+    // always prefer an exact thread composer before falling back to the channel composer.
     if (!scope) {
-      for (const [key, candidate] of handles.entries()) {
-        if (candidate.disabled) continue;
-        if (threadRootId && key.endsWith(`::${channelId}::${threadRootId}`)) {
-          return { handle: candidate, destination: "thread" };
+      if (threadRootId) {
+        for (const [key, candidate] of handles.entries()) {
+          if (!candidate.disabled && key.endsWith(`::${channelId}::${threadRootId}`)) {
+            return { handle: candidate, destination: "thread" };
+          }
         }
-        if (key.endsWith(`::${channelId}::`)) {
+      }
+      for (const [key, candidate] of handles.entries()) {
+        if (!candidate.disabled && key.endsWith(`::${channelId}::`)) {
           return { handle: candidate, destination: "channel" };
         }
       }
@@ -118,17 +122,20 @@ export function formatCommentBlock({
   const cleanNote = String(note || "").trim();
   const cleanQuote = String(quote || "").trim();
 
+  const safeLabel = (value) => String(value || "").trim().replace(/[[\]\r\n]/g, "");
+
   if (kind === "diff" || kind === "file") {
-    const loc = lineRange ? `${filePath}:${lineRange}` : filePath;
+    const loc = safeLabel(lineRange ? `${filePath}:${lineRange}` : filePath);
     if (loc) {
       const link = url ? `[${loc}](${url})` : `\`${loc}\``;
       lines.push(`**Comment on ${link}**`);
     }
   } else if (cleanUrl) {
-    const label = title ? `[${title.trim()}](${cleanUrl})` : cleanUrl;
+    const cleanTitle = safeLabel(title);
+    const label = cleanTitle ? `[${cleanTitle}](${cleanUrl})` : cleanUrl;
     lines.push(`**Comment on ${label}**`);
   } else if (title) {
-    lines.push(`**Comment on ${title.trim()}**`);
+    lines.push(`**Comment on ${safeLabel(title)}**`);
   }
 
   if (cleanQuote) {

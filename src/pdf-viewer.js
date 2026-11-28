@@ -32,6 +32,7 @@ export function createPdfViewer(React) {
       let loadedDoc = null;
       setLoading(true);
       setError(null);
+      setDoc(null);
       setPageNum(1);
 
       const task = pdfjsLib.getDocument({
@@ -69,6 +70,7 @@ export function createPdfViewer(React) {
       if (!doc || !canvasRef.current) return;
       let cancelled = false;
       let renderTask = null;
+      setError(null);
 
       doc
         .getPage(pageNum)

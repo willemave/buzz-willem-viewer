@@ -1,4 +1,3 @@
-export const VIEWER_SCHEME = "viewer:";
 export const DIFF_PREFIX = "viewer://diff";
 export const CHAT_DIFF_PREFIX = "viewer://chat-diff/";
 export const FILE_PREFIX = "viewer://file";
@@ -442,9 +441,13 @@ export function findInlinePathRanges(text) {
     const token = match[1];
     if (!token) continue;
     const offset = match.index + match[0].length - token.length;
-    // Skip URLs or emails right before the match.
+    // Skip URLs, emails, or bare domain-like prefixes (localhost/..., example.com/...).
     const prefix = text.slice(Math.max(0, offset - 8), offset);
     if (/(?:https?:|buzz:|nostr:|mailto:|@|\/\/)$/i.test(prefix)) continue;
+    const firstSeg = token.split("/")[0]?.toLowerCase() || "";
+    if (firstSeg === "localhost" || /\.(?:com|org|net|io|dev|app|ai|xyz|local|co|gov|edu)$/.test(firstSeg)) {
+      continue;
+    }
     const clean = stripLineAnchor(token).path;
     const ext = fileExtension(clean);
     if (!ext || !EXT_MAP[ext]) continue;

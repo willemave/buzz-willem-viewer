@@ -107,7 +107,10 @@ function extractPatchLineText(fileDiff, range) {
     for (const content of hunk.hunkContent || []) {
       if (content.type === "context") {
         const count = content.lines ?? 0;
-        const lines = fileDiff.additionLines || fileDiff.deletionLines || [];
+        const lines =
+          side === "deletions"
+            ? fileDiff.deletionLines || fileDiff.additionLines || []
+            : fileDiff.additionLines || fileDiff.deletionLines || [];
         for (let i = 0; i < count; i++) {
           const cur = side === "deletions" ? oldLine : newLine;
           if (cur >= start && cur <= end) {

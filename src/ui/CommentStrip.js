@@ -26,6 +26,22 @@ export function createCommentStrip(React) {
     const [noteDraft, setNoteDraft] = React.useState("");
     const [feedback, setFeedback] = React.useState("");
     const noteRef = React.useRef(null);
+    const timerRef = React.useRef(null);
+
+    const flashFeedback = React.useCallback((msg, ms = 3000) => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+      setFeedback(msg);
+      if (ms > 0) {
+        timerRef.current = setTimeout(() => {
+          timerRef.current = null;
+          setFeedback("");
+        }, ms);
+      }
+    }, []);
+
+    React.useEffect(() => () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    }, []);
 
     React.useEffect(() => {
       setUrlDraft(url);
@@ -66,18 +82,18 @@ export function createCommentStrip(React) {
         host,
       });
       if (result.ok) {
-        setFeedback(
+        flashFeedback(
           result.mode === "composer"
             ? result.destination === "thread"
               ? "Added to thread draft."
               : "Added to channel draft."
             : "Source chat closed — copied comment to clipboard.",
+          3200,
         );
         setNoteDraft("");
         setQuoteDraft("");
-        setTimeout(() => setFeedback(""), 3200);
       } else {
-        setFeedback("Could not reach chat composer or clipboard.");
+        flashFeedback("Could not reach chat composer or clipboard.", 3200);
       }
     };
 
@@ -94,8 +110,7 @@ export function createCommentStrip(React) {
       if (!text.trim()) return;
       if (host?.writeClipboardText) {
         await host.writeClipboardText(text);
-        setFeedback("Copied comment block.");
-        setTimeout(() => setFeedback(""), 2400);
+        flashFeedback("Copied comment block.", 2400);
       }
     };
 

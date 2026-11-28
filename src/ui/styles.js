@@ -7,8 +7,8 @@ export const VIEWER_CSS = `
   height: 100%;
   min-height: 0;
   width: 100%;
-  background: var(--bg-primary, #111317);
-  color: var(--text-primary, #e6e8ec);
+  background: var(--surface-panel, var(--bg-panel, #111317));
+  color: var(--text-standard, #e6e8ec);
   font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
   font-size: 13px;
 }
@@ -19,8 +19,8 @@ export const VIEWER_CSS = `
   align-items: center;
   gap: 6px;
   padding: 8px 10px;
-  border-bottom: 1px solid var(--border-subtle, rgba(128,128,128,0.22));
-  background: var(--bg-secondary, rgba(128,128,128,0.06));
+  border-bottom: 1px solid var(--border-standard, rgba(128,128,128,0.22));
+  background: var(--surface-base, var(--bg-app, rgba(128,128,128,0.06)));
   flex-shrink: 0;
 }
 
@@ -31,8 +31,8 @@ export const VIEWER_CSS = `
   justify-content: space-between;
   gap: 6px;
   padding: 6px 10px;
-  border-bottom: 1px solid var(--border-subtle, rgba(128,128,128,0.18));
-  background: var(--bg-primary, transparent);
+  border-bottom: 1px solid var(--border-standard, rgba(128,128,128,0.18));
+  background: var(--surface-panel, var(--bg-panel, transparent));
   flex-shrink: 0;
 }
 
@@ -57,7 +57,7 @@ export const VIEWER_CSS = `
 }
 
 .bwv-muted {
-  color: var(--text-muted, rgba(150,158,170,0.9));
+  color: var(--text-subtle, var(--text-metadata, rgba(150,158,170,0.9)));
   font-size: 12px;
 }
 
@@ -66,8 +66,8 @@ export const VIEWER_CSS = `
   height: 26px;
   padding: 0 8px;
   border-radius: 6px;
-  border: 1px solid var(--border-subtle, rgba(128,128,128,0.28));
-  background: var(--bg-primary, rgba(128,128,128,0.08));
+  border: 1px solid var(--border-standard, rgba(128,128,128,0.28));
+  background: var(--surface-panel, var(--bg-panel, rgba(128,128,128,0.08)));
   color: inherit;
   font-size: 12px;
   min-width: 0;
@@ -79,8 +79,8 @@ export const VIEWER_CSS = `
   box-sizing: border-box;
   padding: 6px 8px;
   border-radius: 6px;
-  border: 1px solid var(--border-subtle, rgba(128,128,128,0.28));
-  background: var(--bg-primary, rgba(128,128,128,0.08));
+  border: 1px solid var(--border-standard, rgba(128,128,128,0.28));
+  background: var(--surface-panel, var(--bg-panel, rgba(128,128,128,0.08)));
   color: inherit;
   font-family: inherit;
   font-size: 12px;
@@ -96,7 +96,7 @@ export const VIEWER_CSS = `
   height: 26px;
   padding: 0 8px;
   border-radius: 6px;
-  border: 1px solid var(--border-subtle, rgba(128,128,128,0.28));
+  border: 1px solid var(--border-standard, rgba(128,128,128,0.28));
   background: transparent;
   color: inherit;
   font-size: 12px;
@@ -115,14 +115,14 @@ export const VIEWER_CSS = `
 
 .bwv-btn-active,
 .bwv-btn-primary {
-  background: var(--accent, #2563eb);
-  border-color: var(--accent, #2563eb);
-  color: #fff;
+  background: var(--affordance-prominent, #2563eb);
+  border-color: var(--affordance-prominent, #2563eb);
+  color: var(--text-on-prominent, #fff);
 }
 
 .bwv-btn-primary:hover:not(:disabled) {
   filter: brightness(1.08);
-  background: var(--accent, #2563eb);
+  background: var(--affordance-prominent, #2563eb);
 }
 
 .bwv-body {
