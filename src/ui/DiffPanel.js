@@ -11,6 +11,7 @@ import {
   baseName,
   buildDiffTarget,
   buildFileTarget,
+  isAbsoluteLocalPath,
   isPathInsideRoot,
   opaqueRepoId,
   summarizePatchFiles,
@@ -225,11 +226,12 @@ export function createDiffPanel(React, deps) {
           const channelId = context?.channelId || channelContext?.channelId;
           const folders = await getWorkspaceFolders(ctx, channelId, settings.extraRoots);
           const candidateRoots = folders.map((dir) => ({ dir, label: baseName(dir) }));
+          const diffFileRoot = (parsed.ref ? repoRegistry.lookup(parsed.ref) : undefined) || parsed.root || folders[0];
           const res = await readApprovedLocalFile({
             host: ctx.host,
             git,
             rawPath: parsed.path,
-            activeRoot: parsed.root || folders[0],
+            activeRoot: diffFileRoot,
             roots: candidateRoots,
             approvedRoots: settings.approvedRoots,
             extraRoots: settings.extraRoots,
@@ -394,7 +396,17 @@ export function createDiffPanel(React, deps) {
     }, [files, treeQuery]);
 
     const shareableLink = React.useMemo(() => {
-      if (isChatDiff || isDiffFile) return target;
+      if (isChatDiff) return target;
+      if (isDiffFile) {
+        if (!parsed?.path || isAbsoluteLocalPath(parsed.path)) return "";
+        if (parsed.ref) return buildFileTarget({ path: parsed.path, ref: parsed.ref });
+        if (parsed.root) {
+          const ref = opaqueRepoId(parsed.root);
+          repoRegistry.remember(ref, parsed.root);
+          return buildFileTarget({ path: parsed.path, ref });
+        }
+        return buildFileTarget({ path: parsed.path });
+      }
       if (!selectedRepo) return target;
       const ref = opaqueRepoId(selectedRepo);
       repoRegistry.remember(ref, selectedRepo);
@@ -405,10 +417,10 @@ export function createDiffPanel(React, deps) {
         head: mode === "range" ? headRef || undefined : undefined,
         file: currentFile?.path,
       });
-    }, [isChatDiff, isDiffFile, selectedRepo, mode, baseRef, headRef, currentFile?.path, target, repoRegistry]);
+    }, [isChatDiff, isDiffFile, parsed?.path, parsed?.ref, parsed?.root, selectedRepo, mode, baseRef, headRef, currentFile?.path, target, repoRegistry]);
 
     const handleCopyLink = async () => {
-      if (!ctx.host?.writeClipboardText) return;
+      if (!ctx.host?.writeClipboardText || !shareableLink) return;
       await ctx.host.writeClipboardText(`[View diff](${shareableLink})`);
       setCopiedLink(true);
       setTimeout(() => setCopiedLink(false), 1800);
@@ -558,16 +570,18 @@ export function createDiffPanel(React, deps) {
               ),
             )
           : h("span", { className: "bwv-title bwv-grow" }, compareLabel || "Diff"),
-        h(
-          "button",
-          {
-            type: "button",
-            className: "bwv-btn",
-            onClick: () => void handleCopyLink(),
-            title: "Copy clickable Markdown diff link",
-          },
-          copiedLink ? "Copied" : "Copy link",
-        ),
+        shareableLink
+          ? h(
+              "button",
+              {
+                type: "button",
+                className: "bwv-btn",
+                onClick: () => void handleCopyLink(),
+                title: "Copy clickable Markdown diff link",
+              },
+              copiedLink ? "Copied" : "Copy link",
+            )
+          : null,
       ),
 
       // Secondary file picker bar (narrow-first sticky controls)
