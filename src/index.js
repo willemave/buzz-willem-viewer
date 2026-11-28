@@ -1,4 +1,4 @@
-import { createChatDiffStore, createComposerBridge } from "./composer-bridge.js";
+import { createChatDiffStore, createComposerBridge, createRepoRegistry } from "./composer-bridge.js";
 import { createGitRunner } from "./git.js";
 import { createSettingsStore } from "./settings.js";
 import {
@@ -12,6 +12,7 @@ import {
   extractChatDiffs,
   findInlinePathRanges,
   isBrowsableWebUrl,
+  opaqueRepoId,
   parseViewerTarget,
   summarizePatchFiles,
 } from "./targets.js";
@@ -23,11 +24,9 @@ import { createSettingsCard } from "./ui/SettingsCard.js";
 import { injectViewerStyles } from "./ui/styles.js";
 
 const AGENT_DIFF_INSTRUCTIONS = [
-  "When you make code changes or discuss a diff, call `viewer_diff_link` (or emit a `viewer://diff` link) so the user can open it in the Buzz side viewer:",
-  "- Working tree changes: `[View diff](viewer://diff?repo=<absolute-repo-or-worktree-path>&mode=working)`",
-  "- Branch changes vs base: `[View diff](viewer://diff?repo=<path>&mode=branch&base=main&head=HEAD)`",
-  "- Specific file subset: `[View diff](viewer://diff?repo=<path>&mode=working&files=src/a.ts,src/b.ts)`",
-  "Link referenced local files as Markdown links (for example `[file.ts](path/to/file.ts#L10-L25)`) so clicking opens them in the side viewer.",
+  "When you make code changes or discuss a diff, call `viewer_diff_link` to get a clickable `[View diff](viewer://diff?ref=...)` link for the Buzz side viewer.",
+  "Do not paste raw absolute machine checkout paths into chat links; `viewer_diff_link` mints an opaque local reference automatically.",
+  "Use repository-relative Markdown links for referenced files (for example `[file.ts](src/file.ts#L10-L25)`) so clicking opens them in the side viewer.",
 ].join("\n");
 
 const BADGE_LABELS = Object.freeze({
@@ -55,6 +54,7 @@ export function apply(ctx) {
   const settingsStore = createSettingsStore();
   const composerBridge = createComposerBridge();
   const chatDiffStore = createChatDiffStore();
+  const repoRegistry = createRepoRegistry();
 
   // Mutable capability holder populated via ctx.inject so optional services wire in any order.
   const runtime = {
@@ -91,6 +91,7 @@ export function apply(ctx) {
     settingsStore,
     composerBridge,
     chatDiffStore,
+    repoRegistry,
   };
   const DiffPanel = createDiffPanel(React, deps);
   const FilePanel = createFilePanel(React, deps);
@@ -123,16 +124,18 @@ export function apply(ctx) {
     // Let BrowserHostView own the live webpage tab title for browser tabs.
     ctx.panels.useTabTitle?.(tabTitle);
 
+    const activeScope = channelContext?.scope || ctx.relay?.snapshot?.()?.scope;
+
     if (!parsed) {
       return h("div", { className: "bwv-empty" }, `Unsupported viewer target: ${target}`);
     }
     if (parsed.kind === "diff" || parsed.kind === "chat-diff" || parsed.kind === "diff-file") {
-      return h(DiffPanel, { target, parsed, context, channelContext, open: context?.open });
+      return h(DiffPanel, { target, parsed, context, channelContext, activeScope, open: context?.open });
     }
     if (parsed.kind === "file") {
-      return h(FilePanel, { target, parsed, context, channelContext, open: context?.open });
+      return h(FilePanel, { target, parsed, context, channelContext, activeScope, open: context?.open });
     }
-    return h(BrowserPanel, { target, parsed, context, channelContext });
+    return h(BrowserPanel, { target, parsed, context, channelContext, activeScope });
   }
 
   function ChannelViewerLauncher({ toggle, open, pressed }) {
@@ -382,12 +385,17 @@ export function apply(ctx) {
         call: async (_client, _context, args) => {
           const repo = typeof args?.repo === "string" ? args.repo.trim() : "";
           if (!repo) throw new Error("repo is required");
+          const canonical = ctx.host?.resolveDirectory
+            ? await ctx.host.resolveDirectory(repo, { create: false }).catch(() => repo)
+            : repo;
+          const ref = opaqueRepoId(canonical);
+          repoRegistry.remember(ref, canonical);
           const mode = typeof args?.mode === "string" ? args.mode : "working";
           const files = Array.isArray(args?.files)
             ? args.files.filter((f) => typeof f === "string" && f.trim()).map((f) => f.trim())
             : [];
           const url = buildDiffTarget({
-            repo,
+            ref,
             mode,
             base: typeof args?.base === "string" ? args.base.trim() || undefined : undefined,
             head: typeof args?.head === "string" ? args.head.trim() || undefined : undefined,
@@ -400,7 +408,7 @@ export function apply(ctx) {
               : files.length > 0
                 ? `View diff (${files.length} ${files.length === 1 ? "file" : "files"})`
                 : "View diff";
-          return JSON.stringify({ url, markdown: `[${label}](${url})` }, null, 2);
+          return JSON.stringify({ ref, url, markdown: `[${label}](${url})` }, null, 2);
         },
       });
     }

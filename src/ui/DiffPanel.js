@@ -6,14 +6,13 @@ import {
   loadFilePatch,
 } from "../git.js";
 import { createPierreDiffView } from "../pierre.js";
+import { canonicalizeRoots, checkRootApproval, readApprovedLocalFile } from "../safe-fs.js";
 import {
   baseName,
   buildDiffTarget,
   buildFileTarget,
-  dirName,
-  isAbsoluteLocalPath,
   isPathInsideRoot,
-  resolveInsideRoot,
+  opaqueRepoId,
   summarizePatchFiles,
 } from "../targets.js";
 
@@ -33,13 +32,15 @@ export function createDiffPanel(React, deps) {
   const PierreDiffView = createPierreDiffView(React);
   const { CommentStrip } = deps;
 
-  return function DiffPanel({ target, parsed, context, channelContext, open }) {
-    const { ctx, git, settingsStore, composerBridge, chatDiffStore } = deps;
+  return function DiffPanel({ target, parsed, context, channelContext, activeScope, open }) {
+    const { ctx, git, settingsStore, composerBridge, chatDiffStore, repoRegistry } = deps;
     const settings = React.useSyncExternalStore(
       settingsStore.subscribe,
       settingsStore.snapshot,
       settingsStore.snapshot,
     );
+
+    const requestedRepo = parsed?.ref ? repoRegistry.lookup(parsed.ref) || "" : parsed?.repo || "";
 
     const panelRef = React.useRef(null);
     const [paneWidth, setPaneWidth] = React.useState(520);
@@ -48,7 +49,7 @@ export function createDiffPanel(React, deps) {
     const [treeQuery, setTreeQuery] = React.useState("");
 
     const [worktrees, setWorktrees] = React.useState([]);
-    const [selectedRepo, setSelectedRepo] = React.useState(parsed?.repo || "");
+    const [selectedRepo, setSelectedRepo] = React.useState(requestedRepo);
     const [mode, setMode] = React.useState(
       parsed?.mode || (parsed?.base ? "branch" : "working"),
     );
@@ -103,7 +104,7 @@ export function createDiffPanel(React, deps) {
 
     const dockRail = paneWidth >= RAIL_BREAKPOINT_PX;
 
-    // Load worktrees for live git diff mode.
+    // Discover worktrees ONLY inside already-approved folders (never spawn git before approval).
     React.useEffect(() => {
       if (isChatDiff || isDiffFile || !git) return;
       let cancelled = false;
@@ -111,21 +112,44 @@ export function createDiffPanel(React, deps) {
       (async () => {
         const channelId = context?.channelId || channelContext?.channelId;
         const folders = await getWorkspaceFolders(ctx, channelId, settings.extraRoots);
-        if (parsed?.repo && !folders.includes(parsed.repo)) {
-          folders.unshift(parsed.repo);
+        const approved = await canonicalizeRoots(ctx.host, [
+          ...(settings.approvedRoots || []),
+          ...(settings.extraRoots || []),
+        ]);
+
+        const approvedFolders = [];
+        let firstUnapproved = "";
+        for (const folder of folders) {
+          const canonical = ctx.host?.resolveDirectory
+            ? await ctx.host.resolveDirectory(folder, { create: false }).catch(() => "")
+            : folder;
+          if (!canonical) continue;
+          if (approved.some((root) => isPathInsideRoot(canonical, root))) {
+            approvedFolders.push(canonical);
+          } else if (!firstUnapproved) {
+            firstUnapproved = canonical;
+          }
         }
-        const discovered = await discoverWorktrees(git, folders);
+
+        const discovered =
+          approvedFolders.length > 0 ? await discoverWorktrees(git, approvedFolders) : [];
         if (cancelled) return;
+        for (const wt of discovered) repoRegistry.remember(opaqueRepoId(wt.dir), wt.dir);
         setWorktrees(discovered);
         setSelectedRepo((prev) => {
-          if (parsed?.repo) {
+          if (parsed?.ref) {
+            const byRef = discovered.find((w) => opaqueRepoId(w.dir) === parsed.ref);
+            if (byRef) return byRef.dir;
+            if (requestedRepo) return requestedRepo;
+          }
+          if (requestedRepo) {
             const matched = discovered.find(
-              (w) => w.dir === parsed.repo || w.name === parsed.repo || w.branch === parsed.repo,
+              (w) => w.dir === requestedRepo || w.name === requestedRepo || w.branch === requestedRepo,
             );
-            return matched ? matched.dir : parsed.repo;
+            return matched ? matched.dir : requestedRepo;
           }
           if (prev && discovered.some((w) => w.dir === prev)) return prev;
-          return discovered[0]?.dir || "";
+          return discovered[0]?.dir || firstUnapproved || "";
         });
       })().catch(() => {
         if (!cancelled) setWorktrees([]);
@@ -134,38 +158,39 @@ export function createDiffPanel(React, deps) {
       return () => {
         cancelled = true;
       };
-    }, [isChatDiff, isDiffFile, context?.channelId, channelContext?.channelId, parsed?.repo, settings.extraRoots, refreshTick]);
+    }, [
+      isChatDiff,
+      isDiffFile,
+      context?.channelId,
+      channelContext?.channelId,
+      parsed?.ref,
+      requestedRepo,
+      settings.approvedRoots,
+      settings.extraRoots,
+      refreshTick,
+    ]);
 
-    // Load git refs for branch/range pickers when selectedRepo changes.
+    // Load git refs ONLY after selectedRepo passes folder approval.
     React.useEffect(() => {
-      if (isChatDiff || isDiffFile || !git || !selectedRepo) return;
+      if (isChatDiff || isDiffFile || !git || !selectedRepo || pendingApproval) return;
       let cancelled = false;
-      listRefs(git, selectedRepo).then((found) => {
-        if (!cancelled) setRefs(found);
-      });
+      checkRootApproval({
+        host: ctx.host,
+        candidateDir: selectedRepo,
+        approvedRoots: settings.approvedRoots,
+        extraRoots: settings.extraRoots,
+      })
+        .then((res) => (res.approved ? listRefs(git, res.canonical) : []))
+        .then((found) => {
+          if (!cancelled) setRefs(found);
+        })
+        .catch(() => {
+          if (!cancelled) setRefs([]);
+        });
       return () => {
         cancelled = true;
       };
-    }, [isChatDiff, isDiffFile, selectedRepo]);
-
-    const isRootApproved = React.useCallback(
-      async (candidateDir) => {
-        if (!candidateDir) return { approved: false, canonical: "" };
-        const canonical = ctx.host?.resolveDirectory
-          ? await ctx.host.resolveDirectory(candidateDir, { create: false }).catch(() => candidateDir)
-          : candidateDir;
-        const rawApproved = [...(settings.approvedRoots || []), ...(settings.extraRoots || [])];
-        for (const root of rawApproved) {
-          const resolved =
-            ctx.host?.resolveDirectory && root.startsWith("~")
-              ? await ctx.host.resolveDirectory(root, { create: false }).catch(() => root)
-              : root;
-          if (isPathInsideRoot(canonical, resolved)) return { approved: true, canonical };
-        }
-        return { approved: false, canonical };
-      },
-      [ctx.host, settings.approvedRoots, settings.extraRoots],
-    );
+    }, [isChatDiff, isDiffFile, selectedRepo, pendingApproval, settings.approvedRoots, settings.extraRoots]);
 
     // Load file list (either chat-diff, local .diff file, or live git worktree).
     React.useEffect(() => {
@@ -192,37 +217,26 @@ export function createDiffPanel(React, deps) {
         }
 
         if (isDiffFile) {
-          if (!ctx.host?.readFile) throw new Error("File access requires Buzz desktop.");
-          let targetPath = parsed.path;
-          let cwd;
-          if (!isAbsoluteLocalPath(parsed.path)) {
-            const channelId = context?.channelId || channelContext?.channelId;
-            const folders = await getWorkspaceFolders(ctx, channelId, settings.extraRoots);
-            const activeRoot = folders[0];
-            if (!activeRoot) {
-              throw new Error("No workspace folder configured to resolve this patch path.");
-            }
-            const canonicalRoot = ctx.host.resolveDirectory
-              ? await ctx.host.resolveDirectory(activeRoot, { create: false })
-              : activeRoot;
-            const safeJoined = resolveInsideRoot(canonicalRoot, parsed.path);
-            if (!safeJoined) throw new Error(`Blocked patch path outside workspace: ${parsed.path}`);
-            targetPath = safeJoined;
-            cwd = canonicalRoot;
-          }
-          const parent = dirName(targetPath);
-          const check = await isRootApproved(cwd || parent);
-          if (!check.approved) {
-            if (!cancelled) {
-              setPendingApproval({ root: check.canonical, detail: targetPath });
-              setLoadingFiles(false);
-            }
+          const channelId = context?.channelId || channelContext?.channelId;
+          const folders = await getWorkspaceFolders(ctx, channelId, settings.extraRoots);
+          const candidateRoots = folders.map((dir) => ({ dir, label: baseName(dir) }));
+          const res = await readApprovedLocalFile({
+            host: ctx.host,
+            git,
+            rawPath: parsed.path,
+            activeRoot: parsed.root || folders[0],
+            roots: candidateRoots,
+            approvedRoots: settings.approvedRoots,
+            extraRoots: settings.extraRoots,
+          });
+          if (cancelled) return;
+          if (res.status === "needs-approval") {
+            setPendingApproval({ root: res.approvalRoot, detail: res.path });
+            setLoadingFiles(false);
             return;
           }
-          const bytes = await ctx.host.readFile(targetPath, cwd ? { cwd } : {});
-          const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+          const text = new TextDecoder("utf-8", { fatal: false }).decode(res.bytes);
           const summary = summarizePatchFiles(text);
-          if (cancelled) return;
           setFiles(summary);
           setCompareLabel(baseName(parsed.path));
           setActiveFile((prev) =>
@@ -242,7 +256,12 @@ export function createDiffPanel(React, deps) {
           return;
         }
 
-        const repoCheck = await isRootApproved(selectedRepo);
+        const repoCheck = await checkRootApproval({
+          host: ctx.host,
+          candidateDir: selectedRepo,
+          approvedRoots: settings.approvedRoots,
+          extraRoots: settings.extraRoots,
+        });
         if (!repoCheck.approved) {
           if (!cancelled) {
             setPendingApproval({ root: repoCheck.canonical, detail: selectedRepo });
@@ -253,7 +272,7 @@ export function createDiffPanel(React, deps) {
         }
 
         const filterFiles = filterKey ? filterKey.split(",") : [];
-        const result = await listDiffFiles(git, selectedRepo, {
+        const result = await listDiffFiles(git, repoCheck.canonical, {
           mode,
           base: baseRef || undefined,
           head: headRef || "HEAD",
@@ -284,6 +303,7 @@ export function createDiffPanel(React, deps) {
       isDiffFile,
       parsed?.id,
       parsed?.path,
+      parsed?.root,
       parsed?.file,
       selectedRepo,
       mode,
@@ -291,9 +311,9 @@ export function createDiffPanel(React, deps) {
       headRef,
       filterKey,
       refreshTick,
-      isRootApproved,
       context?.channelId,
       channelContext?.channelId,
+      settings.approvedRoots,
       settings.extraRoots,
     ]);
 
@@ -370,14 +390,16 @@ export function createDiffPanel(React, deps) {
     const shareableLink = React.useMemo(() => {
       if (isChatDiff || isDiffFile) return target;
       if (!selectedRepo) return target;
+      const ref = opaqueRepoId(selectedRepo);
+      repoRegistry.remember(ref, selectedRepo);
       return buildDiffTarget({
-        repo: selectedRepo,
+        ref,
         mode,
         base: mode === "branch" || mode === "range" ? baseRef || undefined : undefined,
         head: mode === "range" ? headRef || undefined : undefined,
         file: currentFile?.path,
       });
-    }, [isChatDiff, isDiffFile, selectedRepo, mode, baseRef, headRef, currentFile?.path, target]);
+    }, [isChatDiff, isDiffFile, selectedRepo, mode, baseRef, headRef, currentFile?.path, target, repoRegistry]);
 
     const handleCopyLink = async () => {
       if (!ctx.host?.writeClipboardText) return;
@@ -744,7 +766,7 @@ export function createDiffPanel(React, deps) {
         lineRange: commentCtx.lineRange,
         initialQuote: commentCtx.quote,
         openSignal: commentCtx.signal,
-        scope: channelContext?.scope,
+        scope: activeScope,
         channelId: context?.channelId || channelContext?.channelId,
         threadRootId: context?.rootId || channelContext?.threadId,
         composerBridge,

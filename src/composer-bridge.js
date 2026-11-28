@@ -1,6 +1,6 @@
 import { stripUrlCredentials } from "./targets.js";
 
-/** Tracks mounted conversation composers keyed by (scope, channelId, threadRootId). */
+/** Tracks mounted conversation composers strictly scoped by (scope, channelId, threadRootId). */
 export function createComposerBridge() {
   const handles = new Map();
   const listeners = new Set();
@@ -23,30 +23,35 @@ export function createComposerBridge() {
     };
   }
 
+  /**
+   * Resolves a mounted composer ONLY within the verified session scope.
+   * Never crosses session scopes, and never silently reroutes a closed thread
+   * into the channel composer when another thread is open or when a thread
+   * composer is explicitly expected.
+   */
   function resolve(scope, channelId, threadRootId) {
-    if (!channelId) return undefined;
+    if (!scope || !channelId) return undefined;
     if (threadRootId) {
       const exact = handles.get(keyFor(scope, channelId, threadRootId));
       if (exact && !exact.disabled) return { handle: exact, destination: "thread" };
+      // Only allow channel fallback when no thread composers are active in this channel
+      // (covers continuous personal chats where top-level messages carry rootId = row.id).
+      const prefix = `${scope}::${channelId}::`;
+      let hasAnyThread = false;
+      for (const [key, candidate] of handles.entries()) {
+        if (!candidate.disabled && key.startsWith(prefix) && key !== prefix) {
+          hasAnyThread = true;
+          break;
+        }
+      }
+      if (!hasAnyThread) {
+        const channelTop = handles.get(prefix);
+        if (channelTop && !channelTop.disabled) return { handle: channelTop, destination: "channel" };
+      }
+      return undefined;
     }
     const channelTop = handles.get(keyFor(scope, channelId, ""));
     if (channelTop && !channelTop.disabled) return { handle: channelTop, destination: "channel" };
-    // Two-pass fallback when scope wasn't supplied by a link-opened panel:
-    // always prefer an exact thread composer before falling back to the channel composer.
-    if (!scope) {
-      if (threadRootId) {
-        for (const [key, candidate] of handles.entries()) {
-          if (!candidate.disabled && key.endsWith(`::${channelId}::${threadRootId}`)) {
-            return { handle: candidate, destination: "thread" };
-          }
-        }
-      }
-      for (const [key, candidate] of handles.entries()) {
-        if (!candidate.disabled && key.endsWith(`::${channelId}::`)) {
-          return { handle: candidate, destination: "channel" };
-        }
-      }
-    }
     return undefined;
   }
 
@@ -86,6 +91,55 @@ export function createComposerBridge() {
   };
 }
 
+/** Local persistent opaque repo ID registry so chat links never expose machine paths. */
+export function createRepoRegistry(storage = typeof localStorage !== "undefined" ? localStorage : undefined) {
+  const STORAGE_KEY = "buzz-willem-viewer.repo-refs.v1";
+  const map = new Map();
+
+  if (storage) {
+    try {
+      const raw = storage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          for (const [k, v] of Object.entries(parsed)) {
+            if (typeof k === "string" && typeof v === "string") map.set(k, v);
+          }
+        }
+      }
+    } catch {
+      // Ignore corrupt registry entries.
+    }
+  }
+
+  const persist = () => {
+    if (!storage) return;
+    try {
+      storage.setItem(STORAGE_KEY, JSON.stringify(Object.fromEntries(map.entries())));
+    } catch {
+      // Ignore storage quota errors.
+    }
+  };
+
+  return {
+    remember(id, canonicalDir) {
+      if (!id || !canonicalDir) return;
+      if (map.get(id) !== canonicalDir) {
+        map.set(id, canonicalDir);
+        while (map.size > 100) {
+          const oldest = map.keys().next().value;
+          if (oldest !== undefined) map.delete(oldest);
+          else break;
+        }
+        persist();
+      }
+    },
+    lookup(id) {
+      return id ? map.get(id) : undefined;
+    },
+  };
+}
+
 /** In-memory LRU store for chat-embedded diff sets opened from message accessories. */
 export function createChatDiffStore(maxEntries = 100) {
   const entries = new Map();
@@ -121,7 +175,6 @@ export function formatCommentBlock({
   const cleanUrl = url ? stripUrlCredentials(url.trim()) : "";
   const cleanNote = String(note || "").trim();
   const cleanQuote = String(quote || "").trim();
-
   const safeLabel = (value) => String(value || "").trim().replace(/[[\]\r\n]/g, "");
 
   if (kind === "diff" || kind === "file") {

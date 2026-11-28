@@ -1,6 +1,7 @@
 import { discoverWorktrees, getWorkspaceFolders } from "../git.js";
 import { createPdfViewer } from "../pdf-viewer.js";
 import { highlightCodeLines, useColorMode } from "../pierre.js";
+import { canonicalizeRoots, readApprovedLocalFile } from "../safe-fs.js";
 import {
   baseName,
   buildBrowserTarget,
@@ -116,7 +117,7 @@ export function createFilePanel(React, deps) {
   const { CommentStrip } = deps;
   const JsonNode = createJsonTree(React);
 
-  return function FilePanel({ parsed, context, channelContext, open }) {
+  return function FilePanel({ parsed, context, channelContext, activeScope, open }) {
     const { ctx, git, settingsStore, composerBridge } = deps;
     const settings = React.useSyncExternalStore(
       settingsStore.subscribe,
@@ -172,11 +173,24 @@ export function createFilePanel(React, deps) {
         };
 
         if (parsed.root) await add(parsed.root, baseName(parsed.root));
-        if (git && folders.length > 0) {
-          const wts = await discoverWorktrees(git, folders);
+        const approved = await canonicalizeRoots(ctx.host, [
+          ...(settings.approvedRoots || []),
+          ...(settings.extraRoots || []),
+        ]);
+        const approvedFolders = [];
+        for (const f of folders) {
+          await add(f, baseName(f));
+          const canonical = ctx.host?.resolveDirectory
+            ? await ctx.host.resolveDirectory(f, { create: false }).catch(() => "")
+            : f;
+          if (canonical && approved.some((root) => isPathInsideRoot(canonical, root))) {
+            approvedFolders.push(canonical);
+          }
+        }
+        if (git && approvedFolders.length > 0) {
+          const wts = await discoverWorktrees(git, approvedFolders);
           for (const wt of wts) await add(wt.dir, wt.label);
         }
-        for (const f of folders) await add(f, baseName(f));
         if (cancelled) return;
         setRoots(candidates);
         if (!isAbs && candidates.length > 0 && !selectedRoot) {
@@ -190,15 +204,10 @@ export function createFilePanel(React, deps) {
       return () => {
         cancelled = true;
       };
-    }, [context?.channelId, channelContext?.channelId, parsed.root, settings.extraRoots, isAbs]);
+    }, [context?.channelId, channelContext?.channelId, parsed.root, settings.approvedRoots, settings.extraRoots, isAbs]);
 
-    // Read file bytes with canonical containment checks for relative paths.
+    // Read file bytes via the single safe-fs boundary (containment + approval + non-symlink check).
     React.useEffect(() => {
-      if (!ctx.host?.readFile) {
-        setError("Local file viewing requires Buzz desktop.");
-        setLoading(false);
-        return;
-      }
       if (!rootsLoaded) return;
 
       let cancelled = false;
@@ -207,93 +216,37 @@ export function createFilePanel(React, deps) {
       setPendingApproval(null);
       setBytes(null);
 
-      (async () => {
-        let targetPath = parsed.path;
-        let approvalRoot = "";
-        let cwd;
-
-        if (!isAbs) {
-          const activeRoot = selectedRoot || roots[0]?.dir;
-          if (!activeRoot) {
-            throw new Error(
-              "No workspace folder configured for this chat. Add a repository folder to the channel Canvas or under Settings → Plugins → Willem Viewer.",
-            );
+      readApprovedLocalFile({
+        host: ctx.host,
+        git,
+        rawPath: parsed.path,
+        activeRoot: selectedRoot,
+        roots,
+        approvedRoots: settings.approvedRoots,
+        extraRoots: settings.extraRoots,
+      })
+        .then((res) => {
+          if (cancelled) return;
+          if (res.status === "needs-approval") {
+            setPendingApproval({ root: res.approvalRoot, path: res.path });
+            setLoading(false);
+            return;
           }
-          const canonicalRoot = ctx.host.resolveDirectory
-            ? await ctx.host.resolveDirectory(activeRoot, { create: false })
-            : activeRoot;
-          const safeJoined = resolveInsideRoot(canonicalRoot, parsed.path);
-          if (!safeJoined) {
-            throw new Error(`Blocked path outside workspace root: ${parsed.path}`);
-          }
-          let finalPath = safeJoined;
-          if (ctx.host.resolveDirectory) {
-            const parent = dirName(safeJoined);
-            const canonicalParent = await ctx.host.resolveDirectory(parent, { create: false });
-            if (!isPathInsideRoot(canonicalParent, canonicalRoot)) {
-              throw new Error(`Blocked symlink path outside approved root: ${parsed.path}`);
-            }
-            finalPath = `${canonicalParent}/${baseName(safeJoined)}`;
-          }
-          // Reject tracked git symlinks (mode 120000) so readFile cannot follow a final-component symlink escape.
-          if (git) {
-            const relInside = finalPath.slice(canonicalRoot.length).replace(/^\/+/, "");
-            const stage = await git(
-              ["-C", canonicalRoot, "ls-files", "--stage", "--", `:(top,literal)${relInside}`],
-            ).catch(() => "");
-            if (/^120000\s/.test(stage.trim())) {
-              throw new Error(`Blocked symbolic link file: ${parsed.path}`);
-            }
-          }
-          approvalRoot = canonicalRoot;
-          targetPath = finalPath;
-          cwd = canonicalRoot;
-        } else {
-          let canonicalParent = dirName(parsed.path);
-          if (ctx.host.resolveDirectory) {
-            canonicalParent = await ctx.host.resolveDirectory(canonicalParent, { create: false });
-            targetPath = `${canonicalParent}/${baseName(parsed.path)}`;
-          }
-          const matchingRoot = roots.find((r) => isPathInsideRoot(canonicalParent, r.dir));
-          approvalRoot = matchingRoot ? matchingRoot.dir : canonicalParent;
-        }
-
-        // Canonicalize extraRoots so tilde paths match canonical approvalRoot.
-        const rawApproved = [...(settings.approvedRoots || []), ...(settings.extraRoots || [])];
-        const canonicalApproved = [];
-        for (const root of rawApproved) {
-          if (ctx.host.resolveDirectory && root.startsWith("~")) {
-            const resolved = await ctx.host.resolveDirectory(root, { create: false }).catch(() => root);
-            canonicalApproved.push(resolved);
-          } else {
-            canonicalApproved.push(root);
-          }
-        }
-        const isApproved = canonicalApproved.some((root) => isPathInsideRoot(approvalRoot, root));
-        if (!isApproved) {
+          setResolvedPath(res.path);
+          setBytes(res.bytes);
+          setLoading(false);
+        })
+        .catch((err) => {
           if (!cancelled) {
-            setPendingApproval({ root: approvalRoot, path: targetPath });
+            setError(err instanceof Error ? err.message : String(err));
             setLoading(false);
           }
-          return;
-        }
-
-        const data = await ctx.host.readFile(targetPath, cwd ? { cwd } : {});
-        if (cancelled) return;
-        setResolvedPath(targetPath);
-        setBytes(data);
-        setLoading(false);
-      })().catch((err) => {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : String(err));
-          setLoading(false);
-        }
-      });
+        });
 
       return () => {
         cancelled = true;
       };
-    }, [parsed.path, isAbs, selectedRoot, roots, rootsLoaded, settings.approvedRoots, settings.extraRoots]);
+    }, [parsed.path, selectedRoot, roots, rootsLoaded, settings.approvedRoots, settings.extraRoots]);
 
     // Manage Blob URL lifecycle for image/video/audio previews.
     React.useEffect(() => {
@@ -659,7 +612,7 @@ export function createFilePanel(React, deps) {
         lineRange: commentCtx.lineRange,
         initialQuote: commentCtx.quote,
         openSignal: commentCtx.signal,
-        scope: channelContext?.scope,
+        scope: activeScope,
         channelId: context?.channelId || channelContext?.channelId,
         threadRootId: context?.rootId || channelContext?.threadId,
         composerBridge,

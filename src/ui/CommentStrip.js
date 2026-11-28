@@ -82,16 +82,17 @@ export function createCommentStrip(React) {
         host,
       });
       if (result.ok) {
-        flashFeedback(
-          result.mode === "composer"
-            ? result.destination === "thread"
-              ? "Added to thread draft."
-              : "Added to channel draft."
-            : "Source chat closed — copied comment to clipboard.",
-          3200,
-        );
-        setNoteDraft("");
-        setQuoteDraft("");
+        if (result.mode === "composer") {
+          flashFeedback(
+            result.destination === "thread" ? "Added to thread draft." : "Added to channel draft.",
+            3200,
+          );
+          setNoteDraft("");
+          setQuoteDraft("");
+        } else {
+          // Keep draft intact in the viewer when source composer is closed.
+          flashFeedback("Source chat closed — copied comment to clipboard (draft kept).", 3500);
+        }
       } else {
         flashFeedback("Could not reach chat composer or clipboard.", 3200);
       }

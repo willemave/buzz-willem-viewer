@@ -1,4 +1,5 @@
-import { baseName, normalizePosixPath } from "./targets.js";
+import { assertRegularFile } from "./safe-fs.js";
+import { baseName, dirName, isPathInsideRoot, normalizePosixPath, resolveInsideRoot } from "./targets.js";
 
 export const MAX_PATCH_BYTES = 250_000;
 export const MAX_LIST_BYTES = 8 * 1024 * 1024;
@@ -24,7 +25,10 @@ const STATUS_MAP = {
 
 /** Safe git runner wrapping ctx.host.spawn("git", ...) with output & timeout caps. */
 export function createGitRunner(spawn) {
-  return async function git(args, { limit = 2 * 1024 * 1024, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+  return async function git(
+    args,
+    { limit = 2 * 1024 * 1024, timeoutMs = DEFAULT_TIMEOUT_MS, acceptExitCodes = [0] } = {},
+  ) {
     const out = [];
     const err = [];
     let size = 0;
@@ -67,7 +71,7 @@ export function createGitRunner(spawn) {
 
     if (stopped === "big") throw new Error("Output exceeded viewer size limit.");
     if (stopped === "slow") throw new Error("git command timed out.");
-    if (code !== 0) {
+    if (!acceptExitCodes.includes(code)) {
       const msg = err.join("").trim().split("\n")[0];
       throw new Error(msg || `git exited with code ${code}`);
     }
@@ -435,7 +439,20 @@ export async function loadFilePatch(git, host, dir, file, options = {}) {
 
   if (file.untracked) {
     if (host?.readFile) {
-      const bytes = await host.readFile(file.path, { cwd: dir });
+      const canonicalRoot = host.resolveDirectory
+        ? await host.resolveDirectory(dir, { create: false })
+        : dir;
+      const safeJoined = resolveInsideRoot(canonicalRoot, file.path);
+      if (!safeJoined) throw new Error(`Blocked untracked path outside repository: ${file.path}`);
+      const canonicalParent = host.resolveDirectory
+        ? await host.resolveDirectory(dirName(safeJoined), { create: false })
+        : dirName(safeJoined);
+      if (!isPathInsideRoot(canonicalParent, canonicalRoot)) {
+        throw new Error(`Blocked symlink directory in untracked path: ${file.path}`);
+      }
+      const finalPath = `${canonicalParent}/${baseName(safeJoined)}`;
+      await assertRegularFile(git, finalPath);
+      const bytes = await host.readFile(finalPath, { cwd: canonicalParent });
       const built = buildUntrackedPatch(file.path, bytes);
       if (!built) return { binary: true, truncated: false, patch: "" };
       if (built.truncated) return { binary: false, truncated: true, patch: built.text };

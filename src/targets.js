@@ -304,9 +304,10 @@ export function fileUrlToPath(fileUrl) {
   }
 }
 
-export function buildDiffTarget({ repo, mode, base, head, files, file, line } = {}) {
+export function buildDiffTarget({ ref, repo, mode, base, head, files, file, line } = {}) {
   const params = new URLSearchParams();
-  if (repo) params.set("repo", repo);
+  if (ref) params.set("ref", ref);
+  else if (repo) params.set("repo", repo);
   if (mode) params.set("mode", mode);
   if (base) params.set("base", base);
   if (head) params.set("head", head);
@@ -315,6 +316,22 @@ export function buildDiffTarget({ repo, mode, base, head, files, file, line } = 
   if (line) params.set("line", String(line));
   const query = params.toString();
   return query ? `${DIFF_PREFIX}?${query}` : DIFF_PREFIX;
+}
+
+/** Mints a deterministic, non-path opaque local ID for a checkout directory. */
+export function opaqueRepoId(canonicalDir) {
+  const input = normalizePosixPath(canonicalDir).replace(/\/+$/, "");
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  const hex = `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
+  return `wt_${hex.slice(0, 12)}`;
 }
 
 export function buildFileTarget({ path, root, line, endLine } = {}) {
@@ -358,6 +375,7 @@ export function parseViewerTarget(raw, { allowWeb = true, allowLocal = true } = 
       const lineNum = Number(q.get("line"));
       return {
         kind: "diff",
+        ref: q.get("ref") || undefined,
         repo: q.get("repo") || undefined,
         mode: q.get("mode") || undefined,
         base: q.get("base") || undefined,

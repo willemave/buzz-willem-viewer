@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -15,6 +15,7 @@ import {
   findInlinePathRanges,
   isBrowsableWebUrl,
   isPathInsideRoot,
+  opaqueRepoId,
   parseViewerTarget,
   resolveInsideRoot,
   stripLineAnchor,
@@ -29,6 +30,7 @@ import {
   parseCanvasFolders,
   validateGitRef,
 } from "../src/git.js";
+import { readApprovedLocalFile } from "../src/safe-fs.js";
 import { createComposerBridge, formatCommentBlock } from "../src/composer-bridge.js";
 import { createSettingsStore } from "../src/settings.js";
 
@@ -237,9 +239,10 @@ test("git: discovers linked worktrees and computes staged, unstaged, untracked, 
 
     // Verify synthetic untracked patch & binary detection.
     const hostMock = {
-      readFile: async (p, { cwd }) => {
+      resolveDirectory: async (p) => realpathSync(p),
+      readFile: async (p, { cwd } = {}) => {
         const fs = await import("node:fs/promises");
-        return new Uint8Array(await fs.readFile(join(cwd || "", p)));
+        return new Uint8Array(await fs.readFile(p.startsWith("/") ? p : join(cwd || "", p)));
       },
     };
     const untrackedFile = working.files.find((f) => f.path === "untracked.md");
@@ -276,10 +279,101 @@ test("git: parses workspace folders from Buzz managed Canvas header and markdown
   assert.throws(() => validateGitRef("HEAD@{0}"), /Invalid git ref/);
 });
 
-test("composer-bridge: routes to exact (scope, channel, thread), prefers thread even without scope, strips credentials", async () => {
+test("safe-fs: enforces approval, parent containment, and blocks leaf symlinks for relative and absolute reads", async () => {
+  const sandbox = realpathSync(mkdtempSync(join(tmpdir(), "bwv-safefs-")));
+  const approvedDir = join(sandbox, "approved");
+  const outsideDir = join(sandbox, "outside");
+  execFileSync("mkdir", ["-p", approvedDir, outsideDir]);
+
+  try {
+    writeFileSync(join(approvedDir, "ok.md"), "# Safe\n");
+    writeFileSync(join(outsideDir, "secret.txt"), "top-secret\n");
+    symlinkSync(join(outsideDir, "secret.txt"), join(approvedDir, "leaf-link.md"));
+    symlinkSync(outsideDir, join(approvedDir, "dir-link"));
+
+    const git = createGitRunner(createHostSpawn());
+    let readCount = 0;
+    const hostMock = {
+      resolveDirectory: async (p) => realpathSync(p),
+      readFile: async (p) => {
+        readCount++;
+        const fs = await import("node:fs/promises");
+        return new Uint8Array(await fs.readFile(p));
+      },
+    };
+
+    // Unapproved folder prompts before reading disk.
+    const needApproval = await readApprovedLocalFile({
+      host: hostMock,
+      git,
+      rawPath: "ok.md",
+      activeRoot: approvedDir,
+      approvedRoots: [],
+    });
+    assert.equal(needApproval.status, "needs-approval");
+    assert.equal(readCount, 0);
+
+    // Approved regular file reads cleanly.
+    const ok = await readApprovedLocalFile({
+      host: hostMock,
+      git,
+      rawPath: "ok.md",
+      activeRoot: approvedDir,
+      approvedRoots: [approvedDir],
+    });
+    assert.equal(ok.status, "ok");
+    assert.equal(new TextDecoder().decode(ok.bytes), "# Safe\n");
+    assert.equal(readCount, 1);
+
+    // Relative leaf symlink blocked before host.readFile.
+    await assert.rejects(
+      () =>
+        readApprovedLocalFile({
+          host: hostMock,
+          git,
+          rawPath: "leaf-link.md",
+          activeRoot: approvedDir,
+          approvedRoots: [approvedDir],
+        }),
+      /Blocked symbolic link/,
+    );
+    assert.equal(readCount, 1);
+
+    // Absolute leaf symlink blocked before host.readFile.
+    await assert.rejects(
+      () =>
+        readApprovedLocalFile({
+          host: hostMock,
+          git,
+          rawPath: join(approvedDir, "leaf-link.md"),
+          roots: [{ dir: approvedDir, label: "approved" }],
+          approvedRoots: [approvedDir],
+        }),
+      /Blocked symbolic link/,
+    );
+    assert.equal(readCount, 1);
+
+    // Symlinked parent directory escaping approved root blocked before host.readFile.
+    await assert.rejects(
+      () =>
+        readApprovedLocalFile({
+          host: hostMock,
+          git,
+          rawPath: "dir-link/secret.txt",
+          activeRoot: approvedDir,
+          approvedRoots: [approvedDir],
+        }),
+      /Blocked symlink directory/,
+    );
+    assert.equal(readCount, 1);
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test("composer-bridge: strictly enforces session scope and thread isolation, strips credentials", async () => {
   const bridge = createComposerBridge();
   const calls = [];
-  // Register channel composer FIRST, then thread composer SECOND to verify two-pass scope-less lookup.
   bridge.register("scope-a", "chan-1", "", {
     disabled: false,
     insertText: (text) => {
@@ -288,13 +382,21 @@ test("composer-bridge: routes to exact (scope, channel, thread), prefers thread 
     },
     focus: () => calls.push(["focus-channel"]),
   });
-  const offThread = bridge.register("scope-a", "chan-1", "root-1", {
+  const offThread1 = bridge.register("scope-a", "chan-1", "root-1", {
     disabled: false,
     insertText: (text) => {
-      calls.push(["thread", text]);
+      calls.push(["thread-1", text]);
       return true;
     },
-    focus: () => calls.push(["focus-thread"]),
+    focus: () => calls.push(["focus-thread-1"]),
+  });
+  bridge.register("scope-a", "chan-1", "root-2", {
+    disabled: false,
+    insertText: (text) => {
+      calls.push(["thread-2", text]);
+      return true;
+    },
+    focus: () => calls.push(["focus-thread-2"]),
   });
 
   const block = formatCommentBlock({
@@ -308,31 +410,47 @@ test("composer-bridge: routes to exact (scope, channel, thread), prefers thread 
   assert.match(block, /\*\*Comment on \[Docs Guide\]\(https:\/\/diffs\.com\/docs\)\*\*/);
   assert.match(block, /> Line A\n> Line B/);
 
-  // Scope-less lookup (link-opened panel) must still match thread before channel.
-  const resNoScope = await bridge.deliver({ channelId: "chan-1", threadRootId: "root-1", text: block });
-  assert.equal(resNoScope.mode, "composer");
-  assert.equal(resNoScope.destination, "thread");
-
-  const res1 = await bridge.deliver({ scope: "scope-a", channelId: "chan-1", threadRootId: "root-1", text: block });
-  assert.equal(res1.mode, "composer");
-  assert.equal(res1.destination, "thread");
-  assert.equal(calls[0][0], "thread");
-
-  offThread();
-  const res2 = await bridge.deliver({ scope: "scope-a", channelId: "chan-1", threadRootId: "root-1", text: block });
-  assert.equal(res2.mode, "composer");
-  assert.equal(res2.destination, "channel");
-  assert.equal(calls[4][0], "channel");
-
+  // Missing scope must NEVER cross into another session's composer.
   let copied = "";
-  const res3 = await bridge.deliver({
+  const noScope = await bridge.deliver({
+    channelId: "chan-1",
+    threadRootId: "root-1",
+    text: block,
+    host: { writeClipboardText: async (t) => (copied = t) },
+  });
+  assert.equal(noScope.mode, "clipboard");
+  assert.equal(copied, block);
+
+  // Exact (scope, channel, thread) delivers to thread-1.
+  const exact = await bridge.deliver({
+    scope: "scope-a",
+    channelId: "chan-1",
+    threadRootId: "root-1",
+    text: block,
+  });
+  assert.equal(exact.mode, "composer");
+  assert.equal(exact.destination, "thread");
+  assert.equal(calls[0][0], "thread-1");
+
+  // Once root-1 closes while root-2 is still open, root-1 MUST NOT drop into the channel composer.
+  offThread1();
+  const closedThread = await bridge.deliver({
+    scope: "scope-a",
+    channelId: "chan-1",
+    threadRootId: "root-1",
+    text: block,
+    host: { writeClipboardText: async (t) => (copied = t) },
+  });
+  assert.equal(closedThread.mode, "clipboard");
+
+  // Different scope never matches scope-a.
+  const wrongScope = await bridge.deliver({
     scope: "scope-b",
     channelId: "chan-1",
     text: block,
     host: { writeClipboardText: async (t) => (copied = t) },
   });
-  assert.equal(res3.mode, "clipboard");
-  assert.equal(copied, block);
+  assert.equal(wrongScope.mode, "clipboard");
 });
 
 test("settings: persists, normalizes, and resets defaults", () => {
@@ -446,9 +564,11 @@ test("built plugin.js: loads cleanly as ESM and registers all Buzz contributions
   assert.equal(agentTools.length, 1);
   assert.equal(agentTools[0].name, "viewer_diff_link");
   const toolReply = JSON.parse(
-    await agentTools[0].call({}, {}, { repo: "/tmp/repo", mode: "branch", base: "main", files: ["a.ts", "b.ts"] }),
+    await agentTools[0].call({}, {}, { repo: "/Users/willem/secret/repo", mode: "branch", base: "main", files: ["a.ts", "b.ts"] }),
   );
-  assert.match(toolReply.markdown, /^\[View diff \(2 files\)\]\(viewer:\/\/diff\?/);
+  assert.match(toolReply.markdown, /^\[View diff \(2 files\)\]\(viewer:\/\/diff\?ref=wt_[0-9a-f]{12}/);
+  assert.ok(!toolReply.markdown.includes("/Users/willem"), "link must not leak absolute machine path");
+  assert.equal(toolReply.ref, opaqueRepoId("/Users/willem/secret/repo"));
   assert.equal(settingsCards.length, 1);
 });
 

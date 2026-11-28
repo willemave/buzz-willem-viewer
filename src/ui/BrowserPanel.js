@@ -14,7 +14,7 @@ export function createBrowserPanel(React, deps) {
   const h = React.createElement;
   const { CommentStrip } = deps;
 
-  return function BrowserPanel({ parsed, context, channelContext }) {
+  return function BrowserPanel({ parsed, context, channelContext, activeScope }) {
     const { ctx, composerBridge, BrowserView } = deps;
     const initialUrl = parsed.url || "";
     const [activeUrl, setActiveUrl] = React.useState(initialUrl);
@@ -104,7 +104,7 @@ export function createBrowserPanel(React, deps) {
         kind: "browser",
         title: "",
         url: externalHref,
-        scope: channelContext?.scope,
+        scope: activeScope,
         channelId: context?.channelId || channelContext?.channelId,
         threadRootId: context?.rootId || channelContext?.threadId,
         composerBridge,
