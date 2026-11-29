@@ -1,11 +1,18 @@
-import { createChatDiffStore, createComposerBridge, createRepoRegistry } from "./composer-bridge.js";
+import {
+  createAttachmentStore,
+  createChatDiffStore,
+  createComposerBridge,
+  createRepoRegistry,
+} from "./composer-bridge.js";
 import { createGitRunner } from "./git.js";
 import { cleanupPdfWorker } from "./pdf-viewer.js";
 import { disposeHighlighter } from "./pierre.js";
 import { createSettingsStore } from "./settings.js";
 import {
+  ATTACHMENT_PREFIX,
   baseName,
   BROWSER_PREFIX,
+  buildAttachmentTarget,
   buildBrowserTarget,
   buildChatDiffTarget,
   buildDiffTarget,
@@ -13,15 +20,16 @@ import {
   countPatchFiles,
   DIFF_PREFIX,
   extractChatDiffs,
-  extractMessageViewerTargets,
   findInlinePathRanges,
   isBrowsableWebUrl,
+  isJsonAttachment,
   parseViewerTarget,
+  resolveBacktickTarget,
 } from "./targets.js";
 import { createBrowserPanel } from "./ui/BrowserPanel.js";
 import { createCommentStrip } from "./ui/CommentStrip.js";
 import { createDiffPanel } from "./ui/DiffPanel.js";
-import { createFilePanel } from "./ui/FilePanel.js";
+import { createAttachmentPanel, createFilePanel } from "./ui/FilePanel.js";
 import { createSettingsCard } from "./ui/SettingsCard.js";
 import { injectViewerStyles } from "./ui/styles.js";
 
@@ -35,6 +43,7 @@ const BADGE_LABELS = Object.freeze({
   diff: "DIFF",
   "chat-diff": "DIFF",
   "diff-file": "DIFF",
+  attachment: "JSON",
   markdown: "MD",
   pdf: "PDF",
   html: "HTML",
@@ -72,6 +81,7 @@ export function apply(ctx) {
   const settingsStore = createSettingsStore();
   const composerBridge = createComposerBridge();
   const chatDiffStore = createChatDiffStore();
+  const attachmentStore = createAttachmentStore();
   const repoRegistry = createRepoRegistry();
 
   // Reactive capability store so panels immediately adopt replaced or retired host/browser providers.
@@ -123,10 +133,12 @@ export function apply(ctx) {
     settingsStore,
     composerBridge,
     chatDiffStore,
+    attachmentStore,
     repoRegistry,
   };
   const DiffPanel = createDiffPanel(React, deps);
   const FilePanel = createFilePanel(React, deps);
+  const AttachmentPanel = createAttachmentPanel(React, deps);
   const BrowserPanel = createBrowserPanel(React, deps);
 
   function ViewerRouter({ target, context, channelContext }) {
@@ -150,6 +162,7 @@ export function apply(ctx) {
       if (!parsed || parsed.kind === "browser") return undefined;
       if (parsed.kind === "diff") return parsed.file ? `Diff · ${baseName(parsed.file)}` : "Changes";
       if (parsed.kind === "chat-diff") return "Chat diff";
+      if (parsed.kind === "attachment") return attachmentStore.get(parsed.id)?.name || "JSON";
       if (parsed.kind === "diff-file") return `Diff · ${baseName(parsed.path)}`;
       if (parsed.kind === "file") return baseName(parsed.path) || "File";
       return "Viewer";
@@ -178,6 +191,14 @@ export function apply(ctx) {
         host: runtime.host,
         git: runtime.git,
         open: context?.open,
+      });
+    }
+    if (parsed.kind === "attachment") {
+      return h(AttachmentPanel, {
+        key: target,
+        parsed,
+        conversation,
+        host: runtime.host,
       });
     }
     if (parsed.kind === "file") {
@@ -381,56 +402,173 @@ export function apply(ctx) {
     },
   });
 
-  // 5b. Open-in-viewer pills for normal web links and optional inline backticked URLs/paths.
+  // 5b. Inline clickable backticked URLs, viewer:// targets, and file paths (no bottom pills).
   ctx.conversation.registerAccessory({
-    id: "viewer-open-targets",
-    title: "Open links & backticked items in viewer",
+    id: "viewer-inline-backticks",
+    title: "Clickable inline backticked paths & URLs",
     placement: "message",
-    component: ({ message, open }) => {
+    component: function InlineBacktickEnhancer({ message, open }) {
       const flagKey = React.useSyncExternalStore(
         settingsStore.subscribe,
         () => {
           const s = settingsStore.snapshot();
-          return `${s.showOpenInViewerButtons ? 1 : 0}:${s.openBacktickTargets ? 1 : 0}:${s.openLocalLinksInViewer ? 1 : 0}`;
+          return `${s.openBacktickTargets ? 1 : 0}:${s.openLocalLinksInViewer ? 1 : 0}`;
         },
-        () => "1:1:1",
+        () => "1:1",
       );
-      const showWeb = flagKey[0] === "1";
-      const showBackticks = flagKey[2] === "1";
-      const allowLocal = flagKey[4] === "1";
+      const enabled = flagKey[0] === "1";
+      const allowLocal = flagKey[2] === "1";
       const content = typeof message?.content === "string" ? message.content : "";
+      const hasBackticks = enabled && content.includes("`");
 
-      const targets = React.useMemo(
-        () =>
-          extractMessageViewerTargets(content, {
-            includeWebLinks: showWeb,
-            includeBackticks: showBackticks,
-            allowLocal,
-          }),
-        [content, showWeb, showBackticks, allowLocal],
-      );
+      const anchorRef = React.useRef(null);
+      const openRef = React.useRef(open);
+      openRef.current = open;
 
-      if (targets.length === 0) return null;
+      React.useEffect(() => {
+        if (!hasBackticks) return undefined;
+        const rowEl = anchorRef.current?.closest?.("[data-message-id]");
+        if (!rowEl || typeof rowEl.querySelectorAll !== "function") return undefined;
 
-      return h(
-        "div",
-        { className: "bwv-msg-actions" },
-        targets.map((item) =>
-          h(
-            "button",
-            {
-              key: item.target,
-              type: "button",
-              className: "bwv-msg-pill",
-              title: `Open ${item.title} in Willem Viewer`,
-              onClick: () => open(item.target),
-            },
-            `Open in viewer · ${item.label}`,
-          ),
-        ),
-      );
+        const bound = new Map();
+
+        const enhance = () => {
+          const seen = new Set();
+          for (const codeEl of rowEl.querySelectorAll("code")) {
+            if (codeEl.closest("pre, a, button, [contenteditable='true'], [contenteditable='']")) continue;
+            if (codeEl.closest("[data-message-id]") !== rowEl) continue;
+            const text = codeEl.textContent || "";
+            const hit = resolveBacktickTarget(text, { allowLocal });
+            if (!hit) continue;
+            seen.add(codeEl);
+
+            const existing = bound.get(codeEl);
+            if (existing && existing.target === hit.target) continue;
+            if (existing) {
+              existing.undo();
+              bound.delete(codeEl);
+            }
+
+            const prevRole = codeEl.getAttribute("role");
+            const prevTabIndex = codeEl.getAttribute("tabindex");
+            const prevTitle = codeEl.getAttribute("title");
+
+            codeEl.classList.add("bwv-inline-code-link");
+            codeEl.setAttribute("role", "button");
+            codeEl.setAttribute("tabindex", "0");
+            codeEl.setAttribute("title", `Open ${hit.title} in Willem Viewer`);
+
+            const onClick = (event) => {
+              if (event.defaultPrevented) return;
+              const selection = codeEl.ownerDocument?.getSelection?.();
+              if (selection && !selection.isCollapsed) return;
+              event.preventDefault();
+              event.stopPropagation();
+              openRef.current?.(hit.target);
+            };
+            const onKeyDown = (event) => {
+              if (event.key !== "Enter" && event.key !== " ") return;
+              event.preventDefault();
+              event.stopPropagation();
+              openRef.current?.(hit.target);
+            };
+
+            codeEl.addEventListener("click", onClick);
+            codeEl.addEventListener("keydown", onKeyDown);
+
+            bound.set(codeEl, {
+              target: hit.target,
+              undo: () => {
+                codeEl.removeEventListener("click", onClick);
+                codeEl.removeEventListener("keydown", onKeyDown);
+                codeEl.classList.remove("bwv-inline-code-link");
+                if (prevRole === null) codeEl.removeAttribute("role");
+                else codeEl.setAttribute("role", prevRole);
+                if (prevTabIndex === null) codeEl.removeAttribute("tabindex");
+                else codeEl.setAttribute("tabindex", prevTabIndex);
+                if (prevTitle === null) codeEl.removeAttribute("title");
+                else codeEl.setAttribute("title", prevTitle);
+              },
+            });
+          }
+
+          for (const [el, rec] of bound.entries()) {
+            if (!seen.has(el)) {
+              rec.undo();
+              bound.delete(el);
+            }
+          }
+        };
+
+        enhance();
+        const observer =
+          typeof MutationObserver !== "undefined"
+            ? new MutationObserver(() => enhance())
+            : null;
+        observer?.observe(rowEl, { childList: true, subtree: true });
+
+        return () => {
+          observer?.disconnect();
+          for (const rec of bound.values()) rec.undo();
+          bound.clear();
+        };
+      }, [hasBackticks, message?.id, content, allowLocal]);
+
+      if (!hasBackticks) return null;
+      return h("span", { ref: anchorRef, hidden: true, "aria-hidden": "true" });
     },
   });
+
+  // 5c. Attached JSON / JSONL / GeoJSON file viewer via Buzz's native FileCard preview.
+  if (typeof ctx.conversation.registerAttachment === "function") {
+    ctx.conversation.registerAttachment({
+      id: "viewer-json-attachment",
+      title: "JSON attachment viewer",
+      matches: isJsonAttachment,
+      component: function JsonAttachmentCard({ attachment, source, message, FileCard, open, onRemove }) {
+        const fileName = attachment?.name || "data.json";
+        const isLineDelimited = /\.(?:jsonl|ndjson)$/i.test(fileName);
+        const handlePreview = () => {
+          const id = `${message?.id || "att"}:${attachment?.url || source || fileName}`;
+          attachmentStore.put(id, {
+            name: fileName,
+            mime: attachment?.mime || "application/json",
+            size: attachment?.size,
+            url: attachment?.url || "",
+            source,
+          });
+          open(buildAttachmentTarget(id));
+        };
+
+        if (FileCard) {
+          return h(FileCard, {
+            attachment,
+            source,
+            onOpenLink: open,
+            typeLabel: isLineDelimited ? "JSONL file" : "JSON file",
+            onPreview: handlePreview,
+          });
+        }
+
+        return h(
+          "div",
+          { className: "bwv-row" },
+          h(
+            "button",
+            { type: "button", className: "bwv-msg-pill", onClick: handlePreview },
+            `${fileName} (${isLineDelimited ? "JSONL" : "JSON"})`,
+          ),
+          onRemove
+            ? h(
+                "button",
+                { type: "button", className: "bwv-btn", "aria-label": `Remove ${fileName}`, onClick: onRemove },
+                "×",
+              )
+            : null,
+        );
+      },
+    });
+  }
 
   // 6. Invisible composer bridge: lets side-panel comments insert directly into the active chat draft.
   ctx.conversation.registerTool({
@@ -536,4 +674,12 @@ export function apply(ctx) {
   });
 }
 
-export { DIFF_PREFIX, BROWSER_PREFIX, buildDiffTarget, buildFileTarget, buildBrowserTarget };
+export {
+  ATTACHMENT_PREFIX,
+  BROWSER_PREFIX,
+  buildAttachmentTarget,
+  buildBrowserTarget,
+  buildDiffTarget,
+  buildFileTarget,
+  DIFF_PREFIX,
+};

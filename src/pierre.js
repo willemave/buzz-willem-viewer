@@ -34,6 +34,7 @@ const CANONICAL_LANG = Object.freeze({
   jsonc: "json",
   jsonl: "json",
   ndjson: "json",
+  geojson: "json",
   css: "css",
   scss: "css",
   less: "css",

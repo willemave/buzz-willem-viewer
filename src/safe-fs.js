@@ -134,7 +134,7 @@ export async function discoverWorkspaceRoots({
  * using `git diff --no-index --raw` so tracked, untracked, absolute, and non-git leaf symlinks
  * are all rejected before `host.readFile` opens the file.
  */
-export async function assertRegularFile(git, finalPath) {
+export async function assertRegularFile(git, finalPath, { rejectExecutable = false } = {}) {
   if (!git) {
     throw new Error("Git process access is required to verify file safety before reading.");
   }
@@ -156,6 +156,9 @@ export async function assertRegularFile(git, finalPath) {
   const firstLine = raw.trim().split("\n")[0] || "";
   if (/^:000000 120000\s/.test(firstLine)) {
     throw new Error(`Blocked symbolic link: ${baseName(finalPath)}`);
+  }
+  if (rejectExecutable && /^:000000 100755\s/.test(firstLine)) {
+    throw new Error(`Blocked executable file (${baseName(finalPath)}): open it in an editor instead.`);
   }
   if (!/^:000000 100(?:644|755)\s/.test(firstLine)) {
     throw new Error(`File is missing or not a regular file: ${baseName(finalPath)}`);

@@ -1,4 +1,4 @@
-import { createByteLruCache } from "../composer-bridge.js";
+import { createByteLruCache, openInSystemApp } from "../composer-bridge.js";
 import {
   discoverWorktrees,
   getWorkspaceFolders,
@@ -7,6 +7,7 @@ import {
   loadFilePatch,
 } from "../git.js";
 import {
+  assertRegularFile,
   canonicalizeRoots,
   checkRootApproval,
   discoverWorkspaceRoots,
@@ -16,8 +17,11 @@ import {
   baseName,
   buildDiffTarget,
   buildFileTarget,
+  dirName,
   isAbsoluteLocalPath,
+  isPathInsideRoot,
   opaqueRepoId,
+  resolveInsideRoot,
   summarizePatchFiles,
 } from "../targets.js";
 import { createApprovalCards } from "./ApprovalCard.js";
@@ -77,15 +81,18 @@ export function createDiffPanel(React, deps) {
       kind: "loading",
       files: [],
       label: isChatDiff ? "Shared chat patch" : baseName(parsed.path),
+      resolvedPath: "",
       approvalRoot: "",
       approvalDetail: "",
       error: "",
     });
     const [activeFile, setActiveFile] = React.useState("");
+    const [systemOpenError, setSystemOpenError] = React.useState("");
 
     React.useEffect(() => {
       let cancelled = false;
-      setState((prev) => ({ ...prev, kind: "loading", error: "", approvalRoot: "" }));
+      setSystemOpenError("");
+      setState((prev) => ({ ...prev, kind: "loading", error: "", approvalRoot: "", resolvedPath: "" }));
 
       (async () => {
         if (isChatDiff) {
@@ -178,6 +185,7 @@ export function createDiffPanel(React, deps) {
           kind: "ready",
           files: summary,
           label: baseName(parsed.path),
+          resolvedPath: res.path || "",
           approvalRoot: "",
           approvalDetail: "",
           error: "",
@@ -257,7 +265,27 @@ export function createDiffPanel(React, deps) {
             : null;
 
     return h(DiffWorkspace, {
-      headerControls: h("span", { className: "bwv-title bwv-grow" }, state.label || "Diff"),
+      headerControls: h(
+        React.Fragment,
+        null,
+        h("span", { className: "bwv-title bwv-grow" }, state.label || "Diff"),
+        !isChatDiff && state.kind === "ready" && state.resolvedPath && host?.spawn
+          ? h(
+              "button",
+              {
+                type: "button",
+                className: "bwv-btn",
+                title: "Open diff file in macOS default app",
+                onClick: async () => {
+                  setSystemOpenError("");
+                  const res = await openInSystemApp(host, state.resolvedPath, { git });
+                  if (!res.ok) setSystemOpenError(res.error || "Could not open diff file in system app.");
+                },
+              },
+              "Open in system app",
+            )
+          : null,
+      ),
       shareableLink,
       compareLabel: state.label,
       files: state.files,
@@ -268,6 +296,7 @@ export function createDiffPanel(React, deps) {
       patchState,
       defaultDiffStyle: settings.defaultDiffStyle,
       onOpenFile: null,
+      actionError: systemOpenError,
       conversation,
       composerBridge,
       host,
@@ -325,6 +354,11 @@ export function createDiffPanel(React, deps) {
     });
     const [activeFile, setActiveFile] = React.useState(parsed.file || "");
     const [patchState, setPatchState] = React.useState({ kind: "idle", patch: "", error: "" });
+    const [systemOpenError, setSystemOpenError] = React.useState("");
+
+    React.useEffect(() => {
+      setSystemOpenError("");
+    }, [selectedRepo, activeFile, mode]);
 
     const selectRepoExplicitly = React.useCallback((dir) => {
       userPickedRepoRef.current = true;
@@ -630,6 +664,28 @@ export function createDiffPanel(React, deps) {
           }
         : null;
 
+    const handleOpenSystem =
+      listState.comparison && host?.spawn && git
+        ? async (file) => {
+            setSystemOpenError("");
+            const safeJoined = resolveInsideRoot(listState.comparison.dir, file.path);
+            if (!safeJoined) {
+              setSystemOpenError(`Blocked path outside approved root: ${file.path}`);
+              return;
+            }
+            const canonicalParent = host.resolveDirectory
+              ? await host.resolveDirectory(dirName(safeJoined), { create: false }).catch(() => "")
+              : dirName(safeJoined);
+            if (!canonicalParent || !isPathInsideRoot(canonicalParent, listState.comparison.dir)) {
+              setSystemOpenError(`File is not present on disk inside this checkout: ${file.path}`);
+              return;
+            }
+            const finalPath = `${canonicalParent}/${baseName(safeJoined)}`;
+            const res = await openInSystemApp(host, finalPath, { git });
+            if (!res.ok) setSystemOpenError(res.error || "Could not open file in system app.");
+          }
+        : null;
+
     const repoOptions = React.useMemo(() => {
       if (!selectedRepo || worktrees.some((wt) => wt.dir === selectedRepo)) return worktrees;
       return [{ dir: selectedRepo, label: baseName(selectedRepo), isMain: true }, ...worktrees];
@@ -754,6 +810,8 @@ export function createDiffPanel(React, deps) {
       patchState,
       defaultDiffStyle: settings.defaultDiffStyle,
       onOpenFile: handleOpenFile,
+      onOpenSystem: handleOpenSystem,
+      actionError: systemOpenError,
       conversation,
       composerBridge,
       host,

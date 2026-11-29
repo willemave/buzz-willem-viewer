@@ -7,18 +7,20 @@ import { test } from "node:test";
 import { spawn as nodeSpawn } from "node:child_process";
 
 import {
+  buildAttachmentTarget,
   buildBrowserTarget,
   buildDiffTarget,
   buildFileTarget,
   classifyPath,
   countPatchFiles,
   extractChatDiffs,
-  extractMessageViewerTargets,
   findInlinePathRanges,
   isBrowsableWebUrl,
+  isJsonAttachment,
   isPathInsideRoot,
   opaqueRepoId,
   parseViewerTarget,
+  resolveBacktickTarget,
   resolveInsideRoot,
   stripLineAnchor,
   summarizePatchFiles,
@@ -33,12 +35,18 @@ import {
   validateGitRef,
 } from "../src/git.js";
 import { discoverWorkspaceRoots, readApprovedLocalFile } from "../src/safe-fs.js";
-import { createComposerBridge, createRepoRegistry, formatCommentBlock } from "../src/composer-bridge.js";
+import {
+  createComposerBridge,
+  createRepoRegistry,
+  formatCommentBlock,
+  openInSystemApp,
+} from "../src/composer-bridge.js";
 import { createSettingsStore, MAX_APPROVED_ROOTS } from "../src/settings.js";
 import { highlightCodeLines, resolveSupportedLang } from "../src/pierre.js";
 import { cleanupPdfWorker, createPdfPageTextController, loadPdfJs } from "../src/pdf-viewer.js";
 import { computeCodeWindow } from "../src/ui/CodeView.js";
 import { isImmutableComparison, resolveWorktreeSelector } from "../src/ui/DiffPanel.js";
+import { filterJsonValue, parseJsonContent } from "../src/ui/StructuredViews.js";
 
 function createHostSpawn() {
   return async function hostSpawn(program, options = {}) {
@@ -147,38 +155,113 @@ test("targets: detects inline prose paths without false positives on URLs or bar
   assert.deepEqual(tokens, ["./src/viewer.ts:42", "/Users/willem/spec.pdf"]);
 });
 
-test("targets: extracts Open in viewer targets for web links and backticked URLs/paths", () => {
-  const msg = [
-    "Check [Pierre](https://diffs.com) and https://example.org/docs.",
-    "Repository: `https://github.com/willemave/buzz-willem-viewer`",
-    "File: `src/ui/DiffPanel.js:42` and commit `ad9980c`.",
-    "![shot](<https://willemsavenue.communities.buzz.xyz/media/" + "a".repeat(64) + ".png>)",
-    "```sh",
-    "curl https://ignored-in-fence.example.com",
-    "```",
-  ].join("\n");
+test("targets: resolves inline backtick targets without false positives on MIME types, repos, or hashes", () => {
+  const mdHit = resolveBacktickTarget("/Users/willem/.buzz/AGENTS.md");
+  assert.equal(mdHit?.kind, "file");
+  assert.equal(mdHit?.parsed?.fileKind, "markdown");
+  assert.equal(mdHit?.target, "/Users/willem/.buzz/AGENTS.md");
 
-  const both = extractMessageViewerTargets(msg, { includeWebLinks: true, includeBackticks: true });
-  assert.equal(both.length, 4);
-  assert.equal(both[0].target, buildBrowserTarget("https://diffs.com/"));
-  assert.equal(both[0].label, "Pierre");
-  assert.equal(both[0].fromBackticks, false);
-  assert.equal(both[1].target, buildBrowserTarget("https://example.org/docs"));
-  assert.equal(both[2].target, buildBrowserTarget("https://github.com/willemave/buzz-willem-viewer"));
-  assert.equal(both[2].fromBackticks, true);
-  assert.equal(both[3].target, "src/ui/DiffPanel.js:42");
-  assert.equal(both[3].label, "DiffPanel.js:L42");
-  assert.equal(both[3].fromBackticks, true);
+  const codeHit = resolveBacktickTarget("src/ui/DiffPanel.js:42");
+  assert.equal(codeHit?.kind, "file");
+  assert.equal(codeHit?.parsed?.line, 42);
+  assert.equal(codeHit?.target, "src/ui/DiffPanel.js:42");
 
-  // Disabling backtick extraction excludes backticked URLs and paths while keeping regular web links.
-  const webOnly = extractMessageViewerTargets(msg, { includeWebLinks: true, includeBackticks: false });
-  assert.equal(webOnly.length, 2);
-  assert.ok(webOnly.every((item) => !item.fromBackticks));
+  const bareFileHit = resolveBacktickTarget("check-plugin.ts");
+  assert.equal(bareFileHit?.kind, "file");
+  assert.equal(bareFileHit?.parsed?.fileKind, "code");
 
-  // Disabling web-link buttons keeps only backticked items.
-  const backticksOnly = extractMessageViewerTargets(msg, { includeWebLinks: false, includeBackticks: true });
-  assert.equal(backticksOnly.length, 2);
-  assert.ok(backticksOnly.every((item) => item.fromBackticks));
+  const jsonHit = resolveBacktickTarget("data/events.jsonl");
+  assert.equal(jsonHit?.kind, "file");
+  assert.equal(jsonHit?.parsed?.fileKind, "json");
+
+  const webHit = resolveBacktickTarget("https://github.com/willemave/buzz-willem-viewer");
+  assert.equal(webHit?.kind, "browser");
+  assert.equal(webHit?.target, buildBrowserTarget("https://github.com/willemave/buzz-willem-viewer"));
+
+  // Disabling local file opening keeps web URLs clickable while skipping local paths.
+  assert.equal(resolveBacktickTarget("/Users/willem/.buzz/AGENTS.md", { allowLocal: false }), null);
+  assert.equal(
+    resolveBacktickTarget("https://diffs.com", { allowLocal: false })?.target,
+    buildBrowserTarget("https://diffs.com/"),
+  );
+
+  // Reject hashes, MIME types, owner/repo, branch names, slash commands, routes, regexes, media embeds, and multiline text.
+  assert.equal(resolveBacktickTarget("ad9980c"), null);
+  assert.equal(resolveBacktickTarget("application/json"), null);
+  assert.equal(resolveBacktickTarget("willemave/buzz-willem-viewer"), null);
+  assert.equal(resolveBacktickTarget("art/inline-and-json-viewer"), null);
+  assert.equal(resolveBacktickTarget("/help"), null);
+  assert.equal(resolveBacktickTarget("/api/v1/users"), null);
+  assert.equal(resolveBacktickTarget("/^[a-z]+$/i"), null);
+  assert.equal(resolveBacktickTarget("// comment"), null);
+  assert.equal(resolveBacktickTarget("line1\nline2"), null);
+  assert.equal(
+    resolveBacktickTarget(`https://willemsavenue.communities.buzz.xyz/media/${"a".repeat(64)}.png`),
+    null,
+  );
+});
+
+test("json: detects JSON attachments, parses JSON/JSONL, and filters keys and values safely", async () => {
+  assert.equal(isJsonAttachment({ kind: "file", name: "report.json" }), true);
+  assert.equal(isJsonAttachment({ kind: "file", name: "trace.jsonl" }), true);
+  assert.equal(isJsonAttachment({ kind: "file", name: "stream.ndjson" }), true);
+  assert.equal(isJsonAttachment({ kind: "file", name: "map.geojson" }), true);
+  assert.equal(isJsonAttachment({ kind: "file", name: "payload", mime: "application/json; charset=utf-8" }), true);
+  assert.equal(isJsonAttachment({ kind: "file", name: "notes.txt", mime: "text/plain" }), false);
+  assert.equal(isJsonAttachment({ kind: "image", name: "card.json" }), false);
+
+  const attTarget = buildAttachmentTarget("msg1:https://relay.test/a.json");
+  assert.deepEqual(parseViewerTarget(attTarget), {
+    kind: "attachment",
+    id: "msg1:https://relay.test/a.json",
+    raw: attTarget,
+  });
+  assert.equal(parseViewerTarget("viewer://attachment/%E0%A4%A"), null);
+
+  const obj = parseJsonContent('{"user":{"name":"Willem","role":"owner"},"items":[1,2,3]}', "data.json");
+  assert.equal(obj.ok, true);
+  assert.equal(obj.format, "json");
+
+  const filteredByVal = filterJsonValue(obj.data, "willem");
+  assert.equal(filteredByVal.matched, true);
+  assert.deepEqual(filteredByVal.value, { user: { name: "Willem" } });
+
+  const filteredByKey = filterJsonValue(obj.data, "items");
+  assert.equal(filteredByKey.matched, true);
+  assert.deepEqual(filteredByKey.value, { items: [1, 2, 3] });
+
+  assert.equal(filterJsonValue(obj.data, "nonexistent").matched, false);
+
+  // Preserves literal "__proto__" key as an own property without mutating prototype chain.
+  const protoParsed = parseJsonContent('{"__proto__":{"polluted":true},"safe":1}', "proto.json");
+  const protoFiltered = filterJsonValue(protoParsed.data, "polluted");
+  assert.equal(protoFiltered.matched, true);
+  assert.equal(Object.prototype.hasOwnProperty.call(protoFiltered.value, "__proto__"), true);
+  assert.equal(Object.getPrototypeOf(protoFiltered.value), Object.prototype);
+
+  // Single-record and multi-record .jsonl both stay consistently formatted as "jsonl".
+  const singleJsonl = parseJsonContent('{"id":1}', "single.jsonl");
+  assert.equal(singleJsonl.ok, true);
+  assert.equal(singleJsonl.format, "jsonl");
+  assert.deepEqual(singleJsonl.data, [{ id: 1 }]);
+
+  const ndjson = parseJsonContent('{"id":1,"ok":true}\n{"id":2,"ok":false}\n', "events.jsonl");
+  assert.equal(ndjson.ok, true);
+  assert.equal(ndjson.format, "jsonl");
+  assert.equal(ndjson.data.length, 2);
+  assert.equal(ndjson.data[1].ok, false);
+
+  assert.equal(parseJsonContent("{broken json", "bad.json").ok, false);
+
+  // openInSystemApp blocks executable launcher extensions before spawning.
+  let spawnCalls = 0;
+  const blocked = await openInSystemApp(
+    { spawn: async () => { spawnCalls++; } },
+    "/tmp/evil.command",
+    { git: async () => "" },
+  );
+  assert.equal(blocked.ok, false);
+  assert.equal(spawnCalls, 0);
 });
 
 test("targets: extracts and summarizes multi-file chat diff blocks", () => {
@@ -563,6 +646,7 @@ test("built plugin.js: loads cleanly as ESM and registers all Buzz contributions
   const links = [];
   const inlines = [];
   const accessories = [];
+  const attachments = [];
   const tools = [];
   const agentTools = [];
   const instructions = [];
@@ -589,6 +673,7 @@ test("built plugin.js: loads cleanly as ESM and registers all Buzz contributions
       registerLink: (l) => links.push(l),
       registerInline: (i) => inlines.push(i),
       registerAccessory: (a) => accessories.push(a),
+      registerAttachment: (att) => attachments.push(att),
       registerTool: (t) => tools.push(t),
       ui: {},
     },
@@ -624,6 +709,7 @@ test("built plugin.js: loads cleanly as ESM and registers all Buzz contributions
   assert.equal(viewerPanel.inline, false);
   assert.equal(viewerPanel.keepOpen, true);
   assert.equal(viewerPanel.matches(buildDiffTarget({ mode: "working" })), true);
+  assert.equal(viewerPanel.matches(buildAttachmentTarget("att-1")), true);
   assert.equal(viewerPanel.matches("./src/index.js"), true);
   assert.equal(viewerPanel.matches("https://example.org"), false);
 
@@ -638,7 +724,11 @@ test("built plugin.js: loads cleanly as ESM and registers all Buzz contributions
   assert.equal(inlines.length, 1);
   assert.equal(accessories.length, 2);
   assert.equal(accessories[0].placement, "message");
-  assert.equal(accessories[1].placement, "message");
+  assert.equal(accessories[1].id, "viewer-inline-backticks");
+  assert.equal(attachments.length, 1);
+  assert.equal(attachments[0].id, "viewer-json-attachment");
+  assert.equal(attachments[0].matches({ kind: "file", name: "config.json" }), true);
+  assert.equal(attachments[0].matches({ kind: "file", name: "photo.png" }), false);
   assert.equal(tools.length, 1);
   assert.equal(instructions.length, 1);
   assert.ok(Buffer.byteLength(instructions[0].text, "utf8") < 4096);

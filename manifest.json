@@ -2,13 +2,13 @@
   "id": "buzz-willem-viewer",
   "name": "Willem Viewer",
   "apiVersion": 1,
-  "description": "Side-panel worktree diff viewer (Pierre), built-in Wry browser, universal file viewer (Markdown, PDF, HTML, code, JSON, CSV, media), link decoration, and comment-to-chat.",
+  "description": "Side-panel worktree diff viewer (Pierre), built-in Wry browser, universal file & JSON attachment viewer, inline clickable paths, system viewer handoff, and comment-to-chat.",
   "updates": {
     "defaultEnabled": true
   },
   "discovery": {
     "category": "developer-tools-and-integrations",
-    "tags": ["diff", "browser", "viewer", "worktrees", "markdown", "pdf"]
+    "tags": ["diff", "browser", "viewer", "worktrees", "markdown", "pdf", "json"]
   },
   "host": {
     "files": true,
@@ -16,6 +16,10 @@
       {
         "id": "git",
         "program": "git"
+      },
+      {
+        "id": "open",
+        "program": "open"
       }
     ]
   }

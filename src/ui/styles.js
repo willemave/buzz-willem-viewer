@@ -496,11 +496,21 @@ export const VIEWER_CSS = `
   border-color: rgba(37,99,235,0.45);
 }
 
-.bwv-msg-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
+.bwv-inline-code-link {
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-decoration-color: rgba(96,165,250,0.7);
+  text-underline-offset: 2px;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.bwv-inline-code-link:hover,
+.bwv-inline-code-link:focus-visible {
+  background: rgba(37,99,235,0.18);
+  text-decoration-style: solid;
+  text-decoration-color: var(--affordance-prominent, #2563eb);
+  outline: none;
 }
 
 .bwv-msg-pill {

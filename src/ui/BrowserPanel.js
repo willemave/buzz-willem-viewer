@@ -117,7 +117,7 @@ export function createBrowserPanel(React, deps) {
                 className: "bwv-btn",
                 style: { textDecoration: "none" },
               },
-              "Open externally",
+              "Open in system browser",
             )
           : null,
       }),

@@ -1,4 +1,4 @@
-import { writeClipboard } from "../composer-bridge.js";
+import { openInSystemApp, writeClipboard } from "../composer-bridge.js";
 import { discoverWorktrees, getWorkspaceFolders } from "../git.js";
 import { createPdfViewer } from "../pdf-viewer.js";
 import { highlightCodeLines, useColorMode } from "../pierre.js";
@@ -15,12 +15,14 @@ import {
   mimeForPath,
   opaqueRepoId,
   resolveInsideRoot,
+  stripUrlCredentials,
 } from "../targets.js";
 import { createApprovalCards } from "./ApprovalCard.js";
 import { createCodeView } from "./CodeView.js";
-import { createCsvView, createJsonTree } from "./StructuredViews.js";
+import { createCsvView, createJsonViewer, parseJsonContent } from "./StructuredViews.js";
 
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: false });
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 const HTML_CSP_META =
   '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:;">';
 
@@ -30,11 +32,93 @@ function formatBytes(size) {
   return `${(size / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function isSafeAttachmentSource(raw) {
+  if (typeof raw !== "string") return false;
+  const value = raw.trim();
+  if (!value) return false;
+  if (value.startsWith("/") && !value.startsWith("//")) return true;
+  try {
+    const parsed = new URL(value);
+    if (parsed.username || parsed.password) return false;
+    if (parsed.protocol === "buzz-media:" || parsed.protocol === "blob:") return true;
+    if (parsed.protocol === "https:") return true;
+    if (
+      parsed.protocol === "http:" &&
+      (parsed.hostname === "buzz-media.localhost" ||
+        parsed.hostname === "localhost" ||
+        parsed.hostname === "127.0.0.1")
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+async function readBoundedResponseBytes(response, maxBytes = MAX_ATTACHMENT_BYTES, signal) {
+  if (signal?.aborted) {
+    await response.body?.cancel?.();
+    throw new DOMException("Aborted", "AbortError");
+  }
+  const declared = Number(response.headers?.get?.("content-length") || 0);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel?.();
+    throw new Error(`Attachment exceeds the ${formatBytes(maxBytes)} preview limit.`);
+  }
+  const reader = response.body?.getReader?.();
+  if (!reader) {
+    const buf = new Uint8Array(await response.arrayBuffer());
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    if (buf.byteLength > maxBytes) {
+      throw new Error(`Attachment exceeds the ${formatBytes(maxBytes)} preview limit.`);
+    }
+    return buf;
+  }
+  const onAbort = () => {
+    void reader.cancel().catch(() => {});
+  };
+  signal?.addEventListener?.("abort", onAbort, { once: true });
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      if (signal?.aborted) {
+        await reader.cancel().catch(() => {});
+        throw new DOMException("Aborted", "AbortError");
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new Error(`Attachment exceeds the ${formatBytes(maxBytes)} preview limit.`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    signal?.removeEventListener?.("abort", onAbort);
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore already-released reader locks.
+    }
+  }
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
+}
+
 export function createFilePanel(React, deps) {
   const h = React.createElement;
   const PdfViewer = createPdfViewer(React);
   const CodeView = createCodeView(React);
-  const JsonNode = createJsonTree(React);
+  const JsonViewer = createJsonViewer(React);
   const CsvView = createCsvView(React);
   const { ApprovalCard, UnresolvedRefCard } = createApprovalCards(React);
   const { CommentStrip } = deps;
@@ -71,6 +155,7 @@ export function createFilePanel(React, deps) {
     const [rawMode, setRawMode] = React.useState(false);
     const [loading, setLoading] = React.useState(true);
     const [error, setError] = React.useState(null);
+    const [systemOpenError, setSystemOpenError] = React.useState("");
     const [commentCtx, setCommentCtx] = React.useState(() => ({
       lineRange: parsed.line ? (parsed.endLine ? `L${parsed.line}-L${parsed.endLine}` : `L${parsed.line}`) : "",
       quote: "",
@@ -160,6 +245,8 @@ export function createFilePanel(React, deps) {
       let cancelled = false;
       setLoading(true);
       setError(null);
+      setSystemOpenError("");
+      setResolvedPath("");
       setPendingApproval(null);
       setBytes(null);
 
@@ -234,13 +321,9 @@ export function createFilePanel(React, deps) {
     const lines = React.useMemo(() => (text ? text.replace(/\r\n/g, "\n").split("\n") : []), [text]);
 
     const parsedJson = React.useMemo(() => {
-      if (!text || fileKind !== "json" || rawMode) return { ok: false, data: null };
-      try {
-        return { ok: true, data: JSON.parse(text) };
-      } catch {
-        return { ok: false, data: null };
-      }
-    }, [text, fileKind, rawMode]);
+      if (!text || fileKind !== "json") return { ok: false, format: "json", data: null, truncated: false };
+      return parseJsonContent(text, parsed.path);
+    }, [text, fileKind, parsed.path]);
 
     const sanitizedHtml = React.useMemo(() => {
       if (!text || fileKind !== "html" || rawMode) return "";
@@ -368,7 +451,12 @@ export function createFilePanel(React, deps) {
 
       if (fileKind === "json") {
         return parsedJson.ok
-          ? h("div", { className: "bwv-scroll bwv-json-tree" }, h(JsonNode, { value: parsedJson.data, depth: 0 }))
+          ? h(JsonViewer, {
+              data: parsedJson.data,
+              format: parsedJson.format,
+              truncated: Boolean(parsedJson.truncated),
+              host,
+            })
           : renderCodeView();
       }
 
@@ -418,7 +506,10 @@ export function createFilePanel(React, deps) {
     };
 
     const canToggleRaw =
-      fileKind === "markdown" || fileKind === "html" || fileKind === "json" || fileKind === "csv";
+      fileKind === "markdown" ||
+      fileKind === "html" ||
+      fileKind === "csv" ||
+      (fileKind === "json" && parsedJson.ok);
 
     const commentTargetUrl = React.useMemo(() => {
       if (isAbs) return "";
@@ -430,6 +521,15 @@ export function createFilePanel(React, deps) {
         endLine: parsed.endLine,
       });
     }, [isAbs, selectedRoot, parsed.path, parsed.line, parsed.endLine]);
+
+    const handleOpenInSystemApp = React.useCallback(async () => {
+      if (!resolvedPath) return;
+      setSystemOpenError("");
+      const res = await openInSystemApp(host, resolvedPath, { git });
+      if (!res.ok) setSystemOpenError(res.error || "Could not open file in system app.");
+    }, [host, git, resolvedPath]);
+
+    const canOpenInSystem = Boolean(resolvedPath && bytes && !pendingApproval && !error && host?.spawn);
 
     return h(
       "div",
@@ -467,6 +567,18 @@ export function createFilePanel(React, deps) {
               rawMode ? "Preview" : "Source",
             )
           : null,
+        canOpenInSystem
+          ? h(
+              "button",
+              {
+                type: "button",
+                className: "bwv-btn",
+                title: "Open in macOS default app",
+                onClick: () => void handleOpenInSystemApp(),
+              },
+              "Open in system app",
+            )
+          : null,
         h(
           "button",
           {
@@ -477,12 +589,206 @@ export function createFilePanel(React, deps) {
           "Copy path",
         ),
       ),
+      systemOpenError ? h("div", { className: "bwv-error", role: "alert" }, systemOpenError) : null,
       h("div", { className: "bwv-body" }, renderContent()),
       h(CommentStrip, {
         kind: "file",
         title: baseName(parsed.path),
         url: commentTargetUrl,
         filePath: isAbs ? baseName(parsed.path) : parsed.path,
+        lineRange: commentCtx.lineRange,
+        initialQuote: commentCtx.quote,
+        openSignal: commentCtx.signal,
+        scope: conversation.scope,
+        channelId: conversation.channelId,
+        threadRootId: conversation.threadRootId,
+        composerBridge,
+        host,
+      }),
+    );
+  };
+}
+
+/** Views attached JSON / JSONL files opened from Buzz message cards via registerAttachment. */
+export function createAttachmentPanel(React, deps) {
+  const h = React.createElement;
+  const CodeView = createCodeView(React);
+  const JsonViewer = createJsonViewer(React);
+  const { CommentStrip } = deps;
+
+  return function AttachmentPanel({ parsed, conversation, host }) {
+    const { attachmentStore, composerBridge } = deps;
+    // Snapshot metadata once per attachment id so LRU eviction never wipes an open viewer tab.
+    const [entry, setEntry] = React.useState(() => attachmentStore.get(parsed.id) || null);
+    React.useEffect(() => {
+      setEntry(attachmentStore.get(parsed.id) || null);
+    }, [attachmentStore, parsed.id]);
+
+    const themeType = useColorMode(React);
+    const [bytes, setBytes] = React.useState(null);
+    const [blobUrl, setBlobUrl] = React.useState("");
+    const [loading, setLoading] = React.useState(Boolean(entry?.source));
+    const [error, setError] = React.useState("");
+    const [rawMode, setRawMode] = React.useState(false);
+    const [tokens, setTokens] = React.useState(null);
+    const [commentCtx, setCommentCtx] = React.useState({ lineRange: "", quote: "", signal: 0 });
+
+    React.useEffect(() => {
+      if (!entry) {
+        setLoading(false);
+        setBytes(null);
+        setError("");
+        return;
+      }
+      if (!entry.source) {
+        setLoading(false);
+        setBytes(null);
+        setError("Attachment source URL is unavailable.");
+        return;
+      }
+      if (!isSafeAttachmentSource(entry.source)) {
+        setLoading(false);
+        setBytes(null);
+        setError("Blocked unsupported attachment source URL.");
+        return;
+      }
+      const controller = new AbortController();
+      setLoading(true);
+      setError("");
+      setBytes(null);
+      fetch(entry.source, { signal: controller.signal })
+        .then((response) => {
+          if (!response.ok) throw new Error(`Failed to fetch attachment (HTTP ${response.status}).`);
+          return readBoundedResponseBytes(response, MAX_ATTACHMENT_BYTES, controller.signal);
+        })
+        .then((loaded) => {
+          if (controller.signal.aborted) return;
+          setBytes(loaded);
+          setLoading(false);
+        })
+        .catch((err) => {
+          if (controller.signal.aborted || err?.name === "AbortError") return;
+          setError(err instanceof Error ? err.message : String(err));
+          setLoading(false);
+        });
+      return () => controller.abort();
+    }, [entry]);
+
+    React.useEffect(() => {
+      if (!bytes) {
+        setBlobUrl("");
+        return;
+      }
+      const url = URL.createObjectURL(new Blob([bytes], { type: entry?.mime || "application/json" }));
+      setBlobUrl(url);
+      return () => URL.revokeObjectURL(url);
+    }, [bytes, entry?.mime]);
+
+    const fileName = entry?.name || "attachment.json";
+    const byteLength = bytes ? bytes.byteLength : entry?.size || 0;
+    const text = React.useMemo(() => (bytes ? UTF8_DECODER.decode(bytes) : ""), [bytes]);
+    const lines = React.useMemo(() => (text ? text.replace(/\r\n/g, "\n").split("\n") : []), [text]);
+    const parsedJson = React.useMemo(() => {
+      if (!text) return { ok: false, format: "json", data: null, truncated: false, error: "" };
+      return parseJsonContent(text, fileName);
+    }, [text, fileName]);
+
+    React.useEffect(() => {
+      if (!text || (!rawMode && parsedJson.ok)) {
+        setTokens(null);
+        return;
+      }
+      let cancelled = false;
+      highlightCodeLines(text, fileName, themeType).then((res) => {
+        if (!cancelled) setTokens(res);
+      });
+      return () => {
+        cancelled = true;
+      };
+    }, [text, rawMode, parsedJson.ok, fileName, themeType]);
+
+    const handleSelectCodeLine = React.useCallback((lineNo, lineText) => {
+      setCommentCtx((prev) => ({ lineRange: `L${lineNo}`, quote: lineText, signal: prev.signal + 1 }));
+    }, []);
+
+    const externalHref = entry?.url && isBrowsableWebUrl(entry.url) ? stripUrlCredentials(entry.url) : "";
+
+    const renderBody = () => {
+      if (!entry) {
+        return h("div", { className: "bwv-empty" }, "This attachment is no longer in memory. Click it in chat again to view.");
+      }
+      if (loading) return h("div", { className: "bwv-empty" }, `Loading ${fileName}…`);
+      if (error) return h("div", { className: "bwv-error", role: "alert" }, error);
+      if (!text) return h("div", { className: "bwv-empty" }, "Empty JSON attachment.");
+      if (!rawMode && parsedJson.ok) {
+        return h(JsonViewer, {
+          data: parsedJson.data,
+          format: parsedJson.format,
+          truncated: Boolean(parsedJson.truncated),
+          host,
+        });
+      }
+      return h(CodeView, {
+        lines,
+        tokens,
+        onSelectLine: handleSelectCodeLine,
+      });
+    };
+
+    return h(
+      "div",
+      { className: "bwv-panel" },
+      h(
+        "div",
+        { className: "bwv-header" },
+        h("span", { className: "bwv-title bwv-grow", title: fileName }, fileName),
+        byteLength > 0 ? h("span", { className: "bwv-chip" }, formatBytes(byteLength)) : null,
+        h("span", { className: "bwv-chip" }, parsedJson.format === "jsonl" ? "JSONL" : "JSON"),
+        parsedJson.ok
+          ? h(
+              "button",
+              {
+                type: "button",
+                className: `bwv-btn ${rawMode ? "bwv-btn-active" : ""}`,
+                onClick: () => setRawMode((v) => !v),
+              },
+              rawMode ? "Preview" : "Source",
+            )
+          : null,
+        blobUrl
+          ? h(
+              "a",
+              {
+                href: blobUrl,
+                download: fileName,
+                className: "bwv-btn",
+                style: { textDecoration: "none" },
+                title: `Download ${fileName}`,
+              },
+              "Download",
+            )
+          : null,
+        externalHref
+          ? h(
+              "a",
+              {
+                href: externalHref,
+                target: "_blank",
+                rel: "noopener noreferrer",
+                className: "bwv-btn",
+                style: { textDecoration: "none" },
+                title: "Open in system browser",
+              },
+              "Open in system browser",
+            )
+          : null,
+      ),
+      h("div", { className: "bwv-body" }, renderBody()),
+      h(CommentStrip, {
+        kind: "file",
+        title: fileName,
+        url: externalHref,
+        filePath: fileName,
         lineRange: commentCtx.lineRange,
         initialQuote: commentCtx.quote,
         openSignal: commentCtx.signal,

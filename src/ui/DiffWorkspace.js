@@ -33,6 +33,8 @@ export function createDiffWorkspace(React, deps) {
     patchState,
     defaultDiffStyle,
     onOpenFile,
+    onOpenSystem,
+    actionError,
     conversation,
     composerBridge,
     host,
@@ -338,8 +340,21 @@ export function createDiffWorkspace(React, deps) {
                 "Open file",
               )
             : null,
+          onOpenSystem && currentFile && currentFile.status !== "deleted"
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  className: "bwv-btn",
+                  title: "Open in macOS default app",
+                  onClick: () => void onOpenSystem(currentFile),
+                },
+                "Open in system app",
+              )
+            : null,
         ),
       ),
+      actionError ? h("div", { className: "bwv-error", role: "alert" }, actionError) : null,
       h(
         "div",
         { className: "bwv-body" },

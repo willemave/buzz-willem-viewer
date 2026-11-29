@@ -1,4 +1,69 @@
-import { opaqueRepoId, stripUrlCredentials } from "./targets.js";
+import { assertRegularFile } from "./safe-fs.js";
+import { baseName, dirName, opaqueRepoId, stripUrlCredentials } from "./targets.js";
+
+const BLOCKED_SYSTEM_OPEN_EXT_RE =
+  /\.(?:command|tool|pkg|mpkg|dmg|app|webloc|inetloc|fileloc|scpt|scptd|applescript|workflow|terminal|action|jar|jnlp|prefpane|qlgenerator|saver|service|xpc|kext|dylib|so|bundle|framework|exe|bat|cmd|msi|vbs)$/i;
+const SYSTEM_OPEN_TIMEOUT_MS = 10_000;
+
+/**
+ * Opens a verified, non-executable, non-symlink canonical local path in macOS's default app.
+ * Re-verifies regular-file status right before spawning to prevent symlink/executable TOCTOU.
+ */
+export async function openInSystemApp(host, canonicalPath, { git } = {}) {
+  if (!host?.spawn) {
+    return { ok: false, error: "Opening in system app requires Buzz desktop." };
+  }
+  if (typeof canonicalPath !== "string" || !canonicalPath.startsWith("/") || canonicalPath.includes("\0")) {
+    return { ok: false, error: "Invalid file path." };
+  }
+  if (BLOCKED_SYSTEM_OPEN_EXT_RE.test(baseName(canonicalPath))) {
+    return {
+      ok: false,
+      error: `Blocked launching ${baseName(canonicalPath)} directly for safety.`,
+    };
+  }
+  try {
+    await assertRegularFile(git, canonicalPath, { rejectExecutable: true });
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+
+  let stderr = "";
+  let timer = null;
+  let timedOut = false;
+  try {
+    const proc = await host.spawn("open", {
+      args: [canonicalPath],
+      cwd: dirName(canonicalPath) || "/",
+      onStderr: (chunk) => {
+        if (stderr.length < 1024) stderr += chunk;
+      },
+    });
+    await proc.end?.().catch(() => {});
+    const code = await new Promise((resolve) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        void proc.kill?.().catch(() => {});
+        resolve(null);
+      }, SYSTEM_OPEN_TIMEOUT_MS);
+      proc.exited.then(
+        (exitCode) => resolve(exitCode),
+        () => resolve(null),
+      );
+    });
+    if (timer) clearTimeout(timer);
+    if (timedOut) {
+      return { ok: false, error: "Timed out opening file in system app." };
+    }
+    if (code !== 0) {
+      return { ok: false, error: stderr.trim() || `open exited with code ${code}` };
+    }
+    return { ok: true };
+  } catch (err) {
+    if (timer) clearTimeout(timer);
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
 
 /** Writes text to clipboard via Buzz host bridge with browser clipboard fallback. */
 export async function writeClipboard(host, text) {
@@ -206,6 +271,15 @@ export function createRepoRegistry(storage = typeof localStorage !== "undefined"
 /** In-memory byte-bounded LRU store for chat-embedded diff sets opened from message accessories. */
 export function createChatDiffStore(maxEntries = 50, maxTotalBytes = 10 * 1024 * 1024) {
   return createByteLruCache({ maxEntries, maxTotalBytes });
+}
+
+/** In-memory bounded LRU store for attached JSON files opened via registerAttachment. */
+export function createAttachmentStore(maxEntries = 40) {
+  return createByteLruCache({
+    maxEntries,
+    maxTotalBytes: 256 * 1024,
+    sizeOf: (entry) => (entry?.source?.length || 0) * 2 + (entry?.name?.length || 0) * 2 + 128,
+  });
 }
 
 /** Formats a viewer comment (browser, diff line, or file excerpt) into a clean chat block. */
