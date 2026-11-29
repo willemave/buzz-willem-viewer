@@ -632,3 +632,150 @@ export function ensureGitHeader(patchChunk, fallbackPath = "file.txt", status = 
     trimmed,
   ].join("\n");
 }
+
+const MAX_MESSAGE_VIEWER_TARGETS = 4;
+const BUZZ_MEDIA_PATH_RE = /\/media\/[0-9a-f]{64}\.[a-z0-9]+$/i;
+
+function shortWebLabel(rawUrl, authoredLabel = "") {
+  const cleanLabel = String(authoredLabel || "").trim();
+  if (cleanLabel && !/^https?:\/\//i.test(cleanLabel) && cleanLabel.length <= 40) {
+    return cleanLabel;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.replace(/^www\./i, "");
+    const path = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname.replace(/\/+$/, "") : "";
+    const combined = path && path.length <= 28 ? `${host}${path}` : host;
+    return combined.length > 42 ? `${combined.slice(0, 39)}…` : combined;
+  } catch {
+    return rawUrl.slice(0, 40);
+  }
+}
+
+function shortTargetLabel(parsed, raw) {
+  if (parsed.kind === "diff") return parsed.file ? `Diff · ${baseName(parsed.file)}` : "Diff";
+  if (parsed.kind === "chat-diff") return "Chat diff";
+  if (parsed.kind === "browser") return shortWebLabel(parsed.url || raw);
+  if (parsed.path) return `${baseName(parsed.path)}${parsed.line ? `:L${parsed.line}` : ""}`;
+  return raw.slice(0, 40);
+}
+
+function cleanBareUrl(raw) {
+  let value = String(raw || "").trim().replace(/^<|>$/g, "");
+  while (/[.,;:!?'"`]$/.test(value)) value = value.slice(0, -1);
+  // Balance trailing closing parens that wrap prose around a URL.
+  while (value.endsWith(")")) {
+    const opens = (value.match(/\(/g) || []).length;
+    const closes = (value.match(/\)/g) || []).length;
+    if (closes > opens) value = value.slice(0, -1);
+    else break;
+  }
+  return value;
+}
+
+function isMediaEmbedUrl(rawUrl) {
+  try {
+    return BUZZ_MEDIA_PATH_RE.test(new URL(rawUrl).pathname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Extracts clickable viewer targets from a chat message body for compact "Open in viewer" pills:
+ * - normal web links (Markdown `[label](https://...)` and bare `https://...`), excluding image embeds
+ * - optional inline backticked URLs, `viewer://` links, and local/relative file paths
+ */
+export function extractMessageViewerTargets(
+  content,
+  { includeWebLinks = true, includeBackticks = true, allowLocal = true } = {},
+) {
+  if (!content || typeof content !== "string" || content.length > 24_000) return [];
+  if (!includeWebLinks && !includeBackticks) return [];
+  if (!content.includes("http") && !content.includes("`") && !content.includes("viewer://")) return [];
+
+  // Exclude fenced code blocks so large code samples never create link pills.
+  const withoutFences = content.includes("```") ? content.replace(/```[\s\S]*?```/g, " ") : content;
+  const results = [];
+  const seenTargets = new Set();
+
+  const pushTarget = (entry) => {
+    if (!entry || !entry.target || seenTargets.has(entry.target)) return;
+    seenTargets.add(entry.target);
+    results.push(entry);
+  };
+
+  // 1. Regular Markdown & bare web links outside inline backticks.
+  if (includeWebLinks && withoutFences.includes("http")) {
+    const prose = withoutFences
+      .replace(/`[^`\r\n]+`/g, " ")
+      // Strip Markdown image embeds `![alt](url)` or `![alt](<url>)`.
+      .replace(/!\[[^\]]*\]\((?:<[^>\r\n]+>|[^)\s]+)\)/g, " ");
+
+    const mdLinkRe = /\[([^\]\r\n]+)\]\((?:<(https?:\/\/[^>\r\n]+)>|(https?:\/\/[^)\s]+))\)/gi;
+    const proseWithoutMd = prose.replace(mdLinkRe, (_full, label, angled, plain) => {
+      const url = cleanBareUrl(angled || plain);
+      if (isBrowsableWebUrl(url) && !isMediaEmbedUrl(url)) {
+        const cleanUrl = stripUrlCredentials(url);
+        pushTarget({
+          kind: "web",
+          target: buildBrowserTarget(cleanUrl),
+          label: shortWebLabel(cleanUrl, label),
+          title: cleanUrl,
+          fromBackticks: false,
+        });
+      }
+      return " ";
+    });
+
+    const bareUrlRe = /https?:\/\/[^\s<>()[\]"'`]+/gi;
+    let match;
+    while ((match = bareUrlRe.exec(proseWithoutMd)) !== null) {
+      if (results.length >= MAX_MESSAGE_VIEWER_TARGETS) break;
+      const url = cleanBareUrl(match[0]);
+      if (!isBrowsableWebUrl(url) || isMediaEmbedUrl(url)) continue;
+      const cleanUrl = stripUrlCredentials(url);
+      pushTarget({
+        kind: "web",
+        target: buildBrowserTarget(cleanUrl),
+        label: shortWebLabel(cleanUrl),
+        title: cleanUrl,
+        fromBackticks: false,
+      });
+    }
+  }
+
+  // 2. Inline backticked URLs, viewer:// targets, and local/relative file paths.
+  if (includeBackticks && results.length < MAX_MESSAGE_VIEWER_TARGETS && withoutFences.includes("`")) {
+    const backtickRe = /`([^`\r\n]{3,1024})`/g;
+    let match;
+    while ((match = backtickRe.exec(withoutFences)) !== null) {
+      if (results.length >= MAX_MESSAGE_VIEWER_TARGETS) break;
+      const candidate = cleanBareUrl(match[1]);
+      if (!candidate) continue;
+      if (isBrowsableWebUrl(candidate) && !isMediaEmbedUrl(candidate)) {
+        const cleanUrl = stripUrlCredentials(candidate);
+        pushTarget({
+          kind: "web",
+          target: buildBrowserTarget(cleanUrl),
+          label: shortWebLabel(cleanUrl),
+          title: cleanUrl,
+          fromBackticks: true,
+        });
+        continue;
+      }
+      const parsed = parseViewerTarget(candidate, { allowWeb: false, allowLocal });
+      if (parsed) {
+        pushTarget({
+          kind: parsed.kind,
+          target: candidate,
+          label: shortTargetLabel(parsed, candidate),
+          title: candidate,
+          fromBackticks: true,
+        });
+      }
+    }
+  }
+
+  return results.slice(0, MAX_MESSAGE_VIEWER_TARGETS);
+}

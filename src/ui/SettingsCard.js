@@ -46,6 +46,16 @@ export function createSettingsCard(React, settingsStore) {
         "Decorates Markdown file links and inline file paths to open diffs, Markdown, PDF, HTML, code, JSON, CSV, and media beside chat.",
       ),
       toggleRow(
+        "showOpenInViewerButtons",
+        "Show Open in viewer buttons on web links",
+        "Adds a compact Open in viewer button beneath messages containing websites so you can open any URL directly in the side browser.",
+      ),
+      toggleRow(
+        "openBacktickTargets",
+        "Open backticked URLs & file paths in viewer",
+        "Adds clickable Open in viewer buttons for URLs, viewer:// links, and file paths written inside inline `backticks`.",
+      ),
+      toggleRow(
         "addAgentDiffInstructions",
         "Prompt agents to include clickable diff links",
         "Adds short instructions via ctx.agents.addInstructions so agents emit clickable [View diff](viewer://diff?...) links.",

@@ -5,6 +5,8 @@ export const MAX_APPROVED_ROOTS = 200;
 export const DEFAULT_SETTINGS = Object.freeze({
   openWebLinksInViewer: true,
   openLocalLinksInViewer: true,
+  showOpenInViewerButtons: true,
+  openBacktickTargets: true,
   addAgentDiffInstructions: true,
   showChatPatchButtons: true,
   defaultDiffStyle: "auto", // "auto" | "unified" | "split"
@@ -44,6 +46,14 @@ export function normalizeSettings(raw) {
       typeof input.openLocalLinksInViewer === "boolean"
         ? input.openLocalLinksInViewer
         : DEFAULT_SETTINGS.openLocalLinksInViewer,
+    showOpenInViewerButtons:
+      typeof input.showOpenInViewerButtons === "boolean"
+        ? input.showOpenInViewerButtons
+        : DEFAULT_SETTINGS.showOpenInViewerButtons,
+    openBacktickTargets:
+      typeof input.openBacktickTargets === "boolean"
+        ? input.openBacktickTargets
+        : DEFAULT_SETTINGS.openBacktickTargets,
     addAgentDiffInstructions:
       typeof input.addAgentDiffInstructions === "boolean"
         ? input.addAgentDiffInstructions

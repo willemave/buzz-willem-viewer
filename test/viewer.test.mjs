@@ -13,6 +13,7 @@ import {
   classifyPath,
   countPatchFiles,
   extractChatDiffs,
+  extractMessageViewerTargets,
   findInlinePathRanges,
   isBrowsableWebUrl,
   isPathInsideRoot,
@@ -144,6 +145,40 @@ test("targets: detects inline prose paths without false positives on URLs or bar
   const ranges = findInlinePathRanges(prose);
   const tokens = ranges.map((r) => prose.slice(r.start, r.end));
   assert.deepEqual(tokens, ["./src/viewer.ts:42", "/Users/willem/spec.pdf"]);
+});
+
+test("targets: extracts Open in viewer targets for web links and backticked URLs/paths", () => {
+  const msg = [
+    "Check [Pierre](https://diffs.com) and https://example.org/docs.",
+    "Repository: `https://github.com/willemave/buzz-willem-viewer`",
+    "File: `src/ui/DiffPanel.js:42` and commit `ad9980c`.",
+    "![shot](<https://willemsavenue.communities.buzz.xyz/media/" + "a".repeat(64) + ".png>)",
+    "```sh",
+    "curl https://ignored-in-fence.example.com",
+    "```",
+  ].join("\n");
+
+  const both = extractMessageViewerTargets(msg, { includeWebLinks: true, includeBackticks: true });
+  assert.equal(both.length, 4);
+  assert.equal(both[0].target, buildBrowserTarget("https://diffs.com/"));
+  assert.equal(both[0].label, "Pierre");
+  assert.equal(both[0].fromBackticks, false);
+  assert.equal(both[1].target, buildBrowserTarget("https://example.org/docs"));
+  assert.equal(both[2].target, buildBrowserTarget("https://github.com/willemave/buzz-willem-viewer"));
+  assert.equal(both[2].fromBackticks, true);
+  assert.equal(both[3].target, "src/ui/DiffPanel.js:42");
+  assert.equal(both[3].label, "DiffPanel.js:L42");
+  assert.equal(both[3].fromBackticks, true);
+
+  // Disabling backtick extraction excludes backticked URLs and paths while keeping regular web links.
+  const webOnly = extractMessageViewerTargets(msg, { includeWebLinks: true, includeBackticks: false });
+  assert.equal(webOnly.length, 2);
+  assert.ok(webOnly.every((item) => !item.fromBackticks));
+
+  // Disabling web-link buttons keeps only backticked items.
+  const backticksOnly = extractMessageViewerTargets(msg, { includeWebLinks: false, includeBackticks: true });
+  assert.equal(backticksOnly.length, 2);
+  assert.ok(backticksOnly.every((item) => item.fromBackticks));
 });
 
 test("targets: extracts and summarizes multi-file chat diff blocks", () => {
@@ -601,8 +636,9 @@ test("built plugin.js: loads cleanly as ESM and registers all Buzz contributions
 
   assert.equal(links.length, 1);
   assert.equal(inlines.length, 1);
-  assert.equal(accessories.length, 1);
+  assert.equal(accessories.length, 2);
   assert.equal(accessories[0].placement, "message");
+  assert.equal(accessories[1].placement, "message");
   assert.equal(tools.length, 1);
   assert.equal(instructions.length, 1);
   assert.ok(Buffer.byteLength(instructions[0].text, "utf8") < 4096);

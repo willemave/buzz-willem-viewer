@@ -496,6 +496,13 @@ export const VIEWER_CSS = `
   border-color: rgba(37,99,235,0.45);
 }
 
+.bwv-msg-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
 .bwv-msg-pill {
   display: inline-flex;
   align-items: center;

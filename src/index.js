@@ -13,6 +13,7 @@ import {
   countPatchFiles,
   DIFF_PREFIX,
   extractChatDiffs,
+  extractMessageViewerTargets,
   findInlinePathRanges,
   isBrowsableWebUrl,
   parseViewerTarget,
@@ -376,6 +377,57 @@ export function apply(ctx) {
           },
         },
         fileCount > 0 ? `View diff (${fileCount} ${fileCount === 1 ? "file" : "files"})` : "View diff",
+      );
+    },
+  });
+
+  // 5b. Open-in-viewer pills for normal web links and optional inline backticked URLs/paths.
+  ctx.conversation.registerAccessory({
+    id: "viewer-open-targets",
+    title: "Open links & backticked items in viewer",
+    placement: "message",
+    component: ({ message, open }) => {
+      const flagKey = React.useSyncExternalStore(
+        settingsStore.subscribe,
+        () => {
+          const s = settingsStore.snapshot();
+          return `${s.showOpenInViewerButtons ? 1 : 0}:${s.openBacktickTargets ? 1 : 0}:${s.openLocalLinksInViewer ? 1 : 0}`;
+        },
+        () => "1:1:1",
+      );
+      const showWeb = flagKey[0] === "1";
+      const showBackticks = flagKey[2] === "1";
+      const allowLocal = flagKey[4] === "1";
+      const content = typeof message?.content === "string" ? message.content : "";
+
+      const targets = React.useMemo(
+        () =>
+          extractMessageViewerTargets(content, {
+            includeWebLinks: showWeb,
+            includeBackticks: showBackticks,
+            allowLocal,
+          }),
+        [content, showWeb, showBackticks, allowLocal],
+      );
+
+      if (targets.length === 0) return null;
+
+      return h(
+        "div",
+        { className: "bwv-msg-actions" },
+        targets.map((item) =>
+          h(
+            "button",
+            {
+              key: item.target,
+              type: "button",
+              className: "bwv-msg-pill",
+              title: `Open ${item.title} in Willem Viewer`,
+              onClick: () => open(item.target),
+            },
+            `Open in viewer · ${item.label}`,
+          ),
+        ),
       );
     },
   });
