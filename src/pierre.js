@@ -120,8 +120,16 @@ export function useColorMode(React) {
   return React.useSyncExternalStore(subscribeColorMode, getColorModeSnapshot, () => "dark");
 }
 
-/** Highlights standalone code lines via Pierre's shared Shiki-JS highlighter. */
-export async function highlightCodeLines(code, filePath, themeType) {
+const HIGHLIGHT_CHUNK_LINES = 120;
+
+const yieldFrame = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+/**
+ * Highlights standalone code lines via Pierre's shared Shiki-JS highlighter.
+ * Large files are tokenized in chunks while carrying `grammarState` across chunks
+ * so first paint and scrolling stay responsive without breaking multiline tokens.
+ */
+export async function highlightCodeLines(code, filePath, themeType, { onProgress, isCancelled } = {}) {
   const lang = resolveSupportedLang(filePath);
   if (lang === "text" || code.length > 120_000) return null;
   try {
@@ -130,9 +138,30 @@ export async function highlightCodeLines(code, filePath, themeType) {
       langs: [lang],
       preferredHighlighter: "shiki-js",
     });
+    if (isCancelled?.()) return null;
     const themeName = themeType === "light" ? PIERRE_THEME.light : PIERRE_THEME.dark;
-    const result = highlighter.codeToTokens(code, { lang, theme: themeName });
-    return result.tokens;
+    const normalized = code.replace(/\r\n/g, "\n");
+    const allLines = normalized.split("\n");
+    if (allLines.length <= HIGHLIGHT_CHUNK_LINES) {
+      const result = highlighter.codeToTokens(normalized, { lang, theme: themeName });
+      return result.tokens;
+    }
+
+    const out = [];
+    let grammarState;
+    for (let start = 0; start < allLines.length; start += HIGHLIGHT_CHUNK_LINES) {
+      if (isCancelled?.()) return null;
+      const slice = allLines.slice(start, start + HIGHLIGHT_CHUNK_LINES).join("\n");
+      const opts = grammarState ? { lang, theme: themeName, grammarState } : { lang, theme: themeName };
+      const res = highlighter.codeToTokens(slice, opts);
+      for (const lineTokens of res.tokens) out.push(lineTokens);
+      grammarState = res.grammarState;
+      if (start + HIGHLIGHT_CHUNK_LINES < allLines.length) {
+        onProgress?.(out.slice());
+        await yieldFrame();
+      }
+    }
+    return isCancelled?.() ? null : out;
   } catch {
     return null;
   }
@@ -305,8 +334,12 @@ export function createPierreDiffView(React) {
     // Comment annotations follow the comments without re-rendering the diff.
     React.useEffect(() => {
       for (const instance of instancesRef.current) {
-        instance.setLineAnnotations?.(annotations ?? []);
-        instance.rerender?.();
+        try {
+          instance.setLineAnnotations?.(annotations ?? []);
+          instance.rerender?.();
+        } catch {
+          // Ignore annotation rerender errors on disposed diff instances.
+        }
       }
     }, [annotations]);
 

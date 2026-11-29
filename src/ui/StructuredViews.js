@@ -41,6 +41,7 @@ export function parseCsv(text, delimiter = ",") {
 
 const MAX_JSONL_RECORDS = 10_000;
 const MAX_JSON_CHILDREN = 200;
+const WIDE_JSON_EXPAND_LIMIT = 20;
 
 function parseJsonLines(raw) {
   const lines = raw.split(/\r?\n/);
@@ -155,13 +156,20 @@ function summarizeJsonRoot(data, format) {
   return typeof data;
 }
 
+/** Returns whether a JSON branch should start expanded under the default depth heuristic. */
+export function shouldDefaultExpandJsonNode(depth, totalCount, parentCount = 0) {
+  if (depth === 0) return true;
+  if (depth === 1) return parentCount <= WIDE_JSON_EXPAND_LIMIT && totalCount <= WIDE_JSON_EXPAND_LIMIT;
+  return false;
+}
+
 /** Lazy JSON tree: primitive leaves render without hooks; branch nodes allocate lazily on expand. */
 function createJsonTree(React) {
   const h = React.createElement;
 
   const JsonBranch = React.memo ? React.memo(JsonBranchInner) : JsonBranchInner;
 
-  function renderValue(name, value, depth, expandState, key) {
+  function renderValue(name, value, depth, expandState, key, parentCount = 0) {
     if (value === null || typeof value !== "object") {
       const cls =
         typeof value === "string"
@@ -173,16 +181,19 @@ function createJsonTree(React) {
         name !== undefined ? h("span", { className: "bwv-json-key" }, `${JSON.stringify(name)}: `) : null;
       return h("div", { key }, prefix, h("span", { className: cls }, JSON.stringify(value)));
     }
-    return h(JsonBranch, { key, name, value, depth, expandState });
+    return h(JsonBranch, { key, name, value, depth, expandState, parentCount });
   }
 
-  function JsonBranchInner({ name, value, depth, expandState }) {
+  function JsonBranchInner({ name, value, depth, expandState, parentCount = 0 }) {
+    const isArr = Array.isArray(value);
+    const totalCount = isArr ? value.length : Object.keys(value).length;
+    const defaultForNode = shouldDefaultExpandJsonNode(depth, totalCount, parentCount);
     const defaultOpen =
       expandState?.mode === "all"
         ? true
         : expandState?.mode === "none"
           ? depth === 0
-          : depth < 2;
+          : defaultForNode;
     const [open, setOpen] = React.useState(defaultOpen);
     const [visibleLimit, setVisibleLimit] = React.useState(MAX_JSON_CHILDREN);
 
@@ -190,15 +201,13 @@ function createJsonTree(React) {
       if (!expandState) return;
       if (expandState.mode === "all") setOpen(true);
       else if (expandState.mode === "none") setOpen(depth === 0);
-      else setOpen(depth < 2);
-    }, [expandState?.mode, expandState?.rev, depth]);
+      else setOpen(defaultForNode);
+    }, [expandState?.mode, expandState?.rev, depth, defaultForNode]);
 
     const prefix =
       name !== undefined ? h("span", { className: "bwv-json-key" }, `${JSON.stringify(name)}: `) : null;
-    const isArr = Array.isArray(value);
     const openBrace = isArr ? "[" : "{";
     const closeBrace = isArr ? "]" : "}";
-    const totalCount = isArr ? value.length : Object.keys(value).length;
 
     let children = null;
     if (open) {
@@ -206,14 +215,14 @@ function createJsonTree(React) {
       if (isArr) {
         const limit = Math.min(value.length, visibleLimit);
         for (let i = 0; i < limit; i++) {
-          items.push(renderValue(undefined, value[i], depth + 1, expandState, `i:${i}`));
+          items.push(renderValue(undefined, value[i], depth + 1, expandState, `i:${i}`, totalCount));
         }
       } else {
         const keys = Object.keys(value);
         const limit = Math.min(keys.length, visibleLimit);
         for (let i = 0; i < limit; i++) {
           const k = keys[i];
-          items.push(renderValue(k, value[k], depth + 1, expandState, `k:${k}`));
+          items.push(renderValue(k, value[k], depth + 1, expandState, `k:${k}`, totalCount));
         }
       }
       if (totalCount > visibleLimit) {

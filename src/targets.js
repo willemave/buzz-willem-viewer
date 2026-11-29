@@ -717,11 +717,13 @@ const NOT_GITHUB_OWNERS = new Set([
 export function githubRepoUrl(candidate) {
   const match = GITHUB_REPO_RE.exec(candidate);
   if (!match) return null;
-  const [, owner, repo] = match;
-  if (NOT_GITHUB_OWNERS.has(owner.toLowerCase()) || repo === "." || repo === "..") return null;
+  const [, owner, rawRepo] = match;
+  if (NOT_GITHUB_OWNERS.has(owner.toLowerCase())) return null;
+  const repo = rawRepo.replace(/\.git$/i, "");
+  if (!repo || repo === "." || repo === "..") return null;
   // A repo segment with a known file extension reads as a path (`docs/README.md`).
-  if (classifyPath(repo) !== "unknown") return null;
-  return `https://github.com/${owner}/${repo.replace(/\.git$/, "")}`;
+  if (classifyPath(rawRepo) !== "unknown") return null;
+  return `https://github.com/${owner}/${repo}`;
 }
 
 export function resolveBacktickTarget(rawText, { allowLocal = true } = {}) {
@@ -739,6 +741,12 @@ export function resolveBacktickTarget(rawText, { allowLocal = true } = {}) {
     };
   }
 
+  // Resolve backticked `owner/repo` to GitHub regardless of allowLocal since it opens a web URL.
+  const github = githubRepoUrl(candidate);
+  if (github) {
+    return { kind: "browser", target: buildBrowserTarget(github), title: github };
+  }
+
   const parsed = parseViewerTarget(candidate, { allowWeb: false, allowLocal });
   if (!parsed) return null;
 
@@ -752,11 +760,7 @@ export function resolveBacktickTarget(rawText, { allowLocal = true } = {}) {
       parsed.fileKind === "unknown" &&
       !/^(?:~\/|\.\/|\.\.\/|file:\/\/|viewer:\/\/)/i.test(candidate)
     ) {
-      // Require a known file extension or explicit prefix for bare relative backticks
-      // so MIME types (`application/json`) and branch names (`feat/foo`) stay plain code;
-      // `owner/repo` opens its GitHub page.
-      const github = githubRepoUrl(candidate);
-      return github ? { kind: "browser", target: buildBrowserTarget(github), title: github } : null;
+      return null;
     }
   }
   return {

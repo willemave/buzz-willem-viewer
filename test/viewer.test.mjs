@@ -29,6 +29,7 @@ import {
   buildUntrackedPatch,
   createGitRunner,
   discoverWorktrees,
+  findFileInRepos,
   listDiffFiles,
   loadFilePatch,
   parseCanvasFolders,
@@ -45,8 +46,9 @@ import { createSettingsStore, MAX_APPROVED_ROOTS } from "../src/settings.js";
 import { highlightCodeLines, resolveSupportedLang } from "../src/pierre.js";
 import { cleanupPdfWorker, createPdfPageTextController, loadPdfJs } from "../src/pdf-viewer.js";
 import { computeCodeWindow } from "../src/ui/CodeView.js";
+import { clearAllCommentStores, commentStore } from "../src/ui/comments.js";
 import { isImmutableComparison, resolveWorktreeSelector } from "../src/ui/DiffPanel.js";
-import { filterJsonValue, parseJsonContent } from "../src/ui/StructuredViews.js";
+import { filterJsonValue, parseJsonContent, shouldDefaultExpandJsonNode } from "../src/ui/StructuredViews.js";
 
 function createHostSpawn() {
   return async function hostSpawn(program, options = {}) {
@@ -188,8 +190,16 @@ test("targets: resolves inline backtick targets without false positives on MIME 
   // Reject hashes, MIME types, prefixed branch names (feat/…), slash commands, routes, regexes, media embeds, and multiline text.
   assert.equal(resolveBacktickTarget("ad9980c"), null);
   assert.equal(resolveBacktickTarget("application/json"), null);
-  // owner/repo opens GitHub; branch prefixes and folders stay plain code.
-  assert.equal(resolveBacktickTarget("willemave/buzz-willem-viewer")?.target, buildBrowserTarget("https://github.com/willemave/buzz-willem-viewer"));
+  // owner/repo opens GitHub (even when allowLocal is false); .git-only, branch prefixes, and folders stay plain code.
+  assert.equal(
+    resolveBacktickTarget("willemave/buzz-willem-viewer")?.target,
+    buildBrowserTarget("https://github.com/willemave/buzz-willem-viewer"),
+  );
+  assert.equal(
+    resolveBacktickTarget("willemave/buzz-willem-viewer", { allowLocal: false })?.target,
+    buildBrowserTarget("https://github.com/willemave/buzz-willem-viewer"),
+  );
+  assert.equal(resolveBacktickTarget("foo/.git"), null);
   assert.equal(resolveBacktickTarget("feat/foo"), null);
   assert.equal(resolveBacktickTarget("src/ui"), null);
   assert.equal(resolveBacktickTarget("/help"), null);
@@ -254,6 +264,13 @@ test("json: detects JSON attachments, parses JSON/JSONL, and filters keys and va
   assert.equal(ndjson.data[1].ok, false);
 
   assert.equal(parseJsonContent("{broken json", "bad.json").ok, false);
+
+  // Wide JSON children stay collapsed by default so large arrays mount cheaply.
+  assert.equal(shouldDefaultExpandJsonNode(0, 200, 0), true);
+  assert.equal(shouldDefaultExpandJsonNode(1, 5, 8), true);
+  assert.equal(shouldDefaultExpandJsonNode(1, 200, 200), false);
+  assert.equal(shouldDefaultExpandJsonNode(1, 3, 200), false);
+  assert.equal(shouldDefaultExpandJsonNode(2, 2, 2), false);
 
   // openInSystemApp blocks executable launcher extensions before spawning.
   let spawnCalls = 0;
@@ -394,6 +411,13 @@ test("git: discovers linked worktrees and computes staged, unstaged, untracked, 
     assert.equal(binaryPatch.binary, true);
 
     assert.equal(buildUntrackedPatch("bin", new Uint8Array([0, 1, 2])), null);
+
+    // findFileInRepos finds nested files by bare filename and returns shortest match.
+    execFileSync("mkdir", ["-p", join(linkedWt, "src/ui"), join(linkedWt, "vendor/deep/ui")]);
+    writeFileSync(join(linkedWt, "src/ui/CommentStrip.js"), "export {};\n");
+    writeFileSync(join(linkedWt, "vendor/deep/ui/CommentStrip.js"), "export {};\n");
+    const foundFile = await findFileInRepos(git, [linkedWt], "CommentStrip.js");
+    assert.deepEqual(foundFile, { dir: linkedWt, path: "src/ui/CommentStrip.js" });
   } finally {
     rmSync(sandbox, { recursive: true, force: true });
   }
@@ -656,7 +680,7 @@ test("built plugin.js: loads cleanly as ESM and registers all Buzz contributions
 
   const mockCtx = {
     react: {
-      createElement: () => null,
+      createElement: (type, props, ...children) => ({ type, props, children }),
       Fragment: Symbol("Fragment"),
       useState: (v) => [typeof v === "function" ? v() : v, () => {}],
       useEffect: () => {},
@@ -724,6 +748,8 @@ test("built plugin.js: loads cleanly as ESM and registers all Buzz contributions
 
   assert.equal(links.length, 1);
   assert.equal(inlines.length, 1);
+  // Bare inline paths must render as native inline <a> anchors to preserve WebKit row geometry.
+  assert.equal(inlines[0].component({ text: "./src/index.js", open: () => true })?.type, "a");
   assert.equal(accessories.length, 2);
   assert.equal(accessories[0].placement, "message");
   assert.equal(accessories[1].id, "viewer-inline-backticks");
@@ -790,6 +816,49 @@ test("preview: Shiki normalizes language aliases and returns highlighted tokens"
     assert.ok(Array.isArray(tokens) && tokens.length === 1, `expected tokenized output for ${file}`);
     assert.ok(tokens[0].some((tok) => Boolean(tok.color)), `expected colored tokens for ${file}`);
   }
+
+  // Multi-chunk highlighting preserves multiline template string grammar state across chunk boundaries.
+  const padLines = Array.from({ length: 125 }, (_, i) => `const v${i} = ${i};`);
+  const chunkedSrc = [
+    ...padLines.slice(0, 118),
+    "const tpl = `multiline start",
+    "still inside template line 120",
+    "still inside template across boundary",
+    "template end`; const after = 42;",
+    ...padLines.slice(118),
+  ].join("\n");
+  let progressCalls = 0;
+  const chunkedTokens = await highlightCodeLines(chunkedSrc, "big.ts", "dark", {
+    onProgress: () => {
+      progressCalls++;
+    },
+  });
+  assert.ok(progressCalls >= 1, "expected chunked highlighting to emit progressive updates");
+  assert.equal(chunkedTokens.length, chunkedSrc.split("\n").length);
+  const line120 = chunkedTokens[119];
+  const line121 = chunkedTokens[120];
+  assert.equal(line120[0].color, line121[0].color, "template string color must carry across chunk boundary");
+
+  // Traversal in findFileInRepos is rejected before spawning git.
+  assert.equal(await findFileInRepos(async () => { throw new Error("should not run"); }, ["/tmp"], "a/../secret.js"), null);
+
+  // Comment store stays shared across multiple subscribers and only prunes when empty with zero subscribers.
+  const storeA = commentStore("test:shared");
+  const unsub1 = storeA.subscribe(() => {});
+  const unsub2 = storeA.subscribe(() => {});
+  unsub1();
+  assert.equal(commentStore("test:shared"), storeA, "store must stay alive while another subscriber exists");
+  const id1 = storeA.add({ kind: "lines", lines: [1, 1] });
+  const id2 = storeA.add({ kind: "lines", lines: [2, 2] });
+  // Empty draft id1 is pruned when switching to id2; written notes are kept.
+  assert.deepEqual(storeA.snapshot().comments.map((c) => c.id), [id2]);
+  storeA.update(id2, { note: "keep me" });
+  storeA.setActive(null);
+  assert.equal(storeA.snapshot().comments.length, 1);
+  storeA.remove(id2);
+  unsub2();
+  assert.notEqual(commentStore("test:shared"), storeA, "empty store with zero subscribers should be pruned");
+  clearAllCommentStores();
 });
 
 test("preview: PDF page-text controller caches across zoom and rejects stale page text on fast switch", async () => {

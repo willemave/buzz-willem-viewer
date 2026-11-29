@@ -288,6 +288,7 @@ export function createDiffPanel(React, deps) {
           : null,
       ),
       shareableLink,
+      commentScope: state.resolvedPath || target,
       compareLabel: state.label,
       files: state.files,
       activeFile,
@@ -803,6 +804,7 @@ export function createDiffPanel(React, deps) {
     return h(DiffWorkspace, {
       headerControls,
       shareableLink,
+      commentScope: `${listState.comparison?.dir || selectedRepo || target}|${listState.label || mode}`,
       compareLabel: listState.label,
       files: listState.files,
       activeFile,

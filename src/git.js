@@ -88,11 +88,13 @@ const MAX_SEARCH_REPOS = 24;
  */
 export async function findFileInRepos(git, dirs, relPath) {
   const wanted = String(relPath || "").replace(/^\.\//, "");
-  if (!git || !wanted || /[*?[\]\\]/.test(wanted) || wanted.startsWith("../")) return null;
+  if (!git || !wanted || wanted.includes("\0") || /[*?[\]\\]/.test(wanted) || /(?:^|\/)\.\.(?:\/|$)/.test(wanted)) {
+    return null;
+  }
   const candidates = [...new Set(dirs.filter(Boolean))].slice(0, MAX_SEARCH_REPOS);
   const results = await Promise.all(
     candidates.map((dir) =>
-      git(["-C", dir, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", `:(glob)**/${wanted}`], {
+      git(["-C", gitDirArg(dir), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", `:(glob)**/${wanted}`], {
         limit: 256 * 1024,
         timeoutMs: 4000,
       })

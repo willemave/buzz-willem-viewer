@@ -46,6 +46,10 @@ export function createCodeView(React) {
     const scrollRef = React.useRef(null);
     const lastClickedLineRef = React.useRef(0);
     const pendingAnchorRef = React.useRef(null);
+
+    React.useEffect(() => {
+      lastClickedLineRef.current = 0;
+    }, [lines]);
     const [viewportHeight, setViewportHeight] = React.useState(DEFAULT_VIEWPORT_HEIGHT_PX);
     const [scrollState, setScrollState] = React.useState(() => ({
       scrollTop:

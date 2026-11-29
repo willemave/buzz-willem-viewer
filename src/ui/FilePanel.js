@@ -178,6 +178,7 @@ export function createFilePanel(React, deps) {
     const userPickedRootRef = React.useRef(false);
     const [unresolvedRef, setUnresolvedRef] = React.useState(false);
     const [resolvedPath, setResolvedPath] = React.useState("");
+    const [matchedFile, setMatchedFile] = React.useState(null);
     const [pendingApproval, setPendingApproval] = React.useState(null);
     const [bytes, setBytes] = React.useState(null);
     const [blobUrl, setBlobUrl] = React.useState("");
@@ -277,6 +278,7 @@ export function createFilePanel(React, deps) {
       setError(null);
       setSystemOpenError("");
       setResolvedPath("");
+      setMatchedFile(null);
       setPendingApproval(null);
       setBytes(null);
 
@@ -291,21 +293,32 @@ export function createFilePanel(React, deps) {
           extraRoots: settings.extraRoots,
         });
       read(parsed.path, selectedRoot, roots)
+        .then((res) => ({ res, found: null }))
         .catch(async (err) => {
-          // A relative path from chat, such as a bare `CommentStrip.js`, may live in
-          // another repository the viewer knows; search them before giving up.
-          if (isAbs) throw err;
-          const found = await findFileInRepos(git, [
-            selectedRoot,
-            ...roots.map((r) => r.dir),
-            ...repoRegistry.dirs(),
-            ...settings.extraRoots,
-            ...settings.approvedRoots,
-          ], parsed.path);
+          // A bare relative path from chat, such as `CommentStrip.js`, may live in another
+          // repository the viewer already knows. Skip fallback for explicit wt_ refs or security blocks.
+          const msg = err instanceof Error ? err.message : String(err);
+          const canSearchRepos =
+            !isAbs &&
+            !explicitRef &&
+            !/^Blocked\b/i.test(msg);
+          if (!canSearchRepos) throw err;
+          const found = await findFileInRepos(
+            git,
+            [
+              selectedRoot,
+              ...roots.map((r) => r.dir),
+              ...repoRegistry.dirs(),
+              ...settings.extraRoots,
+              ...settings.approvedRoots,
+            ],
+            parsed.path,
+          );
           if (!found || cancelled) throw err;
-          return read(found.path, found.dir, [{ dir: found.dir }]);
+          const res = await read(found.path, found.dir, [{ dir: found.dir }]);
+          return { res, found };
         })
-        .then((res) => {
+        .then(({ res, found }) => {
           if (cancelled) return;
           if (res.status === "needs-approval") {
             // Opening a link approves its folder; the settings change reloads the file.
@@ -314,6 +327,7 @@ export function createFilePanel(React, deps) {
             setLoading(false);
             return;
           }
+          if (found) setMatchedFile(found);
           setResolvedPath(res.path);
           setBytes(res.bytes);
           setLoading(false);
@@ -379,7 +393,7 @@ export function createFilePanel(React, deps) {
       return `${HTML_CSP_META}\n${stripped}`;
     }, [text, fileKind, rawMode]);
 
-    // Syntax-highlight code files using Pierre's shared Shiki-JS engine.
+    // Syntax-highlight code files in frame-yielding chunks using Pierre's shared Shiki-JS engine.
     React.useEffect(() => {
       const needsCodeHighlight =
         Boolean(text) && (fileKind === "code" || rawMode || (fileKind === "json" && !parsedJson.ok));
@@ -388,13 +402,22 @@ export function createFilePanel(React, deps) {
         return;
       }
       let cancelled = false;
-      highlightCodeLines(text, parsed.path, themeType).then((res) => {
+      setTokens(null);
+      highlightCodeLines(text, parsed.path, themeType, {
+        isCancelled: () => cancelled,
+        onProgress: (partial) => {
+          if (!cancelled) setTokens(partial);
+        },
+      }).then((res) => {
         if (!cancelled) setTokens(res);
       });
       return () => {
         cancelled = true;
       };
     }, [text, fileKind, rawMode, parsedJson.ok, parsed.path, themeType]);
+
+    const activeRepoRoot = matchedFile?.dir || selectedRoot;
+    const activeRelPath = matchedFile?.path || parsed.path;
 
     const openDocumentLink = React.useCallback(
       (href) => {
@@ -403,22 +426,22 @@ export function createFilePanel(React, deps) {
         if (!trimmed || trimmed.startsWith("#")) return false;
         if (isBrowsableWebUrl(trimmed)) return open(buildBrowserTarget(trimmed));
         if (isAbsoluteLocalPath(trimmed)) return open(buildFileTarget({ path: trimmed }));
-        const baseDir = dirName(resolvedPath || parsed.path);
-        const root = selectedRoot || baseDir;
+        const baseDir = dirName(resolvedPath || activeRelPath);
+        const root = activeRepoRoot || baseDir;
         const safePath = baseDir ? resolveInsideRoot(root, `${baseDir}/${trimmed}`) : resolveInsideRoot(root, trimmed);
         if (!safePath) return false;
-        if (selectedRoot && isPathInsideRoot(safePath, selectedRoot)) {
-          const prefix = selectedRoot.endsWith("/") ? selectedRoot : `${selectedRoot}/`;
+        if (activeRepoRoot && isPathInsideRoot(safePath, activeRepoRoot)) {
+          const prefix = activeRepoRoot.endsWith("/") ? activeRepoRoot : `${activeRepoRoot}/`;
           const relPath = safePath.startsWith(prefix) ? safePath.slice(prefix.length) : safePath;
-          const ref = repoRegistry.refFor(selectedRoot);
+          const ref = repoRegistry.refFor(activeRepoRoot);
           return open(buildFileTarget({ path: relPath, ref }));
         }
         return open(buildFileTarget({ path: safePath }));
       },
-      [open, resolvedPath, parsed.path, selectedRoot, repoRegistry],
+      [open, resolvedPath, activeRelPath, activeRepoRoot, repoRegistry],
     );
 
-    const commentKey = `file:${selectedRoot}|${parsed.path}`;
+    const commentKey = `file:${activeRepoRoot}|${activeRelPath}`;
     const { store: commentStore, comments, activeId } = useComments(React, commentKey);
     const handleSelectCodeLines = React.useCallback(
       (start, end) => commentStore.add({ kind: "lines", lines: [start, end] }),
@@ -561,14 +584,14 @@ export function createFilePanel(React, deps) {
 
     const commentTargetUrl = React.useMemo(() => {
       if (isAbs) return "";
-      const ref = selectedRoot ? opaqueRepoId(selectedRoot) : undefined;
+      const ref = activeRepoRoot ? opaqueRepoId(activeRepoRoot) : undefined;
       return buildFileTarget({
-        path: parsed.path,
+        path: activeRelPath,
         ref,
         line: parsed.line,
         endLine: parsed.endLine,
       });
-    }, [isAbs, selectedRoot, parsed.path, parsed.line, parsed.endLine]);
+    }, [isAbs, activeRepoRoot, activeRelPath, parsed.line, parsed.endLine]);
 
     const handleOpenInSystemApp = React.useCallback(async () => {
       if (!resolvedPath) return;
@@ -594,9 +617,9 @@ export function createFilePanel(React, deps) {
         composerBridge,
         conversation,
         host,
-        title: baseName(parsed.path),
+        title: baseName(activeRelPath),
         url: commentTargetUrl,
-        filePath: isAbs ? baseName(parsed.path) : parsed.path,
+        filePath: isAbs ? baseName(parsed.path) : activeRelPath,
         lines,
       });
 
@@ -708,7 +731,6 @@ export function createAttachmentPanel(React, deps) {
     const [error, setError] = React.useState("");
     const [rawMode, setRawMode] = React.useState(false);
     const [tokens, setTokens] = React.useState(null);
-    const [commentCtx, setCommentCtx] = React.useState({ lineRange: "", quote: "", signal: 0 });
 
     React.useEffect(() => {
       if (!entry) {
@@ -776,7 +798,13 @@ export function createAttachmentPanel(React, deps) {
         return;
       }
       let cancelled = false;
-      highlightCodeLines(text, fileName, themeType).then((res) => {
+      setTokens(null);
+      highlightCodeLines(text, fileName, themeType, {
+        isCancelled: () => cancelled,
+        onProgress: (partial) => {
+          if (!cancelled) setTokens(partial);
+        },
+      }).then((res) => {
         if (!cancelled) setTokens(res);
       });
       return () => {
@@ -880,9 +908,6 @@ export function createAttachmentPanel(React, deps) {
         title: fileName,
         url: externalHref,
         filePath: fileName,
-        lineRange: commentCtx.lineRange,
-        initialQuote: commentCtx.quote,
-        openSignal: commentCtx.signal,
         scope: conversation.scope,
         channelId: conversation.channelId,
         threadRootId: conversation.threadRootId,

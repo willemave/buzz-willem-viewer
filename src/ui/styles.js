@@ -480,22 +480,16 @@ export const VIEWER_CSS = `
 }
 
 .bwv-inline-path {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 0 4px;
-  border-radius: 4px;
-  border: 1px solid var(--border-standard, rgba(128,128,128,0.26));
-  background: rgba(128,128,128,0.09);
   color: inherit;
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 0.9em;
+  font: inherit;
+  text-decoration: underline;
+  text-decoration-color: rgba(128,128,128,0.55);
+  text-underline-offset: 2px;
   cursor: pointer;
 }
 
 .bwv-inline-path:hover {
-  background: rgba(37,99,235,0.16);
-  border-color: rgba(37,99,235,0.45);
+  text-decoration-color: var(--affordance-prominent, #2563eb);
 }
 
 .bwv-inline-code-link {

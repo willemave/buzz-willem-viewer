@@ -28,6 +28,7 @@ import {
 } from "./targets.js";
 import { createBrowserPanel } from "./ui/BrowserPanel.js";
 import { createCommentStrip } from "./ui/CommentStrip.js";
+import { clearAllCommentStores } from "./ui/comments.js";
 import { createDiffPanel } from "./ui/DiffPanel.js";
 import { createAttachmentPanel, createFilePanel } from "./ui/FilePanel.js";
 import { createSettingsCard } from "./ui/SettingsCard.js";
@@ -118,6 +119,7 @@ export function apply(ctx) {
     return () => {
       removeStyles();
       cleanupPdfWorker();
+      clearAllCommentStores();
       try {
         disposeHighlighter?.();
       } catch {
@@ -329,6 +331,8 @@ export function apply(ctx) {
   });
 
   // 4. Inline bare-path detector in plain prose (e.g. ./src/app.ts:42 or /Users/.../spec.pdf).
+  // Rendered as a native inline <a> with inherited font and no box chrome so Buzz's
+  // virtualizer row height stays unchanged during WebKit scrolling.
   ctx.conversation.registerInline({
     id: "viewer-inline-path",
     title: "Inline file path",
@@ -338,15 +342,22 @@ export function apply(ctx) {
     },
     component: ({ text, open }) =>
       h(
-        "button",
+        "a",
         {
-          type: "button",
+          href: buildFileTarget({ path: text }),
           className: "bwv-inline-path",
           title: `Open ${text} in side viewer`,
           onClick: (e) => {
             e.preventDefault();
             e.stopPropagation();
             open(text);
+          },
+          onKeyDown: (e) => {
+            if (e.key === " ") {
+              e.preventDefault();
+              e.stopPropagation();
+              open(text);
+            }
           },
         },
         text,

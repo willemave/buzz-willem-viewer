@@ -12,7 +12,7 @@ const CODE_ROW_HEIGHT_PX = 20;
 
 const stores = new Map();
 
-function createStore() {
+function createStore(fileKey) {
   let state = { comments: [], activeId: null };
   const listeners = new Set();
   const set = (next) => {
@@ -20,16 +20,26 @@ function createStore() {
     for (const listener of listeners) listener();
   };
   let nextId = 1;
-  return {
+  const dropEmptyActive = (comments, activeId) => {
+    const open = comments.find((c) => c.id === activeId);
+    return open && !open.note.trim() ? comments.filter((c) => c.id !== open.id) : comments;
+  };
+  const store = {
     subscribe: (listener) => {
       listeners.add(listener);
-      return () => listeners.delete(listener);
+      return () => {
+        listeners.delete(listener);
+        if (listeners.size === 0 && state.comments.length === 0 && stores.get(fileKey) === store) {
+          stores.delete(fileKey);
+        }
+      };
     },
     snapshot: () => state,
-    /** Adds a comment and opens it for writing. */
+    /** Adds a comment and opens it for writing, pruning any previous empty draft. */
     add(anchor) {
       const id = `c${Date.now().toString(36)}${nextId++}`;
-      set({ comments: [...state.comments, { id, note: "", status: "draft", ...anchor }], activeId: id });
+      const kept = dropEmptyActive(state.comments, state.activeId);
+      set({ comments: [...kept, { id, note: "", status: "draft", ...anchor }], activeId: id });
       return id;
     },
     update(id, patch) {
@@ -42,25 +52,34 @@ function createStore() {
       });
     },
     setActive(id) {
-      if (state.activeId !== id) set({ activeId: id });
+      if (state.activeId === id) return;
+      const kept = dropEmptyActive(state.comments, state.activeId);
+      set({ comments: kept, activeId: id });
     },
     /** Closes the open comment; one with no note is dropped. */
     close() {
-      const open = state.comments.find((c) => c.id === state.activeId);
-      if (open && !open.note.trim()) this.remove(open.id);
-      else set({ activeId: null });
+      const kept = dropEmptyActive(state.comments, state.activeId);
+      if (kept !== state.comments || state.activeId !== null) {
+        set({ comments: kept, activeId: null });
+      }
     },
   };
+  return store;
 }
 
 /** The comment store for one file, kept for the session. */
 export function commentStore(fileKey) {
   let store = stores.get(fileKey);
   if (!store) {
-    store = createStore();
+    store = createStore(fileKey);
     stores.set(fileKey, store);
   }
   return store;
+}
+
+/** Clears all session comment stores on plugin unload. */
+export function clearAllCommentStores() {
+  stores.clear();
 }
 
 export function useComments(React, fileKey) {
@@ -186,11 +205,12 @@ export function createCommentKit(React) {
     const [layout, setLayout] = React.useState({ markers: [], popover: null, version: 0 });
     const rangesRef = React.useRef(new Map());
 
-    const scroller = () => contentRef.current?.querySelector(".bwv-scroll") ?? contentRef.current;
+    const scroller = () => contentRef.current?.querySelector(".bwv-scroll, .bwv-pdf-text") ?? contentRef.current;
 
-    /** The viewport rect of a comment, or null when it can't be placed. */
+    /** The viewport rect of a comment, or null when it doesn't belong to the active view mode. */
     const rectOf = React.useCallback(
       (comment) => {
+        if (comment.kind !== mode) return null;
         if (comment.kind === "diff") {
           return contentRef.current?.querySelector(`[data-bwv-comment-id="${comment.id}"]`)?.getBoundingClientRect() ?? null;
         }
@@ -210,7 +230,7 @@ export function createCommentKit(React) {
         const last = rects[rects.length - 1];
         return { top: first.top, bottom: last.bottom, left: first.left, right: last.right };
       },
-      [],
+      [mode],
     );
 
     // Re-anchor text comments and paint them after every render of the content.
@@ -281,7 +301,7 @@ export function createCommentKit(React) {
         const rect = active && rectOf(active);
         const popover = rect
           ? {
-              top: Math.min(rect.bottom - surfaceBox.top + 8, surfaceBox.height - 40),
+              top: Math.max(8, Math.min(rect.bottom - surfaceBox.top + 8, Math.max(8, surfaceBox.height - 180))),
               left: Math.max(8, Math.min(rect.right - surfaceBox.left - POPOVER_WIDTH_PX, surfaceBox.width - POPOVER_WIDTH_PX - 22)),
             }
           : active
@@ -293,19 +313,22 @@ export function createCommentKit(React) {
         if (!frame) frame = requestAnimationFrame(measure);
       };
       measure();
-      el.addEventListener("scroll", schedule, { passive: true });
+      const needsScrollTracking = Boolean(activeId) || mode === "diff";
+      if (needsScrollTracking) {
+        el.addEventListener("scroll", schedule, { passive: true });
+      }
       const resize = typeof ResizeObserver === "function" ? new ResizeObserver(schedule) : null;
       resize?.observe(el);
       // Pierre renders asynchronously; place annotations once they exist.
       const mutations = mode === "diff" ? new MutationObserver(schedule) : null;
       mutations?.observe(contentRef.current, { childList: true, subtree: true });
       return () => {
-        el.removeEventListener("scroll", schedule);
+        if (needsScrollTracking) el.removeEventListener("scroll", schedule);
         resize?.disconnect();
         mutations?.disconnect();
         if (frame) cancelAnimationFrame(frame);
       };
-    }, [comments, activeId, layout.version, rectOf, lineCount]);
+    }, [comments, activeId, mode, layout.version, rectOf, lineCount]);
 
     // A finished selection inside the content offers the Comment pill.
     const readSelection = () => {
@@ -344,28 +367,41 @@ export function createCommentKit(React) {
       setPill({
         anchor,
         range: range.cloneRange(),
-        top: last.top - box.top + last.height / 2 - 13,
-        left: Math.min(last.right - box.left + PILL_GAP_PX, box.width - 120),
+        top: Math.max(8, Math.min(last.top - box.top + last.height / 2 - 13, Math.max(8, box.height - 34))),
+        left: Math.max(8, Math.min(last.right - box.left + PILL_GAP_PX, box.width - 120)),
       });
     };
 
-    // The pill follows its selection while the content scrolls.
+    // Clear stale selection pill when switching files or toggling Preview/Source mode.
+    React.useEffect(() => {
+      setPill(null);
+    }, [fileKey, mode]);
+
+    const hasPill = Boolean(pill);
+    const pillRangeRef = React.useRef(null);
+    pillRangeRef.current = pill?.range || null;
+    const hasPillRef = React.useRef(false);
+    hasPillRef.current = hasPill;
+
+    // The pill follows its selection while the content scrolls without re-subscribing per frame.
     React.useEffect(() => {
       const el = scroller();
-      if (!el || !pill) return undefined;
+      if (!el || !hasPill) return undefined;
       let frame = 0;
-      // Reposition from the saved range only; the anchor text was read at selection time.
       const reposition = () => {
         frame = 0;
-        const rects = pill.range.getClientRects();
-        const last = rects[rects.length - 1];
+        const range = pillRangeRef.current;
+        const rects = range?.getClientRects?.();
+        const last = rects?.[rects.length - 1];
         const box = surfaceRef.current?.getBoundingClientRect();
-        if (!last || !box) return setPill(null);
-        setPill((current) =>
-          current === pill
-            ? { ...pill, top: last.top - box.top + last.height / 2 - 13, left: Math.min(last.right - box.left + PILL_GAP_PX, box.width - 120) }
-            : current,
-        );
+        if (!last || !box || last.bottom < box.top || last.top > box.bottom) return setPill(null);
+        const top = Math.max(8, Math.min(last.top - box.top + last.height / 2 - 13, Math.max(8, box.height - 34)));
+        const left = Math.max(8, Math.min(last.right - box.left + PILL_GAP_PX, box.width - 120));
+        setPill((current) => {
+          if (!current || current.range !== range) return current;
+          if (Math.abs(current.top - top) < 0.5 && Math.abs(current.left - left) < 0.5) return current;
+          return { ...current, top, left };
+        });
       };
       const follow = () => {
         if (!frame) frame = requestAnimationFrame(reposition);
@@ -375,18 +411,34 @@ export function createCommentKit(React) {
         el.removeEventListener("scroll", follow);
         if (frame) cancelAnimationFrame(frame);
       };
-    }, [pill]);
+    }, [hasPill, fileKey, mode]);
 
     // A drag selection often ends outside the content, so listen on the document.
     const readSelectionRef = React.useRef(readSelection);
     readSelectionRef.current = readSelection;
     React.useEffect(() => {
       const doc = contentRef.current?.ownerDocument;
-      if (!doc) return undefined;
-      const onUp = () => setTimeout(() => readSelectionRef.current(), 0);
+      if (!doc || mode === "diff") return undefined;
+      let timer = 0;
+      const onUp = () => {
+        const root = contentRef.current;
+        const sel = doc.getSelection?.();
+        const activeInRoot =
+          Boolean(root && sel && !sel.isCollapsed && sel.rangeCount) &&
+          root.contains(sel.getRangeAt(0).startContainer);
+        if (!activeInRoot && !hasPillRef.current) return;
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          timer = 0;
+          readSelectionRef.current();
+        }, 0);
+      };
       doc.addEventListener("pointerup", onUp);
-      return () => doc.removeEventListener("pointerup", onUp);
-    }, []);
+      return () => {
+        doc.removeEventListener("pointerup", onUp);
+        if (timer) clearTimeout(timer);
+      };
+    }, [mode]);
 
     const startComment = () => {
       if (!pill) return;
@@ -396,6 +448,7 @@ export function createCommentKit(React) {
     };
 
     const jumpTo = (comment) => {
+      if (!comment) return;
       const el = scroller();
       const rect = rectOf(comment);
       if (el && rect) {
@@ -461,32 +514,42 @@ export function createCommentKit(React) {
     const ref = React.useRef(null);
     const noteRef = React.useRef(note);
     noteRef.current = note;
+    const mountedRef = React.useRef(true);
 
     React.useEffect(() => {
+      mountedRef.current = true;
       ref.current?.querySelector("textarea")?.focus();
+      return () => {
+        mountedRef.current = false;
+      };
     }, []);
 
     // Keep the note when focus or the pointer leaves; an empty note is dropped.
     React.useEffect(() => {
       const outside = (event) => {
         if (ref.current?.contains(event.target)) return;
-        if (event.target.closest?.(".bwv-comment-marker, .bwv-comment-pill")) return;
+        if (event.target.closest?.(".bwv-comment-marker, .bwv-comment-pill, .bwv-diff-annotation")) return;
         store.update(comment.id, { note: noteRef.current });
         store.close();
       };
       document.addEventListener("pointerdown", outside, true);
       return () => document.removeEventListener("pointerdown", outside, true);
-    }, [comment.id]);
+    }, [comment.id, store]);
 
     const submit = async () => {
       if (!note.trim() || sending) return;
       setSending(true);
       store.update(comment.id, { note });
-      const ok = await send([{ ...comment, note }]);
-      setSending(false);
-      if (ok) {
-        store.update(comment.id, { status: "sent" });
-        store.setActive(null);
+      try {
+        const ok = await send([{ ...comment, note }]);
+        if (ok) {
+          store.update(comment.id, { status: "sent" });
+          if (store.snapshot().activeId === comment.id) store.setActive(null);
+        }
+      } catch {
+        // Keep the note open for retry if delivery rejects.
+      } finally {
+        if (mountedRef.current) setSending(false);
       }
     };
 
@@ -517,7 +580,11 @@ export function createCommentKit(React) {
         value: note,
         placeholder: "Add a comment…",
         "aria-label": "Comment text",
-        onChange: (event) => setNote(event.target.value),
+        onChange: (event) => {
+          const next = event.target.value;
+          setNote(next);
+          store.update(comment.id, { note: next });
+        },
         onKeyDown: (event) => {
           if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
             event.preventDefault();
@@ -542,6 +609,14 @@ export function createCommentKit(React) {
   /** "N comments · M unsent" with Send all, for the comment dock. */
   function CommentSummary({ fileKey, send }) {
     const { store, comments } = useComments(React, fileKey);
+    const [sending, setSending] = React.useState(false);
+    const mountedRef = React.useRef(true);
+    React.useEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+      };
+    }, []);
     const written = comments.filter((c) => c.note.trim());
     const unsent = written.filter((c) => c.status !== "sent");
     if (!written.length) return null;
@@ -559,11 +634,22 @@ export function createCommentKit(React) {
           {
             type: "button",
             className: "bwv-btn",
+            disabled: sending,
             onClick: async () => {
-              if (await send(unsent)) for (const comment of unsent) store.update(comment.id, { status: "sent" });
+              if (sending) return;
+              setSending(true);
+              try {
+                if (await send(unsent)) {
+                  for (const comment of unsent) store.update(comment.id, { status: "sent" });
+                }
+              } catch {
+                // Keep comments unsent if delivery rejects.
+              } finally {
+                if (mountedRef.current) setSending(false);
+              }
             },
           },
-          "Send all to chat",
+          sending ? "Sending…" : "Send all to chat",
         ),
     );
   }

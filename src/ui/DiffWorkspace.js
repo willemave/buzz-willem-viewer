@@ -1,5 +1,4 @@
-import { writeClipboard } from "../composer-bridge.js";
-import { formatCommentBlock } from "../composer-bridge.js";
+import { formatCommentBlock, writeClipboard } from "../composer-bridge.js";
 import { createPierreDiffView } from "../pierre.js";
 import { createCommentKit, diffAnnotations, lineRangeLabel, renderDiffAnnotation, useComments } from "./comments.js";
 
@@ -27,6 +26,7 @@ export function createDiffWorkspace(React, deps) {
   return function DiffWorkspace({
     headerControls,
     shareableLink,
+    commentScope,
     compareLabel,
     files,
     activeFile,
@@ -50,12 +50,6 @@ export function createDiffWorkspace(React, deps) {
     const [drawerOpen, setDrawerOpen] = React.useState(false);
     const [treeQuery, setTreeQuery] = React.useState("");
     const [copiedLink, setCopiedLink] = React.useState(false);
-    const [commentCtx, setCommentCtx] = React.useState({
-      filePath: "",
-      lineRange: "",
-      quote: "",
-      signal: 0,
-    });
 
     React.useEffect(() => {
       const el = panelRef.current;
@@ -78,15 +72,6 @@ export function createDiffWorkspace(React, deps) {
       },
       [],
     );
-
-    // Clear line-specific comment context when switching files.
-    React.useEffect(() => {
-      setCommentCtx((prev) =>
-        prev.filePath || prev.lineRange || prev.quote
-          ? { filePath: "", lineRange: "", quote: "", signal: prev.signal }
-          : prev,
-      );
-    }, [activeFile]);
 
     const currentIndex = Math.max(
       0,
@@ -131,7 +116,7 @@ export function createDiffWorkspace(React, deps) {
       }
     };
 
-    const commentKey = `diff:${compareLabel}|${currentFile?.path || ""}`;
+    const commentKey = `diff:${commentScope || shareableLink || compareLabel}|${currentFile?.path || ""}`;
     const { store: commentStore, comments, activeId } = useComments(React, commentKey);
     const handleSelectLines = React.useCallback(
       (sel) =>
@@ -409,10 +394,7 @@ export function createDiffWorkspace(React, deps) {
         kind: "diff",
         title: compareLabel,
         url: shareableLink,
-        filePath: commentCtx.filePath || currentFile?.path || "",
-        lineRange: commentCtx.lineRange,
-        initialQuote: commentCtx.quote,
-        openSignal: commentCtx.signal,
+        filePath: currentFile?.path || "",
         scope: conversation.scope,
         channelId: conversation.channelId,
         threadRootId: conversation.threadRootId,
