@@ -507,6 +507,11 @@ export function createFilePanel(React, deps) {
       }, 1500);
     }, [host, resolvedPath, parsed.path]);
 
+    // Where the file lives, shown in grey under its name: repo/relative/path, or
+    // the absolute path with the home folder as ~.
+    const displayPath = isAbs
+      ? (resolvedPath || parsed.path).replace(/^\/(?:Users|home)\/[^/]+(?=\/)/, "~")
+      : [activeRepoRoot ? baseName(activeRepoRoot) : "", activeRelPath].filter(Boolean).join("/");
     const fileKindLabel = formatDocumentLabel(fileKind, parsed.path, parsedJson);
     const fileMeta = bytes ? `${fileKindLabel} · ${formatBytes(bytes.length)}` : fileKindLabel;
 
@@ -521,6 +526,7 @@ export function createFilePanel(React, deps) {
           { className: "bwv-header-title" },
           h("span", { className: "bwv-title", title: resolvedPath || parsed.path }, baseName(parsed.path)),
           h("span", { className: "bwv-meta" }, fileMeta),
+          displayPath ? h("span", { className: "bwv-path", title: resolvedPath || displayPath }, displayPath) : null,
         ),
         h(
           "div",

@@ -292,34 +292,46 @@ export function apply(ctx) {
     return h(BrowserPanel, { parsed, conversation, browser: runtime.browser, host: runtime.host });
   }
 
+  // Same markup as Buzz's own top-bar icon buttons (IconButton size="toolbar"),
+  // so the host's styles give them its hover, pressed and focus states.
+  const toolbarButton = ({ label, title, pressed, onClick, icon }) =>
+    h(
+      "button",
+      {
+        type: "button",
+        "data-buzz-ui": "",
+        className: "buzz-button",
+        "data-variant": "ghost",
+        "data-size": "sm",
+        "data-button-shape": "capsule",
+        "data-icon-variant": "ghost",
+        "data-icon-size": "toolbar",
+        "data-icon-shape": "control",
+        ...(pressed === undefined ? {} : { "aria-pressed": pressed, "data-selected": pressed ? "" : undefined }),
+        "aria-label": label,
+        title,
+        onClick,
+      },
+      h("span", { className: "buzz-button-label" }, icon),
+    );
+
   function ChannelViewerLauncher({ toggle, open, pressed }) {
     return h(
       "div",
       { className: "bwv-launcher" },
-      h(
-        "button",
-        {
-          type: "button",
-          className: "bwv-btn bwv-btn-icon",
-          "data-active": pressed ? "true" : "false",
-          "aria-pressed": Boolean(pressed),
-          "aria-label": "Open diff viewer",
-          title: "Open worktree diff viewer in side panel",
-          onClick: () => toggle(buildDiffTarget({ mode: "working" })),
-        },
-        icons.diff(),
-      ),
-      h(
-        "button",
-        {
-          type: "button",
-          className: "bwv-btn bwv-btn-icon",
-          "aria-label": "Open browser",
-          title: "Open side-panel browser",
-          onClick: () => open(buildBrowserTarget("")),
-        },
-        icons.globe(),
-      ),
+      toolbarButton({
+        label: "Open diff viewer",
+        title: "Open worktree diff viewer in side panel",
+        pressed: Boolean(pressed),
+        onClick: () => toggle(buildDiffTarget({ mode: "working" })),
+        icon: icons.diff(),
+      }),
+      toolbarButton({
+        label: "Open browser",
+        title: "Open side-panel browser",
+        onClick: () => open(buildBrowserTarget("")),
+        icon: icons.globe(),
+      }),
     );
   }
 

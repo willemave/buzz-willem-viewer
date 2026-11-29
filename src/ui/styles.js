@@ -33,8 +33,10 @@ export const VIEWER_CSS = `
 
 .bwv-header-title {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 8px;
+  column-gap: 8px;
+  row-gap: 1px;
   flex: 1 1 auto;
   min-width: 0;
 }
@@ -44,6 +46,16 @@ export const VIEWER_CSS = `
   align-items: center;
   gap: 3px;
   flex-shrink: 0;
+}
+
+.bwv-path {
+  flex-basis: 100%;
+  min-width: 0;
+  color: var(--text-metadata, var(--text-subtle, rgba(150,158,170,0.8)));
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .bwv-meta {
