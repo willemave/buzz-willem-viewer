@@ -463,11 +463,21 @@ test("composer-bridge: strictly enforces session scope and thread isolation, str
   });
   assert.equal(closedOnlyThread.mode, "clipboard");
 
-  // Top-level message link (never mounted as a thread, no thread composers open) reaches channel draft.
+  // Never-mounted thread/message rootId MUST NOT fall back into the channel composer.
+  const neverMountedThread = await bridge.deliver({
+    scope: "scope-a",
+    channelId: "chan-1",
+    threadRootId: "never-mounted-thread-id",
+    text: block,
+    host: { writeClipboardText: async (t) => (copied = t) },
+  });
+  assert.equal(neverMountedThread.mode, "clipboard");
+
+  // Confirmed top-level channel destination (empty threadRootId) reaches channel draft.
   const topLevel = await bridge.deliver({
     scope: "scope-a",
     channelId: "chan-1",
-    threadRootId: "top-level-msg-id",
+    threadRootId: "",
     text: block,
   });
   assert.equal(topLevel.mode, "composer");
@@ -751,11 +761,12 @@ test("diff-panel: caches only immutable commit ranges and resolves ?repo=branch 
   assert.match(overflow.error, /Approved folder limit/);
 });
 
-test("pdfjs-dist: lazy-loads, parses offline, and restores globalThis.pdfjsWorker on unload", async () => {
+test("pdfjs-dist: lazy-loads, parses offline, restores both globals on unload, and preserves foreign worker", async () => {
   if (typeof globalThis.DOMMatrix === "undefined") {
     globalThis.DOMMatrix = class DOMMatrix {};
   }
   assert.equal(Object.prototype.hasOwnProperty.call(globalThis, "pdfjsWorker"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(globalThis, "pdfjsLib"), false);
   const pdfjs = await loadPdfJs();
   const minimalPdf = Buffer.from(
     "%PDF-1.4\n1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj\n3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>endobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer<< /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF\n",
@@ -774,4 +785,13 @@ test("pdfjs-dist: lazy-loads, parses offline, and restores globalThis.pdfjsWorke
     cleanupPdfWorker();
   }
   assert.equal(Object.prototype.hasOwnProperty.call(globalThis, "pdfjsWorker"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(globalThis, "pdfjsLib"), false);
+
+  // If another consumer installs its own pdfjsWorker before unload, cleanupPdfWorker must preserve it.
+  await loadPdfJs();
+  const foreignWorker = { foreign: true };
+  globalThis.pdfjsWorker = foreignWorker;
+  cleanupPdfWorker();
+  assert.equal(globalThis.pdfjsWorker, foreignWorker);
+  delete globalThis.pdfjsWorker;
 });

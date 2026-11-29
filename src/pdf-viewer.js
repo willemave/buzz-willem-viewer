@@ -1,6 +1,6 @@
 let pdfjsPromise = null;
 let loadGeneration = 0;
-let savedGlobalWorker = null; // { had: boolean, value: any } captured BEFORE importing pdf.worker
+let activeOwnership = null; // { worker: { had, prev, owned }, lib: { had, prev, owned } }
 
 function ensureUint8ToHex() {
   if (typeof Uint8Array !== "undefined" && typeof Uint8Array.prototype.toHex !== "function") {
@@ -18,15 +18,48 @@ function ensureUint8ToHex() {
   }
 }
 
-function restoreGlobalPdfWorker(snapshot = savedGlobalWorker) {
-  if (!snapshot || typeof globalThis === "undefined") return;
-  if (snapshot.had) {
-    globalThis.pdfjsWorker = snapshot.value;
-  } else {
-    delete globalThis.pdfjsWorker;
+function captureGlobal(key) {
+  if (typeof globalThis === "undefined") return { key, had: false, prev: undefined, owned: undefined, tracked: false };
+  return {
+    key,
+    had: Object.prototype.hasOwnProperty.call(globalThis, key),
+    prev: globalThis[key],
+    owned: undefined,
+    tracked: false,
+  };
+}
+
+function recordOwnedGlobal(slot, fallbackValue) {
+  if (typeof globalThis === "undefined") return;
+  const current = globalThis[slot.key];
+  if (current === undefined && fallbackValue !== undefined) {
+    globalThis[slot.key] = fallbackValue;
+    slot.owned = fallbackValue;
+    slot.tracked = true;
+  } else if (!slot.had || current !== slot.prev) {
+    slot.owned = current;
+    slot.tracked = true;
   }
-  if (snapshot === savedGlobalWorker) {
-    savedGlobalWorker = null;
+}
+
+function restoreOwnedGlobal(slot) {
+  if (!slot || !slot.tracked || typeof globalThis === "undefined") return;
+  // Never overwrite a newer value installed by another consumer.
+  if (globalThis[slot.key] !== slot.owned) return;
+  if (slot.had) {
+    globalThis[slot.key] = slot.prev;
+  } else {
+    delete globalThis[slot.key];
+  }
+  slot.tracked = false;
+}
+
+function restoreOwnership(ownership = activeOwnership) {
+  if (!ownership) return;
+  restoreOwnedGlobal(ownership.worker);
+  restoreOwnedGlobal(ownership.lib);
+  if (ownership === activeOwnership) {
+    activeOwnership = null;
   }
 }
 
@@ -35,46 +68,44 @@ export async function loadPdfJs() {
   ensureUint8ToHex();
   if (!pdfjsPromise) {
     const gen = ++loadGeneration;
-    if (!savedGlobalWorker && typeof globalThis !== "undefined") {
-      savedGlobalWorker = {
-        had: Object.prototype.hasOwnProperty.call(globalThis, "pdfjsWorker"),
-        value: globalThis.pdfjsWorker,
-      };
-    }
-    const snapshot = savedGlobalWorker;
+    const ownership = {
+      worker: captureGlobal("pdfjsWorker"),
+      lib: captureGlobal("pdfjsLib"),
+    };
+    activeOwnership = ownership;
+
     pdfjsPromise = Promise.all([
       import("pdfjs-dist/build/pdf.min.mjs"),
       import("pdfjs-dist/build/pdf.worker.min.mjs"),
     ])
       .then(([pdfjsLib, pdfjsWorker]) => {
+        recordOwnedGlobal(ownership.worker, pdfjsWorker);
+        recordOwnedGlobal(ownership.lib, undefined);
         if (gen !== loadGeneration) {
-          // Plugin unloaded while import was in flight — restore original global state.
-          restoreGlobalPdfWorker(snapshot);
+          // Plugin unloaded while import was in flight — restore only globals owned by this load.
+          restoreOwnership(ownership);
           throw new Error("PDF viewer unloaded.");
-        }
-        if (typeof globalThis !== "undefined" && !globalThis.pdfjsWorker) {
-          globalThis.pdfjsWorker = pdfjsWorker;
         }
         return pdfjsLib;
       })
       .catch((err) => {
+        recordOwnedGlobal(ownership.worker, undefined);
+        recordOwnedGlobal(ownership.lib, undefined);
         if (gen === loadGeneration) {
           pdfjsPromise = null;
-          restoreGlobalPdfWorker(snapshot);
-        } else {
-          restoreGlobalPdfWorker(snapshot);
         }
+        restoreOwnership(ownership);
         throw err;
       });
   }
   return pdfjsPromise;
 }
 
-/** Restores original globalThis.pdfjsWorker on plugin unload, including for pending loads. */
+/** Restores original globalThis.pdfjsWorker / pdfjsLib only if still owned by this load. */
 export function cleanupPdfWorker() {
   loadGeneration++;
   pdfjsPromise = null;
-  restoreGlobalPdfWorker();
+  restoreOwnership(activeOwnership);
 }
 
 /**

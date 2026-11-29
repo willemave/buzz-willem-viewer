@@ -59,12 +59,9 @@ export function createByteLruCache({ maxEntries = 50, maxTotalBytes = 10 * 1024 
   };
 }
 
-/** Tracks mounted conversation composers strictly scoped by (scope, channelId, threadRootId). */
+/** Tracks mounted conversation composers strictly scoped by exact (scope, channelId, threadRootId). */
 export function createComposerBridge() {
   const handles = new Map();
-  // Never evict knownThreads during a session so closing a thread can never
-  // fall back into the parent channel composer after many other threads mount.
-  const knownThreads = new Set();
   const listeners = new Set();
 
   const keyFor = (scope, channelId, threadRootId) =>
@@ -76,7 +73,6 @@ export function createComposerBridge() {
   function register(scope, channelId, threadRootId, handle) {
     const key = keyFor(scope, channelId, threadRootId);
     handles.set(key, handle);
-    if (scope && channelId && threadRootId) knownThreads.add(key);
     notify();
     return () => {
       if (handles.get(key) === handle) {
@@ -87,29 +83,15 @@ export function createComposerBridge() {
   }
 
   /**
-   * Resolves a mounted composer strictly within the verified session scope.
-   * Never crosses session scopes, and never reroutes a closed thread to the channel composer.
+   * Resolves a mounted composer strictly by exact (scope, channelId, threadRootId).
+   * Never crosses scopes and never falls back from a thread/message rootId to the channel draft;
+   * ambiguous or closed destinations stay in the viewer with Copy.
    */
   function resolve(scope, channelId, threadRootId) {
     if (!scope || !channelId) return undefined;
-    if (threadRootId) {
-      const exactKey = keyFor(scope, channelId, threadRootId);
-      const exact = handles.get(exactKey);
-      if (exact && !exact.disabled) return { handle: exact, destination: "thread" };
-      if (knownThreads.has(exactKey)) return undefined;
-      const prefix = `${scope}::${channelId}::`;
-      for (const [key, candidate] of handles.entries()) {
-        if (!candidate.disabled && key.startsWith(prefix) && key !== prefix) {
-          return undefined;
-        }
-      }
-      const channelTop = handles.get(prefix);
-      if (channelTop && !channelTop.disabled) return { handle: channelTop, destination: "channel" };
-      return undefined;
-    }
-    const channelTop = handles.get(keyFor(scope, channelId, ""));
-    if (channelTop && !channelTop.disabled) return { handle: channelTop, destination: "channel" };
-    return undefined;
+    const exact = handles.get(keyFor(scope, channelId, threadRootId || ""));
+    if (!exact || exact.disabled) return undefined;
+    return { handle: exact, destination: threadRootId ? "thread" : "channel" };
   }
 
   function destinationKind(scope, channelId, threadRootId) {
