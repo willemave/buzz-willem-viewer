@@ -26,6 +26,7 @@ import {
 } from "../targets.js";
 import { createApprovalCards } from "./ApprovalCard.js";
 import { createDiffWorkspace } from "./DiffWorkspace.js";
+import { createIcons } from "./icons.js";
 
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: false });
 const MAX_PATCH_CACHE_ENTRIES = 24;
@@ -54,6 +55,7 @@ export function resolveWorktreeSelector(selector, worktrees) {
 
 export function createDiffPanel(React, deps) {
   const h = React.createElement;
+  const icons = createIcons(React);
   const DiffWorkspace = createDiffWorkspace(React, deps);
   const { ApprovalCard, UnresolvedRefCard } = createApprovalCards(React);
 
@@ -275,7 +277,7 @@ export function createDiffPanel(React, deps) {
               "button",
               {
                 type: "button",
-                className: "bwv-btn",
+                className: "bwv-btn bwv-btn-ghost",
                 title: "Open diff file in macOS default app",
                 onClick: async () => {
                   setSystemOpenError("");
@@ -283,7 +285,8 @@ export function createDiffPanel(React, deps) {
                   if (!res.ok) setSystemOpenError(res.error || "Could not open diff file in system app.");
                 },
               },
-              "Open in system app",
+              icons.external(),
+              "Open",
             )
           : null,
       ),

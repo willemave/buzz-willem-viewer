@@ -1,4 +1,5 @@
 import { writeClipboard } from "../composer-bridge.js";
+import { createIcons } from "./icons.js";
 
 export function parseCsv(text, delimiter = ",") {
   const rows = [];
@@ -251,8 +252,8 @@ function createJsonTree(React) {
         "button",
         {
           type: "button",
-          className: "bwv-btn",
-          style: { height: "20px", padding: "0 5px", marginRight: "4px", fontSize: "11px" },
+          className: "bwv-json-toggle",
+          "aria-label": open ? "Collapse" : "Expand",
           onClick: () => setOpen((v) => !v),
         },
         open ? "▾" : "▸",
@@ -271,6 +272,7 @@ function createJsonTree(React) {
 /** Interactive JSON / JSONL viewer with search filter, expand/collapse controls, and Copy JSON. */
 export function createJsonViewer(React) {
   const h = React.createElement;
+  const icons = createIcons(React);
   const JsonRoot = createJsonTree(React);
 
   return function JsonViewer({ data, format = "json", truncated = false, host }) {
@@ -321,40 +323,52 @@ export function createJsonViewer(React) {
       h(
         "div",
         { className: "bwv-subbar" },
-        h("input", {
-          type: "search",
-          className: "bwv-input bwv-grow",
-          placeholder: "Filter keys & values…",
-          value: query,
-          onChange: (e) => setQuery(e.target.value),
-        }),
-        h("span", { className: "bwv-chip" }, summarizeJsonRoot(data, format)),
         h(
-          "button",
-          {
-            type: "button",
-            className: "bwv-btn",
-            onClick: () => setExpandState((prev) => ({ mode: "all", rev: prev.rev + 1 })),
-          },
-          "Expand",
+          "div",
+          { className: "bwv-search-wrap" },
+          icons.search(),
+          h("input", {
+            type: "search",
+            className: "bwv-search-input",
+            placeholder: "Filter keys & values…",
+            value: query,
+            onChange: (e) => setQuery(e.target.value),
+          }),
         ),
+        h("span", { className: "bwv-meta" }, summarizeJsonRoot(data, format)),
+        h("span", { className: "bwv-sep", "aria-hidden": "true" }),
         h(
-          "button",
-          {
-            type: "button",
-            className: "bwv-btn",
-            onClick: () => setExpandState((prev) => ({ mode: "none", rev: prev.rev + 1 })),
-          },
-          "Collapse",
-        ),
-        h(
-          "button",
-          {
-            type: "button",
-            className: "bwv-btn",
-            onClick: () => void handleCopyJson(),
-          },
-          copied ? "Copied" : "Copy JSON",
+          "div",
+          { className: "bwv-header-actions" },
+          h(
+            "button",
+            {
+              type: "button",
+              className: "bwv-btn bwv-btn-ghost",
+              onClick: () => setExpandState((prev) => ({ mode: "all", rev: prev.rev + 1 })),
+            },
+            "Expand",
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              className: "bwv-btn bwv-btn-ghost",
+              onClick: () => setExpandState((prev) => ({ mode: "none", rev: prev.rev + 1 })),
+            },
+            "Collapse",
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              className: `bwv-btn bwv-btn-ghost ${copied ? "bwv-btn-success" : ""}`,
+              title: copied ? "Copied JSON" : "Copy formatted JSON",
+              onClick: () => void handleCopyJson(),
+            },
+            copied ? icons.check() : icons.copy(),
+            copied ? "Copied" : "Copy",
+          ),
         ),
       ),
       truncated
@@ -378,6 +392,7 @@ export function createJsonViewer(React) {
 /** Memoized CSV/TSV table preview so unrelated renders and filter typing never re-parse raw text. */
 export function createCsvView(React) {
   const h = React.createElement;
+  const icons = createIcons(React);
 
   return function CsvView({ text, delimiter }) {
     const [filter, setFilter] = React.useState("");
@@ -396,13 +411,18 @@ export function createCsvView(React) {
       h(
         "div",
         { className: "bwv-subbar" },
-        h("input", {
-          type: "search",
-          className: "bwv-input bwv-grow",
-          placeholder: `Filter ${Math.max(0, rows.length - 1)} rows…`,
-          value: filter,
-          onChange: (e) => setFilter(e.target.value),
-        }),
+        h(
+          "div",
+          { className: "bwv-search-wrap" },
+          icons.search(),
+          h("input", {
+            type: "search",
+            className: "bwv-search-input",
+            placeholder: `Filter ${Math.max(0, rows.length - 1)} rows…`,
+            value: filter,
+            onChange: (e) => setFilter(e.target.value),
+          }),
+        ),
       ),
       h(
         "div",

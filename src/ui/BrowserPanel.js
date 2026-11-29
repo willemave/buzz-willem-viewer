@@ -1,4 +1,5 @@
 import { isBrowsableWebUrl, stripUrlCredentials } from "../targets.js";
+import { createIcons } from "./icons.js";
 
 function normalizeAddressInput(raw) {
   const value = String(raw || "").trim();
@@ -12,6 +13,7 @@ function normalizeAddressInput(raw) {
 
 export function createBrowserPanel(React, deps) {
   const h = React.createElement;
+  const icons = createIcons(React);
   const { CommentStrip } = deps;
 
   return function BrowserPanel({ parsed, conversation, browser, host }) {
@@ -114,10 +116,11 @@ export function createBrowserPanel(React, deps) {
                 href: externalHref,
                 target: "_blank",
                 rel: "noopener noreferrer",
-                className: "bwv-btn",
-                style: { textDecoration: "none" },
+                className: "bwv-btn bwv-btn-ghost",
+                title: "Open in system browser",
               },
-              "Open in system browser",
+              icons.external(),
+              "Open in browser",
             )
           : null,
       }),

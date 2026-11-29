@@ -1,0 +1,52 @@
+/** Minimal 14px stroke SVG icons matching Buzz's chrome without external icon bundles. */
+export function createIcons(React) {
+  const h = React.createElement;
+  const svg = (paths) =>
+    h(
+      "svg",
+      {
+        width: 14,
+        height: 14,
+        viewBox: "0 0 16 16",
+        fill: "none",
+        stroke: "currentColor",
+        strokeWidth: 1.5,
+        strokeLinecap: "round",
+        strokeLinejoin: "round",
+        "aria-hidden": "true",
+        className: "bwv-icon",
+      },
+      ...paths,
+    );
+
+  return {
+    external: () =>
+      svg([
+        h("path", { key: "a", d: "M6.5 3.5H3.5a1 1 0 0 0-1 1v8a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1v-3" }),
+        h("path", { key: "b", d: "M9.5 2.5h4v4" }),
+        h("path", { key: "c", d: "M7.5 8.5 13.5 2.5" }),
+      ]),
+    download: () =>
+      svg([
+        h("path", { key: "a", d: "M8 2.5v7.5" }),
+        h("path", { key: "b", d: "M5 7.5 8 10.5l3-3" }),
+        h("path", { key: "c", d: "M3 13h10" }),
+      ]),
+    copy: () =>
+      svg([
+        h("rect", { key: "a", x: 5.5, y: 5.5, width: 8, height: 8, rx: 1.5 }),
+        h("path", { key: "b", d: "M10.5 5.5v-2a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2" }),
+      ]),
+    check: () => svg([h("path", { key: "a", d: "M3.2 8.4 6.5 11.7 13 4.8" })]),
+    search: () =>
+      svg([
+        h("circle", { key: "a", cx: 7, cy: 7, r: 4.5 }),
+        h("path", { key: "b", d: "M10.5 10.5 13.5 13.5" }),
+      ]),
+    file: () =>
+      svg([
+        h("path", { key: "a", d: "M4 2.5h5l3.5 3.5v7.5a1 1 0 0 1-1 1h-7.5a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z" }),
+        h("path", { key: "b", d: "M9 2.5v3.5h3.5" }),
+      ]),
+  };
+}

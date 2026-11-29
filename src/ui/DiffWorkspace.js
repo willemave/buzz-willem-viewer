@@ -1,6 +1,7 @@
 import { formatCommentBlock, writeClipboard } from "../composer-bridge.js";
 import { createPierreDiffView } from "../pierre.js";
 import { createCommentKit, diffAnnotations, lineRangeLabel, renderDiffAnnotation, useComments } from "./comments.js";
+import { createIcons } from "./icons.js";
 
 const SPLIT_BREAKPOINT_PX = 760;
 const RAIL_BREAKPOINT_PX = 880;
@@ -19,6 +20,7 @@ const STATUS_LETTER = Object.freeze({
  */
 export function createDiffWorkspace(React, deps) {
   const h = React.createElement;
+  const icons = createIcons(React);
   const PierreDiffView = createPierreDiffView(React);
   const { CommentSurface, CommentSummary } = createCommentKit(React);
 
@@ -251,24 +253,25 @@ export function createDiffWorkspace(React, deps) {
       { ref: panelRef, className: "bwv-panel" },
       h(
         "div",
-        { className: "bwv-header" },
+        { className: "bwv-header bwv-header-wrap" },
         headerControls,
         shareableLink
           ? h(
               "button",
               {
                 type: "button",
-                className: "bwv-btn",
+                className: `bwv-btn bwv-btn-ghost ${copiedLink ? "bwv-btn-success" : ""}`,
                 onClick: () => void handleCopyLink(),
                 title: "Copy clickable Markdown diff link",
               },
-              copiedLink ? "Copied" : "Copy link",
+              copiedLink ? icons.check() : icons.copy(),
+              copiedLink ? "Copied" : "Link",
             )
           : null,
       ),
       h(
         "div",
-        { className: "bwv-subbar" },
+        { className: "bwv-subbar bwv-subbar-wrap" },
         h(
           "div",
           { className: "bwv-row bwv-grow" },
@@ -338,28 +341,44 @@ export function createDiffWorkspace(React, deps) {
               )
             : null,
           h(
-            "button",
-            {
-              type: "button",
-              className: `bwv-btn ${effectiveDiffStyle === "unified" ? "bwv-btn-active" : ""}`,
-              onClick: () => setStyleOverride("unified"),
-            },
-            "Unified",
-          ),
-          h(
-            "button",
-            {
-              type: "button",
-              className: `bwv-btn ${effectiveDiffStyle === "split" ? "bwv-btn-active" : ""}`,
-              onClick: () => setStyleOverride("split"),
-            },
-            "Split",
+            "div",
+            { className: "bwv-segmented", role: "tablist", "aria-label": "Diff layout" },
+            h(
+              "button",
+              {
+                type: "button",
+                role: "tab",
+                "aria-selected": effectiveDiffStyle === "unified",
+                "data-active": effectiveDiffStyle === "unified" ? "true" : "false",
+                className: "bwv-seg-btn",
+                onClick: () => setStyleOverride("unified"),
+              },
+              "Unified",
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                role: "tab",
+                "aria-selected": effectiveDiffStyle === "split",
+                "data-active": effectiveDiffStyle === "split" ? "true" : "false",
+                className: "bwv-seg-btn",
+                onClick: () => setStyleOverride("split"),
+              },
+              "Split",
+            ),
           ),
           onOpenFile && currentFile && currentFile.status !== "deleted"
             ? h(
                 "button",
-                { type: "button", className: "bwv-btn", onClick: () => onOpenFile(currentFile) },
-                "Open file",
+                {
+                  type: "button",
+                  className: "bwv-btn bwv-btn-ghost",
+                  title: "Open file in viewer",
+                  onClick: () => onOpenFile(currentFile),
+                },
+                icons.file(),
+                "File",
               )
             : null,
           onOpenSystem && currentFile && currentFile.status !== "deleted"
@@ -367,11 +386,12 @@ export function createDiffWorkspace(React, deps) {
                 "button",
                 {
                   type: "button",
-                  className: "bwv-btn",
+                  className: "bwv-btn bwv-btn-ghost",
                   title: "Open in macOS default app",
                   onClick: () => void onOpenSystem(currentFile),
                 },
-                "Open in system app",
+                icons.external(),
+                "Open",
               )
             : null,
         ),

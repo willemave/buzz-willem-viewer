@@ -20,6 +20,7 @@ import {
 import { createApprovalCards } from "./ApprovalCard.js";
 import { createCodeView } from "./CodeView.js";
 import { commentedLines, createCommentKit, lineRangeLabel, useComments } from "./comments.js";
+import { createIcons } from "./icons.js";
 import { createCsvView, createJsonViewer, parseJsonContent } from "./StructuredViews.js";
 
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: false });
@@ -163,6 +164,7 @@ async function repositoryFolderPaths(host, scope) {
 
 export function createFilePanel(React, deps) {
   const h = React.createElement;
+  const icons = createIcons(React);
   const PdfViewer = createPdfViewer(React);
   const CodeView = createCodeView(React);
   const { CommentSurface, CommentSummary } = createCommentKit(React);
@@ -204,6 +206,17 @@ export function createFilePanel(React, deps) {
     const [loading, setLoading] = React.useState(true);
     const [error, setError] = React.useState(null);
     const [systemOpenError, setSystemOpenError] = React.useState("");
+    const [copiedPath, setCopiedPath] = React.useState(false);
+    const copiedTimerRef = React.useRef(null);
+    const mountedRef = React.useRef(true);
+
+    React.useEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+        if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      };
+    }, []);
 
     // Discover workspace roots:
     // - For absolute paths: canonicalize configured workspace folders once (no git worktree waterfall)
@@ -642,62 +655,108 @@ export function createFilePanel(React, deps) {
         lines,
       });
 
+    const handleCopyPath = React.useCallback(async () => {
+      const ok = await writeClipboard(host, resolvedPath || parsed.path);
+      if (!ok || !mountedRef.current) return;
+      setCopiedPath(true);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => {
+        copiedTimerRef.current = null;
+        if (mountedRef.current) setCopiedPath(false);
+      }, 1500);
+    }, [host, resolvedPath, parsed.path]);
+
+    const fileKindLabel =
+      fileKind === "json" && parsedJson.format === "jsonl" ? "JSONL" : fileKind.toUpperCase();
+    const fileMeta = bytes ? `${fileKindLabel} · ${formatBytes(bytes.length)}` : fileKindLabel;
+
     return h(
       "div",
       { className: "bwv-panel" },
       h(
         "div",
         { className: "bwv-header" },
-        h("span", { className: "bwv-title bwv-grow", title: resolvedPath || parsed.path }, baseName(parsed.path)),
-        !isAbs && roots.length > 1
-          ? h(
-              "select",
-              {
-                className: "bwv-select",
-                "aria-label": "Workspace root",
-                value: selectedRoot,
-                onChange: (e) => {
-                  userPickedRootRef.current = true;
-                  setSelectedRoot(e.target.value);
-                  setUnresolvedRef(false);
-                },
-              },
-              !selectedRoot ? h("option", { value: "" }, "Select checkout…") : null,
-              roots.map((r) => h("option", { key: r.dir, value: r.dir }, r.label)),
-            )
-          : null,
-        h("span", { className: "bwv-chip" }, fileKind.toUpperCase()),
-        canToggleRaw
-          ? h(
-              "button",
-              {
-                type: "button",
-                className: `bwv-btn ${rawMode ? "bwv-btn-active" : ""}`,
-                onClick: () => setRawMode((v) => !v),
-              },
-              rawMode ? "Preview" : "Source",
-            )
-          : null,
-        canOpenInSystem
-          ? h(
-              "button",
-              {
-                type: "button",
-                className: "bwv-btn",
-                title: "Open in macOS default app",
-                onClick: () => void handleOpenInSystemApp(),
-              },
-              "Open in system app",
-            )
-          : null,
         h(
-          "button",
-          {
-            type: "button",
-            className: "bwv-btn",
-            onClick: () => void writeClipboard(host, resolvedPath || parsed.path),
-          },
-          "Copy path",
+          "div",
+          { className: "bwv-header-title" },
+          h("span", { className: "bwv-title", title: resolvedPath || parsed.path }, baseName(parsed.path)),
+          h("span", { className: "bwv-meta" }, fileMeta),
+        ),
+        h(
+          "div",
+          { className: "bwv-header-actions" },
+          !isAbs && roots.length > 1
+            ? h(
+                "select",
+                {
+                  className: "bwv-select",
+                  "aria-label": "Workspace root",
+                  value: selectedRoot,
+                  onChange: (e) => {
+                    userPickedRootRef.current = true;
+                    setSelectedRoot(e.target.value);
+                    setUnresolvedRef(false);
+                  },
+                },
+                !selectedRoot ? h("option", { value: "" }, "Select checkout…") : null,
+                roots.map((r) => h("option", { key: r.dir, value: r.dir }, r.label)),
+              )
+            : null,
+          canToggleRaw
+            ? h(
+                "div",
+                { className: "bwv-segmented", role: "tablist", "aria-label": "View mode" },
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    role: "tab",
+                    "aria-selected": !rawMode,
+                    "data-active": !rawMode ? "true" : "false",
+                    className: "bwv-seg-btn",
+                    onClick: () => setRawMode(false),
+                  },
+                  "Preview",
+                ),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    role: "tab",
+                    "aria-selected": rawMode,
+                    "data-active": rawMode ? "true" : "false",
+                    className: "bwv-seg-btn",
+                    onClick: () => setRawMode(true),
+                  },
+                  "Source",
+                ),
+              )
+            : null,
+          canToggleRaw ? h("span", { className: "bwv-sep", "aria-hidden": "true" }) : null,
+          h(
+            "button",
+            {
+              type: "button",
+              className: `bwv-btn bwv-btn-icon ${copiedPath ? "bwv-btn-success" : ""}`,
+              title: copiedPath ? "Copied path" : "Copy path",
+              "aria-label": copiedPath ? "Copied path" : "Copy path",
+              onClick: () => void handleCopyPath(),
+            },
+            copiedPath ? icons.check() : icons.copy(),
+          ),
+          canOpenInSystem
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  className: "bwv-btn bwv-btn-ghost",
+                  title: "Open in macOS default app",
+                  onClick: () => void handleOpenInSystemApp(),
+                },
+                icons.external(),
+                "Open",
+              )
+            : null,
         ),
       ),
       systemOpenError ? h("div", { className: "bwv-error", role: "alert" }, systemOpenError) : null,
@@ -716,6 +775,7 @@ export function createFilePanel(React, deps) {
 /** Views attached JSON / JSONL files opened from Buzz message cards via registerAttachment. */
 export function createAttachmentPanel(React, deps) {
   const h = React.createElement;
+  const icons = createIcons(React);
   const CodeView = createCodeView(React);
   const { CommentSurface, CommentSummary } = createCommentKit(React);
   const JsonViewer = createJsonViewer(React);
@@ -851,53 +911,85 @@ export function createAttachmentPanel(React, deps) {
       });
     };
 
+    const formatLabel = parsedJson.format === "jsonl" ? "JSONL" : "JSON";
+    const attachmentMeta = byteLength > 0 ? `${formatLabel} · ${formatBytes(byteLength)}` : formatLabel;
+
     return h(
       "div",
       { className: "bwv-panel" },
       h(
         "div",
         { className: "bwv-header" },
-        h("span", { className: "bwv-title bwv-grow", title: fileName }, fileName),
-        byteLength > 0 ? h("span", { className: "bwv-chip" }, formatBytes(byteLength)) : null,
-        h("span", { className: "bwv-chip" }, parsedJson.format === "jsonl" ? "JSONL" : "JSON"),
-        parsedJson.ok
-          ? h(
-              "button",
-              {
-                type: "button",
-                className: `bwv-btn ${rawMode ? "bwv-btn-active" : ""}`,
-                onClick: () => setRawMode((v) => !v),
-              },
-              rawMode ? "Preview" : "Source",
-            )
-          : null,
-        blobUrl
-          ? h(
-              "a",
-              {
-                href: blobUrl,
-                download: fileName,
-                className: "bwv-btn",
-                style: { textDecoration: "none" },
-                title: `Download ${fileName}`,
-              },
-              "Download",
-            )
-          : null,
-        externalHref
-          ? h(
-              "a",
-              {
-                href: externalHref,
-                target: "_blank",
-                rel: "noopener noreferrer",
-                className: "bwv-btn",
-                style: { textDecoration: "none" },
-                title: "Open in system browser",
-              },
-              "Open in system browser",
-            )
-          : null,
+        h(
+          "div",
+          { className: "bwv-header-title" },
+          h("span", { className: "bwv-title", title: fileName }, fileName),
+          h("span", { className: "bwv-meta" }, attachmentMeta),
+        ),
+        h(
+          "div",
+          { className: "bwv-header-actions" },
+          parsedJson.ok
+            ? h(
+                "div",
+                { className: "bwv-segmented", role: "tablist", "aria-label": "View mode" },
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    role: "tab",
+                    "aria-selected": !rawMode,
+                    "data-active": !rawMode ? "true" : "false",
+                    className: "bwv-seg-btn",
+                    onClick: () => setRawMode(false),
+                  },
+                  "Preview",
+                ),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    role: "tab",
+                    "aria-selected": rawMode,
+                    "data-active": rawMode ? "true" : "false",
+                    className: "bwv-seg-btn",
+                    onClick: () => setRawMode(true),
+                  },
+                  "Source",
+                ),
+              )
+            : null,
+          parsedJson.ok && (blobUrl || externalHref)
+            ? h("span", { className: "bwv-sep", "aria-hidden": "true" })
+            : null,
+          blobUrl
+            ? h(
+                "a",
+                {
+                  href: blobUrl,
+                  download: fileName,
+                  className: "bwv-btn bwv-btn-icon",
+                  title: `Download ${fileName}`,
+                  "aria-label": `Download ${fileName}`,
+                },
+                icons.download(),
+              )
+            : null,
+          externalHref
+            ? h(
+                "a",
+                {
+                  href: externalHref,
+                  target: "_blank",
+                  rel: "noopener noreferrer",
+                  className: "bwv-btn bwv-btn-ghost",
+                  title: "Open in system browser",
+                },
+                icons.external(),
+                "Open",
+              )
+            : null,
+        ),
       ),
       h(
         "div",
