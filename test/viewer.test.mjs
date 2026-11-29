@@ -794,10 +794,17 @@ test("built plugin.js: loads cleanly as ESM and registers all Buzz contributions
   const instructions = [];
   const settingsCards = [];
 
+  const assertContribution = (entry, label) => {
+    assert.ok(typeof entry?.id === "string" && entry.id.trim().length > 0, `${label} needs an id`);
+    assert.ok(typeof entry?.title === "string" && entry.title.trim().length > 0, `${label} needs a title`);
+    assert.equal(typeof entry?.component, "function", `${label} component must be a plain function (not React.memo)`);
+  };
+
   const mockCtx = {
     react: {
       createElement: (type, props, ...children) => ({ type, props, children }),
       Fragment: Symbol("Fragment"),
+      memo: (fn) => ({ $$typeof: Symbol.for("react.memo"), type: fn }),
       useState: (v) => [typeof v === "function" ? v() : v, () => {}],
       useEffect: () => {},
       useLayoutEffect: () => {},
@@ -808,15 +815,33 @@ test("built plugin.js: loads cleanly as ESM and registers all Buzz contributions
     },
     effect: () => () => {},
     panels: {
-      register: (p) => panels.push(p),
+      register: (p) => {
+        assertContribution(p, `panel:${p?.id}`);
+        panels.push(p);
+      },
       useTabTitle: () => {},
     },
     conversation: {
-      registerLink: (l) => links.push(l),
-      registerInline: (i) => inlines.push(i),
-      registerAccessory: (a) => accessories.push(a),
-      registerAttachment: (att) => attachments.push(att),
-      registerTool: (t) => tools.push(t),
+      registerLink: (l) => {
+        assertContribution(l, `link:${l?.id}`);
+        links.push(l);
+      },
+      registerInline: (i) => {
+        assertContribution(i, `inline:${i?.id}`);
+        inlines.push(i);
+      },
+      registerAccessory: (a) => {
+        assertContribution(a, `accessory:${a?.id}`);
+        accessories.push(a);
+      },
+      registerAttachment: (att) => {
+        assertContribution(att, `attachment:${att?.id}`);
+        attachments.push(att);
+      },
+      registerTool: (t) => {
+        assertContribution(t, `tool:${t?.id}`);
+        tools.push(t);
+      },
       ui: {},
     },
     browser: {
@@ -838,7 +863,10 @@ test("built plugin.js: loads cleanly as ESM and registers all Buzz contributions
       addTool: (t) => agentTools.push(t),
     },
     settingsCards: {
-      register: (card) => settingsCards.push(card),
+      register: (card) => {
+        assertContribution(card, `settingsCard:${card?.id}`);
+        settingsCards.push(card);
+      },
     },
   };
 

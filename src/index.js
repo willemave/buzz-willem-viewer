@@ -485,36 +485,34 @@ export function apply(ctx) {
   });
 
   // 4. Inline bare-path & contextual PR #123 detector in plain prose (native inline <a> for WKWebView geometry).
-  const InlinePathLink = React.memo
-    ? React.memo(function InlinePathLink({ text, message, open }) {
-        const prMatch = /^PR\s*#(\d+)$/i.exec(text);
-        const ghRepo = prMatch ? repoIndex.lookup(message?.channelId)?.primaryGitHubRepo : "";
-        const target = prMatch && ghRepo ? `https://github.com/${ghRepo}/pull/${prMatch[1]}` : text;
-        const href = prMatch && ghRepo ? target : buildFileTarget({ path: text });
-        return h(
-          "a",
-          {
-            href,
-            className: "bwv-inline-path",
-            title: prMatch && ghRepo ? `Open ${target}` : `Open ${text} in side viewer`,
-            onClick: (e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              open(target);
-            },
-            onKeyDown: (e) => {
-              if (e.key === " ") {
-                e.preventDefault();
-                e.stopPropagation();
-                open(target);
-              }
-            },
-          },
-          text,
-        );
-      })
-    : ({ text, open }) =>
-        h("a", { href: buildFileTarget({ path: text }), className: "bwv-inline-path", onClick: () => open(text) }, text);
+  // Must be a plain function (not a React.memo object) because Buzz requires typeof entry.component === "function".
+  function InlinePathLink({ text, message, open }) {
+    const prMatch = /^PR\s*#(\d+)$/i.exec(text);
+    const ghRepo = prMatch ? repoIndex.lookup(message?.channelId)?.primaryGitHubRepo : "";
+    const target = prMatch && ghRepo ? `https://github.com/${ghRepo}/pull/${prMatch[1]}` : text;
+    const href = prMatch && ghRepo ? target : buildFileTarget({ path: text });
+    return h(
+      "a",
+      {
+        href,
+        className: "bwv-inline-path",
+        title: prMatch && ghRepo ? `Open ${target}` : `Open ${text} in side viewer`,
+        onClick: (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          open(target);
+        },
+        onKeyDown: (e) => {
+          if (e.key === " ") {
+            e.preventDefault();
+            e.stopPropagation();
+            open(target);
+          }
+        },
+      },
+      text,
+    );
+  }
 
   ctx.conversation.registerInline({
     id: "viewer-inline-path",
