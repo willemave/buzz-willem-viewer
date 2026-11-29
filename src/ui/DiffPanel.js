@@ -412,8 +412,9 @@ export function createDiffPanel(React, deps) {
 
     const needsApproval = listState.kind === "needs-approval";
 
-    // 2. Load git refs ONLY when mode displays ref pickers ("branch" or "range") and repo is approved;
-    //    revalidate baseRef/headRef when switching repos or refreshing so stale refs never error.
+    // 2. Load git refs ONLY when mode displays ref pickers ("branch" or "range") and repo is approved.
+    //    Never overwrite explicit link endpoints (SHAs, tags, or refs outside the 60-item menu);
+    //    user-initiated checkout switches reset baseRef/headRef in selectRepoExplicitly.
     React.useEffect(() => {
       if (!git || !selectedRepo || (mode !== "branch" && mode !== "range")) {
         setRefs([]);
@@ -431,14 +432,9 @@ export function createDiffPanel(React, deps) {
         .then((found) => {
           if (cancelled) return;
           setRefs(found);
-          setBaseRef((prev) => {
-            if (prev && found.includes(prev)) return prev;
-            return mode === "range" ? found[0] || "" : "";
-          });
-          setHeadRef((prev) => {
-            if (!prev || prev === "HEAD" || found.includes(prev)) return prev || "HEAD";
-            return "HEAD";
-          });
+          if (mode === "range" && found.length > 0) {
+            setBaseRef((prev) => prev || found[0]);
+          }
         })
         .catch(() => {
           if (!cancelled) setRefs([]);
@@ -687,6 +683,7 @@ export function createDiffPanel(React, deps) {
               onChange: (e) => setBaseRef(e.target.value),
             },
             mode === "branch" ? h("option", { value: "" }, "Auto base") : null,
+            baseRef && !refs.includes(baseRef) ? h("option", { key: baseRef, value: baseRef }, baseRef) : null,
             refs.map((r) => h("option", { key: r, value: r }, r)),
           )
         : null,
@@ -700,6 +697,9 @@ export function createDiffPanel(React, deps) {
               onChange: (e) => setHeadRef(e.target.value),
             },
             h("option", { value: "HEAD" }, "HEAD"),
+            headRef && headRef !== "HEAD" && !refs.includes(headRef)
+              ? h("option", { key: headRef, value: headRef }, headRef)
+              : null,
             refs.map((r) => h("option", { key: r, value: r }, r)),
           )
         : null,
