@@ -52,6 +52,7 @@ import { cleanupPdfWorker, createPdfPageTextController, loadPdfJs } from "../src
 import { computeCodeWindow } from "../src/ui/CodeView.js";
 import { clearAllCommentStores, commentStore } from "../src/ui/comments.js";
 import { isImmutableComparison, resolveWorktreeSelector } from "../src/ui/DiffPanel.js";
+import { createDiffWorkspace } from "../src/ui/DiffWorkspace.js";
 import { filterJsonValue, parseJsonContent, shouldDefaultExpandJsonNode } from "../src/ui/StructuredViews.js";
 
 function createHostSpawn() {
@@ -1039,6 +1040,126 @@ test("diff-panel: caches only immutable commit ranges and resolves ?repo=branch 
   const overflow = store.approveRoot("/tmp/root-overflow");
   assert.equal(overflow.ok, false);
   assert.match(overflow.error, /Approved folder limit/);
+});
+
+test("diff-workspace: shows all changed files expanded by default with per-file and bulk expand/collapse", () => {
+  // Minimal stateful React stub to exercise DiffWorkspace render & state transitions in Node.
+  const states = [];
+  let cursor = 0;
+  const mockReact = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    Fragment: Symbol("Fragment"),
+    memo: (fn) => fn,
+    useState: (init) => {
+      const idx = cursor++;
+      if (!(idx in states)) states[idx] = typeof init === "function" ? init() : init;
+      return [
+        states[idx],
+        (val) => {
+          states[idx] = typeof val === "function" ? val(states[idx]) : val;
+        },
+      ];
+    },
+    useEffect: () => {},
+    useMemo: (fn) => fn(),
+    useCallback: (fn) => fn,
+    useRef: (init) => {
+      const idx = cursor++;
+      if (!(idx in states)) states[idx] = { current: init };
+      return states[idx];
+    },
+    useSyncExternalStore: (_sub, get) => get(),
+  };
+
+  const DiffWorkspace = createDiffWorkspace(mockReact, {});
+  const files = [
+    { path: "src/a.js", status: "modified", additions: 3, deletions: 1, binary: false },
+    { path: "src/b.js", status: "added", additions: 5, deletions: 0, binary: false },
+  ];
+  const patchesByPath = new Map([
+    ["src/a.js", { kind: "ready", patch: "--- a/src/a.js\n+++ b/src/a.js\n@@ -1 +1 @@\n-old\n+new\n" }],
+    ["src/b.js", { kind: "ready", patch: "--- /dev/null\n+++ b/src/b.js\n@@ -0,0 +1 @@\n+added\n" }],
+  ]);
+
+  const walk = (node, visit) => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, visit);
+      return;
+    }
+    visit(node);
+    if (node.children) walk(node.children, visit);
+  };
+
+  const cancelledBatches = [];
+  const requestedPatches = [];
+
+  const renderTree = () => {
+    cursor = 0;
+    const tree = DiffWorkspace({
+      headerControls: null,
+      shareableLink: "viewer://diff?ref=wt_test&file=src%2Fa.js",
+      linkForFile: (filePath) => `viewer://diff?ref=wt_test&file=${encodeURIComponent(filePath)}`,
+      commentScope: "test-scope",
+      compareLabel: "Working tree",
+      files,
+      activeFile: "src/a.js",
+      onSelectFile: () => {},
+      loadingFiles: false,
+      bodyOverride: null,
+      patchesByPath,
+      onRequestPatch: (file, opts) => requestedPatches.push({ path: file.path, opts }),
+      onCancelPatches: (paths) => cancelledBatches.push(paths),
+      defaultDiffStyle: "unified",
+      conversation: { scope: "s", channelId: "c", threadRootId: "" },
+      composerBridge: createComposerBridge(),
+      host: null,
+    });
+    const sections = [];
+    const buttons = new Map();
+    walk(tree, (el) => {
+      if (typeof el.type === "function" && el.props?.file) {
+        sections.push(el.props);
+      }
+      if (el.type === "button") {
+        const label = el.children.filter((c) => typeof c === "string").join("");
+        if (label) buttons.set(label, el.props);
+      }
+    });
+    return { sections, buttons };
+  };
+
+  // Default: all files shown in main view and expanded.
+  let view = renderTree();
+  assert.equal(view.sections.length, 2);
+  assert.equal(view.sections[0].collapsed, false);
+  assert.equal(view.sections[1].collapsed, false);
+  assert.equal(view.buttons.get("Expand all")?.disabled, true);
+  assert.equal(view.buttons.get("Collapse all")?.disabled, false);
+
+  // Collapse all collapses every file section and cancels queued patches.
+  view.buttons.get("Collapse all").onClick();
+  view = renderTree();
+  assert.equal(view.sections[0].collapsed, true);
+  assert.equal(view.sections[1].collapsed, true);
+  assert.equal(view.buttons.get("Expand all")?.disabled, false);
+  assert.equal(view.buttons.get("Collapse all")?.disabled, true);
+  assert.deepEqual(cancelledBatches.at(-1), ["src/a.js", "src/b.js"]);
+
+  // Toggling a single file expands only that file.
+  view.sections[1].onToggle("src/b.js");
+  view = renderTree();
+  assert.equal(view.sections[0].collapsed, true);
+  assert.equal(view.sections[1].collapsed, false);
+  assert.equal(view.buttons.get("Expand all")?.disabled, false);
+  assert.equal(view.buttons.get("Collapse all")?.disabled, false);
+
+  // Expand all restores every file section.
+  view.buttons.get("Expand all").onClick();
+  view = renderTree();
+  assert.equal(view.sections[0].collapsed, false);
+  assert.equal(view.sections[1].collapsed, false);
+  assert.equal(view.buttons.get("Expand all")?.disabled, true);
 });
 
 test("pdfjs-dist: lazy-loads, parses offline, restores both globals on unload, and preserves foreign worker", async () => {

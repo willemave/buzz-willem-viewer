@@ -396,11 +396,89 @@ export const VIEWER_CSS = `
 
 .bwv-pierre-host {
   width: 100%;
-  min-height: 100%;
+  min-height: 0;
 }
 
 .bwv-pierre-slot {
   width: 100%;
+}
+
+.bwv-diff-stack {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+}
+
+.bwv-diff-file {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border-bottom: 1px solid var(--border-standard, rgba(128,128,128,0.2));
+}
+
+.bwv-diff-file-head {
+  position: sticky;
+  top: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 4px 10px;
+  background: var(--surface-base, var(--bg-app, #181b20));
+  border-bottom: 1px solid var(--border-standard, rgba(128,128,128,0.16));
+}
+
+.bwv-diff-file[data-collapsed="true"] .bwv-diff-file-head {
+  border-bottom-color: transparent;
+}
+
+.bwv-diff-file-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 3px 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.bwv-diff-file-toggle:hover .bwv-diff-file-path {
+  text-decoration: underline;
+}
+
+.bwv-diff-file-path {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.bwv-diff-file-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.bwv-diff-file-body {
+  min-width: 0;
+}
+
+.bwv-diff-file-empty {
+  padding: 12px 14px;
+  color: var(--text-subtle, var(--text-metadata, rgba(150,158,170,0.9)));
+  font-size: 12px;
 }
 
 .bwv-raw-diff {

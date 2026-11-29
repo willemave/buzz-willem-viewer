@@ -48,5 +48,7 @@ export function createIcons(React) {
         h("path", { key: "a", d: "M4 2.5h5l3.5 3.5v7.5a1 1 0 0 1-1 1h-7.5a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z" }),
         h("path", { key: "b", d: "M9 2.5v3.5h3.5" }),
       ]),
+    chevronDown: () => svg([h("path", { key: "a", d: "M4.5 6.2 8 9.8l3.5-3.6" })]),
+    chevronRight: () => svg([h("path", { key: "a", d: "M6.2 4.5 9.8 8l-3.6 3.5" })]),
   };
 }
