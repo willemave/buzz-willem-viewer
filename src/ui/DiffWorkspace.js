@@ -1,5 +1,7 @@
 import { writeClipboard } from "../composer-bridge.js";
+import { formatCommentBlock } from "../composer-bridge.js";
 import { createPierreDiffView } from "../pierre.js";
+import { createCommentKit, diffAnnotations, lineRangeLabel, renderDiffAnnotation, useComments } from "./comments.js";
 
 const SPLIT_BREAKPOINT_PX = 760;
 const RAIL_BREAKPOINT_PX = 880;
@@ -19,6 +21,7 @@ const STATUS_LETTER = Object.freeze({
 export function createDiffWorkspace(React, deps) {
   const h = React.createElement;
   const PierreDiffView = createPierreDiffView(React);
+  const { CommentSurface, CommentSummary } = createCommentKit(React);
   const { CommentStrip } = deps;
 
   return function DiffWorkspace({
@@ -128,14 +131,47 @@ export function createDiffWorkspace(React, deps) {
       }
     };
 
-    const handleSelectLines = React.useCallback((sel) => {
-      setCommentCtx((prev) => ({
-        filePath: sel.filePath,
-        lineRange: sel.lineRange,
-        quote: sel.quote,
-        signal: prev.signal + 1,
-      }));
-    }, []);
+    const commentKey = `diff:${compareLabel}|${currentFile?.path || ""}`;
+    const { store: commentStore, comments, activeId } = useComments(React, commentKey);
+    const handleSelectLines = React.useCallback(
+      (sel) =>
+        commentStore.add({
+          kind: "diff",
+          filePath: sel.filePath,
+          side: sel.side,
+          lines: [sel.start, sel.end],
+          quote: { exact: sel.quote },
+        }),
+      [commentStore],
+    );
+    const annotations = React.useMemo(() => diffAnnotations(comments, activeId), [comments, activeId]);
+    const renderAnnotation = React.useCallback(
+      (annotation) => renderDiffAnnotation(annotation, (id) => commentStore.setActive(id)),
+      [commentStore],
+    );
+    const sendDiffComments = async (list) => {
+      const text = list
+        .map((comment) =>
+          formatCommentBlock({
+            kind: "diff",
+            title: compareLabel,
+            url: shareableLink,
+            filePath: comment.filePath,
+            lineRange: lineRangeLabel(comment.lines),
+            quote: comment.quote?.exact,
+            note: comment.note,
+          }),
+        )
+        .join("\n\n");
+      const result = await composerBridge.deliver({
+        scope: conversation.scope,
+        channelId: conversation.channelId,
+        threadRootId: conversation.threadRootId,
+        text,
+        host,
+      });
+      return Boolean(result.ok);
+    };
 
     const renderFileTree = (className) =>
       h(
@@ -221,6 +257,8 @@ export function createDiffWorkspace(React, deps) {
         filePath: currentFile.path,
         diffStyle: effectiveDiffStyle,
         onSelectLines: handleSelectLines,
+        annotations,
+        renderAnnotation,
       });
     };
 
@@ -360,9 +398,14 @@ export function createDiffWorkspace(React, deps) {
         { className: "bwv-body" },
         dockRail ? renderFileTree("bwv-tree-rail") : null,
         !dockRail && drawerOpen && files.length > 0 ? renderFileTree("bwv-tree-drawer") : null,
-        h("div", { className: "bwv-scroll bwv-scroll-flush" }, renderMainBody()),
+        h(
+          CommentSurface,
+          { fileKey: commentKey, mode: "diff", send: sendDiffComments },
+          h("div", { className: "bwv-scroll bwv-scroll-flush" }, renderMainBody()),
+        ),
       ),
       h(CommentStrip, {
+        extraActions: h(CommentSummary, { fileKey: commentKey, send: sendDiffComments }),
         kind: "diff",
         title: compareLabel,
         url: shareableLink,

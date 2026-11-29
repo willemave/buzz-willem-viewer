@@ -38,12 +38,13 @@ export function computeCodeWindow({
   };
 }
 
-/** Virtualized code table with clickable line numbers and instant far #L jumps. */
+/** Virtualized code table with clickable line numbers (shift-click for a range) and instant far #L jumps. */
 export function createCodeView(React) {
   const h = React.createElement;
 
-  return function CodeView({ lines, tokens, anchorLine, anchorEndLine, onSelectLine }) {
+  return function CodeView({ lines, tokens, anchorLine, anchorEndLine, onSelectLines, commented }) {
     const scrollRef = React.useRef(null);
+    const lastClickedLineRef = React.useRef(0);
     const pendingAnchorRef = React.useRef(null);
     const [viewportHeight, setViewportHeight] = React.useState(DEFAULT_VIEWPORT_HEIGHT_PX);
     const [scrollState, setScrollState] = React.useState(() => ({
@@ -150,13 +151,18 @@ export function createCodeView(React) {
             className: "bwv-code-row",
             "data-bwv-line": lineNo,
             "data-highlight": highlighted ? "true" : "false",
+            "data-commented": commented?.has(lineNo) ? (commented.get(lineNo) ? "active" : "true") : undefined,
           },
           h(
             "td",
             {
               className: "bwv-line-num",
-              title: `Click to comment on line ${lineNo}`,
-              onClick: () => onSelectLine?.(lineNo, lineText),
+              title: `Click to comment on line ${lineNo} (shift-click for a range)`,
+              onClick: (event) => {
+                const from = event.shiftKey && lastClickedLineRef.current ? lastClickedLineRef.current : lineNo;
+                lastClickedLineRef.current = lineNo;
+                onSelectLines?.(Math.min(from, lineNo), Math.max(from, lineNo));
+              },
             },
             lineNo,
           ),

@@ -192,8 +192,13 @@ function extractPatchLineText(fileDiff, range) {
 export function createPierreDiffView(React) {
   const h = React.createElement;
 
-  function PierreDiffViewInner({ patch, filePath, diffStyle = "unified", onSelectLines }) {
+  function PierreDiffViewInner({ patch, filePath, diffStyle = "unified", onSelectLines, annotations, renderAnnotation }) {
     const containerRef = React.useRef(null);
+    const instancesRef = React.useRef([]);
+    const annotationsRef = React.useRef(annotations);
+    annotationsRef.current = annotations;
+    const renderAnnotationRef = React.useRef(renderAnnotation);
+    renderAnnotationRef.current = renderAnnotation;
     const onSelectRef = React.useRef(onSelectLines);
     onSelectRef.current = onSelectLines;
     const hasSelectHandler = Boolean(onSelectLines);
@@ -248,6 +253,9 @@ export function createPierreDiffView(React) {
                 callback({
                   filePath: fileDiff.name || filePath || "",
                   lineRange,
+                  start,
+                  end,
+                  side: range.side || "additions",
                   quote,
                 });
               };
@@ -261,6 +269,7 @@ export function createPierreDiffView(React) {
                 enableLineSelection: hasSelectHandler,
                 enableGutterUtility: hasSelectHandler,
                 onGutterUtilityClick: handleSelect,
+                renderAnnotation: (annotation) => renderAnnotationRef.current?.(annotation),
                 onLineNumberClick: (info) => {
                   if (!onSelectRef.current || !info?.lineNumber) return;
                   handleSelect({
@@ -270,7 +279,7 @@ export function createPierreDiffView(React) {
                   });
                 },
               });
-              instance.render({ fileDiff, containerWrapper: slot });
+              instance.render({ fileDiff, containerWrapper: slot, lineAnnotations: annotationsRef.current ?? [] });
               instances.push(instance);
             }
           } catch {
@@ -278,8 +287,10 @@ export function createPierreDiffView(React) {
           }
         });
 
+      instancesRef.current = instances;
       return () => {
         disposed = true;
+        instancesRef.current = [];
         for (const inst of instances) {
           try {
             inst.cleanUp?.();
@@ -290,6 +301,14 @@ export function createPierreDiffView(React) {
         if (container) container.innerHTML = "";
       };
     }, [parsedFiles, diffStyle, themeType, filePath, hasSelectHandler]);
+
+    // Comment annotations follow the comments without re-rendering the diff.
+    React.useEffect(() => {
+      for (const instance of instancesRef.current) {
+        instance.setLineAnnotations?.(annotations ?? []);
+        instance.rerender?.();
+      }
+    }, [annotations]);
 
     if (!patch || !patch.trim()) {
       return h("div", { className: "bwv-empty" }, "No changes to display.");

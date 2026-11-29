@@ -1,3 +1,5 @@
+import { COMMENT_CSS } from "./comments.js";
+
 const STYLE_ATTR = "data-buzz-willem-viewer-styles";
 
 export const VIEWER_CSS = `
@@ -587,7 +589,7 @@ export function injectViewerStyles() {
   if (!style) {
     style = document.createElement("style");
     style.setAttribute(STYLE_ATTR, "1");
-    style.textContent = VIEWER_CSS;
+    style.textContent = VIEWER_CSS + COMMENT_CSS;
     document.head.appendChild(style);
   }
   return () => {

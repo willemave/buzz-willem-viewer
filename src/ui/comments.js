@@ -1,0 +1,638 @@
+// Inline comments for the viewer: select text (or click a line number), write a
+// note beside it, keep the passage highlighted, and mark it on a rail at the
+// right edge. One store per file; text comments re-anchor by quote after each
+// render, line comments by line number.
+
+const QUOTE_CONTEXT = 32;
+const PILL_GAP_PX = 6;
+const POPOVER_WIDTH_PX = 300;
+const CODE_ROW_HEIGHT_PX = 20;
+
+// ---------------------------------------------------------------- store
+
+const stores = new Map();
+
+function createStore() {
+  let state = { comments: [], activeId: null };
+  const listeners = new Set();
+  const set = (next) => {
+    state = { ...state, ...next };
+    for (const listener of listeners) listener();
+  };
+  let nextId = 1;
+  return {
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    snapshot: () => state,
+    /** Adds a comment and opens it for writing. */
+    add(anchor) {
+      const id = `c${Date.now().toString(36)}${nextId++}`;
+      set({ comments: [...state.comments, { id, note: "", status: "draft", ...anchor }], activeId: id });
+      return id;
+    },
+    update(id, patch) {
+      set({ comments: state.comments.map((c) => (c.id === id ? { ...c, ...patch } : c)) });
+    },
+    remove(id) {
+      set({
+        comments: state.comments.filter((c) => c.id !== id),
+        activeId: state.activeId === id ? null : state.activeId,
+      });
+    },
+    setActive(id) {
+      if (state.activeId !== id) set({ activeId: id });
+    },
+    /** Closes the open comment; one with no note is dropped. */
+    close() {
+      const open = state.comments.find((c) => c.id === state.activeId);
+      if (open && !open.note.trim()) this.remove(open.id);
+      else set({ activeId: null });
+    },
+  };
+}
+
+/** The comment store for one file, kept for the session. */
+export function commentStore(fileKey) {
+  let store = stores.get(fileKey);
+  if (!store) {
+    store = createStore();
+    stores.set(fileKey, store);
+  }
+  return store;
+}
+
+export function useComments(React, fileKey) {
+  const store = commentStore(fileKey);
+  const state = React.useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
+  return { store, ...state };
+}
+
+/** Line numbers that carry a comment, mapped to whether that comment is open. */
+export function commentedLines(comments, activeId) {
+  const lines = new Map();
+  for (const comment of comments) {
+    if (comment.kind !== "lines") continue;
+    for (let line = comment.lines[0]; line <= comment.lines[1]; line++) {
+      lines.set(line, lines.get(line) || comment.id === activeId);
+    }
+  }
+  return lines;
+}
+
+export function lineRangeLabel(lines) {
+  return lines[1] > lines[0] ? `L${lines[0]}-L${lines[1]}` : `L${lines[0]}`;
+}
+
+// ---------------------------------------------------------------- text anchoring
+
+/** Where `quote` sits in `text`: the occurrence whose surrounding text best
+ * matches, nearest the remembered offset. */
+export function locateQuote(text, quote) {
+  if (!quote?.exact) return null;
+  let best = null;
+  for (let at = text.indexOf(quote.exact); at >= 0; at = text.indexOf(quote.exact, at + 1)) {
+    const before = text.slice(Math.max(0, at - quote.prefix.length), at);
+    const after = text.slice(at + quote.exact.length, at + quote.exact.length + quote.suffix.length);
+    const score =
+      (quote.prefix && before.endsWith(quote.prefix) ? 2 : 0) +
+      (quote.suffix && after.startsWith(quote.suffix) ? 2 : 0) -
+      Math.abs(at - (quote.start ?? at)) / Math.max(text.length, 1);
+    if (!best || score > best.score) best = { start: at, end: at + quote.exact.length, score };
+  }
+  return best && { start: best.start, end: best.end };
+}
+
+export function quoteAt(text, start, end) {
+  return {
+    exact: text.slice(start, end),
+    prefix: text.slice(Math.max(0, start - QUOTE_CONTEXT), start),
+    suffix: text.slice(end, end + QUOTE_CONTEXT),
+    start,
+  };
+}
+
+function textNodes(root) {
+  const walker = root.ownerDocument.createTreeWalker(root, 4 /* SHOW_TEXT */);
+  const nodes = [];
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) nodes.push(node);
+  return nodes;
+}
+
+function offsetWithin(root, container, offset) {
+  const range = root.ownerDocument.createRange();
+  range.setStart(root, 0);
+  range.setEnd(container, offset);
+  return range.toString().length;
+}
+
+function rangeFromOffsets(root, start, end) {
+  const range = root.ownerDocument.createRange();
+  let seen = 0;
+  let started = false;
+  for (const node of textNodes(root)) {
+    const length = node.data.length;
+    if (!started && start <= seen + length) {
+      range.setStart(node, start - seen);
+      started = true;
+    }
+    if (started && end <= seen + length) {
+      range.setEnd(node, end - seen);
+      return range;
+    }
+    seen += length;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------- highlights
+
+const HIGHLIGHT_NAMES = { draft: "bwv-comment", active: "bwv-comment-active", sent: "bwv-comment-sent" };
+
+/** Shared highlight sets; each surface adds and removes its own ranges. */
+function highlightSets() {
+  const registry = globalThis.CSS?.highlights;
+  const Highlight = globalThis.Highlight;
+  if (!registry || typeof Highlight !== "function") return null;
+  const sets = {};
+  for (const [state, name] of Object.entries(HIGHLIGHT_NAMES)) {
+    let set = registry.get(name);
+    if (!set) {
+      set = new Highlight();
+      registry.set(name, set);
+    }
+    sets[state] = set;
+  }
+  return sets;
+}
+
+// ---------------------------------------------------------------- components
+
+export function createCommentKit(React) {
+  const h = React.createElement;
+
+  /**
+   * Wraps one view's content. `mode` is "text" (DOM text: Markdown, JSON, CSV,
+   * PDF text), "lines" (the code view, whose rows carry data-bwv-line) or
+   * "diff" (Pierre, where each comment renders as a line annotation).
+   * `send(comments)` posts comments to chat and resolves true when delivered.
+   */
+  function CommentSurface({ fileKey, mode, lineCount = 0, send, children }) {
+    const { store, comments, activeId } = useComments(React, fileKey);
+    const surfaceRef = React.useRef(null);
+    const contentRef = React.useRef(null);
+    const [pill, setPill] = React.useState(null);
+    const [layout, setLayout] = React.useState({ markers: [], popover: null, version: 0 });
+    const rangesRef = React.useRef(new Map());
+
+    const scroller = () => contentRef.current?.querySelector(".bwv-scroll") ?? contentRef.current;
+
+    /** The viewport rect of a comment, or null when it can't be placed. */
+    const rectOf = React.useCallback(
+      (comment) => {
+        if (comment.kind === "diff") {
+          return contentRef.current?.querySelector(`[data-bwv-comment-id="${comment.id}"]`)?.getBoundingClientRect() ?? null;
+        }
+        if (comment.kind === "lines") {
+          const el = scroller();
+          if (!el) return null;
+          const box = el.getBoundingClientRect();
+          const top = box.top + (comment.lines[0] - 1) * CODE_ROW_HEIGHT_PX - el.scrollTop;
+          const height = (comment.lines[1] - comment.lines[0] + 1) * CODE_ROW_HEIGHT_PX;
+          return { top, bottom: top + height, left: box.left, right: box.right };
+        }
+        const range = rangesRef.current.get(comment.id);
+        if (!range) return null;
+        const rects = range.getClientRects();
+        if (!rects.length) return null;
+        const first = rects[0];
+        const last = rects[rects.length - 1];
+        return { top: first.top, bottom: last.bottom, left: first.left, right: last.right };
+      },
+      [],
+    );
+
+    // Re-anchor text comments and paint them after every render of the content.
+    React.useEffect(() => {
+      const root = contentRef.current;
+      if (mode !== "text" || !root || !comments.some((c) => c.kind === "text")) {
+        rangesRef.current = new Map();
+        return undefined;
+      }
+      const sets = highlightSets();
+      let frame = 0;
+      const owned = new Set();
+      const paint = () => {
+        frame = 0;
+        for (const range of owned) for (const set of Object.values(sets ?? {})) set.delete(range);
+        owned.clear();
+        rangesRef.current = new Map();
+        const text = textNodes(root).map((node) => node.data).join("");
+        for (const comment of comments) {
+          if (comment.kind !== "text") continue;
+          const at = locateQuote(text, comment.quote);
+          const range = at && rangeFromOffsets(root, at.start, at.end);
+          if (!range) continue;
+          rangesRef.current.set(comment.id, range);
+          const state = comment.id === activeId ? "active" : comment.status === "sent" ? "sent" : "draft";
+          sets?.[state].add(range);
+          owned.add(range);
+        }
+        setLayout((prev) => ({ ...prev, version: prev.version + 1 }));
+      };
+      const schedule = () => {
+        if (!frame) frame = requestAnimationFrame(paint);
+      };
+      paint();
+      const observer = new MutationObserver(schedule);
+      observer.observe(root, { subtree: true, childList: true, characterData: true });
+      return () => {
+        observer.disconnect();
+        if (frame) cancelAnimationFrame(frame);
+        for (const range of owned) for (const set of Object.values(sets ?? {})) set.delete(range);
+      };
+    }, [mode, comments, activeId]);
+
+    // Rail markers and the open popover follow layout, scroll and size.
+    React.useEffect(() => {
+      const surface = surfaceRef.current;
+      const el = scroller();
+      if (!surface || !el) return undefined;
+      if (!comments.length) {
+        setLayout((prev) => (prev.markers.length || prev.popover ? { ...prev, markers: [], popover: null } : prev));
+        return undefined;
+      }
+      let frame = 0;
+      const measure = () => {
+        frame = 0;
+        const box = el.getBoundingClientRect();
+        const height = Math.max(el.scrollHeight, 1);
+        const markers = [];
+        for (const comment of comments) {
+          const rect = rectOf(comment);
+          if (!rect) continue;
+          const contentTop =
+            comment.kind === "lines" ? (comment.lines[0] - 1) * CODE_ROW_HEIGHT_PX : rect.top - box.top + el.scrollTop;
+          markers.push({ id: comment.id, status: comment.status, ratio: Math.min(1, Math.max(0, contentTop / height)) });
+        }
+        const active = comments.find((c) => c.id === activeId);
+        const surfaceBox = surface.getBoundingClientRect();
+        const rect = active && rectOf(active);
+        const popover = rect
+          ? {
+              top: Math.min(rect.bottom - surfaceBox.top + 8, surfaceBox.height - 40),
+              left: Math.max(8, Math.min(rect.right - surfaceBox.left - POPOVER_WIDTH_PX, surfaceBox.width - POPOVER_WIDTH_PX - 22)),
+            }
+          : active
+            ? { top: 12, left: Math.max(8, surfaceBox.width - POPOVER_WIDTH_PX - 22) }
+            : null;
+        setLayout((prev) => ({ ...prev, markers, popover }));
+      };
+      const schedule = () => {
+        if (!frame) frame = requestAnimationFrame(measure);
+      };
+      measure();
+      el.addEventListener("scroll", schedule, { passive: true });
+      const resize = typeof ResizeObserver === "function" ? new ResizeObserver(schedule) : null;
+      resize?.observe(el);
+      // Pierre renders asynchronously; place annotations once they exist.
+      const mutations = mode === "diff" ? new MutationObserver(schedule) : null;
+      mutations?.observe(contentRef.current, { childList: true, subtree: true });
+      return () => {
+        el.removeEventListener("scroll", schedule);
+        resize?.disconnect();
+        mutations?.disconnect();
+        if (frame) cancelAnimationFrame(frame);
+      };
+    }, [comments, activeId, layout.version, rectOf, lineCount]);
+
+    // A finished selection inside the content offers the Comment pill.
+    const readSelection = () => {
+      const root = contentRef.current;
+      const surface = surfaceRef.current;
+      // Pierre's lines are in a shadow root; diffs take comments from the gutter.
+      if (mode === "diff") return;
+      const selection = root?.ownerDocument.getSelection?.();
+      if (!root || !surface || !selection || selection.isCollapsed || !selection.rangeCount) {
+        setPill(null);
+        return;
+      }
+      const range = selection.getRangeAt(0);
+      if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) {
+        setPill(null);
+        return;
+      }
+      const rects = range.getClientRects();
+      const last = rects[rects.length - 1];
+      if (!last) return;
+      let anchor;
+      if (mode === "lines") {
+        const lineOf = (node) => Number((node.nodeType === 1 ? node : node.parentElement)?.closest?.("[data-bwv-line]")?.dataset.bwvLine);
+        const a = lineOf(range.startContainer);
+        const b = lineOf(range.endContainer);
+        if (!a || !b) return;
+        anchor = { kind: "lines", lines: [Math.min(a, b), Math.max(a, b)], quote: { exact: selection.toString() } };
+      } else {
+        const start = offsetWithin(root, range.startContainer, range.startOffset);
+        const end = offsetWithin(root, range.endContainer, range.endOffset);
+        const text = textNodes(root).map((node) => node.data).join("");
+        if (end <= start || !text.slice(start, end).trim()) return;
+        anchor = { kind: "text", quote: quoteAt(text, start, end) };
+      }
+      const box = surface.getBoundingClientRect();
+      setPill({
+        anchor,
+        top: last.top - box.top + last.height / 2 - 13,
+        left: Math.min(last.right - box.left + PILL_GAP_PX, box.width - 120),
+      });
+    };
+
+    // The pill follows its selection while the content scrolls.
+    React.useEffect(() => {
+      const el = scroller();
+      if (!el || !pill) return undefined;
+      let frame = 0;
+      const follow = () => {
+        if (!frame) frame = requestAnimationFrame(() => { frame = 0; readSelection(); });
+      };
+      el.addEventListener("scroll", follow, { passive: true });
+      return () => {
+        el.removeEventListener("scroll", follow);
+        if (frame) cancelAnimationFrame(frame);
+      };
+    }, [pill]);
+
+    // A drag selection often ends outside the content, so listen on the document.
+    const readSelectionRef = React.useRef(readSelection);
+    readSelectionRef.current = readSelection;
+    React.useEffect(() => {
+      const doc = contentRef.current?.ownerDocument;
+      if (!doc) return undefined;
+      const onUp = () => setTimeout(() => readSelectionRef.current(), 0);
+      doc.addEventListener("pointerup", onUp);
+      return () => doc.removeEventListener("pointerup", onUp);
+    }, []);
+
+    const startComment = () => {
+      if (!pill) return;
+      store.add(pill.anchor);
+      setPill(null);
+      contentRef.current?.ownerDocument.getSelection?.()?.removeAllRanges();
+    };
+
+    const jumpTo = (comment) => {
+      const el = scroller();
+      const rect = rectOf(comment);
+      if (el && rect) {
+        const box = el.getBoundingClientRect();
+        el.scrollTop += rect.top - box.top - el.clientHeight / 2;
+      }
+      store.setActive(comment.id);
+    };
+
+    const active = comments.find((c) => c.id === activeId);
+
+    return h(
+      "div",
+      { ref: surfaceRef, className: "bwv-comment-surface" },
+      h(
+        "div",
+        {
+          ref: contentRef,
+          className: "bwv-comment-content",
+          onKeyUp: (event) => {
+            if (event.shiftKey) readSelection();
+          },
+        },
+        children,
+      ),
+      h(
+        "div",
+        { className: "bwv-comment-rail", "aria-label": "Comments in this file" },
+        layout.markers.map((marker) =>
+          h("button", {
+            key: marker.id,
+            type: "button",
+            className: "bwv-comment-marker",
+            "data-status": marker.status,
+            "data-active": marker.id === activeId ? "true" : undefined,
+            style: { top: `calc(${(marker.ratio * 100).toFixed(2)}% - 4px)` },
+            title: comments.find((c) => c.id === marker.id)?.note.split("\n")[0] || "Comment",
+            "aria-label": "Open comment",
+            onClick: () => jumpTo(comments.find((c) => c.id === marker.id)),
+          }),
+        ),
+      ),
+      pill &&
+        h(
+          "button",
+          {
+            type: "button",
+            className: "bwv-comment-pill",
+            style: { top: pill.top, left: pill.left },
+            onPointerDown: (event) => event.preventDefault(),
+            onClick: startComment,
+          },
+          "💬 ",
+          pill.anchor.kind === "lines" ? `Comment ${lineRangeLabel(pill.anchor.lines)}` : "Comment",
+        ),
+      active && layout.popover && h(CommentPopover, { key: active.id, comment: active, store, send, position: layout.popover }),
+    );
+  }
+
+  function CommentPopover({ comment, store, send, position }) {
+    const [note, setNote] = React.useState(comment.note);
+    const [sending, setSending] = React.useState(false);
+    const ref = React.useRef(null);
+    const noteRef = React.useRef(note);
+    noteRef.current = note;
+
+    React.useEffect(() => {
+      ref.current?.querySelector("textarea")?.focus();
+    }, []);
+
+    // Keep the note when focus or the pointer leaves; an empty note is dropped.
+    React.useEffect(() => {
+      const outside = (event) => {
+        if (ref.current?.contains(event.target)) return;
+        if (event.target.closest?.(".bwv-comment-marker, .bwv-comment-pill")) return;
+        store.update(comment.id, { note: noteRef.current });
+        store.close();
+      };
+      document.addEventListener("pointerdown", outside, true);
+      return () => document.removeEventListener("pointerdown", outside, true);
+    }, [comment.id]);
+
+    const submit = async () => {
+      if (!note.trim() || sending) return;
+      setSending(true);
+      store.update(comment.id, { note });
+      const ok = await send([{ ...comment, note }]);
+      setSending(false);
+      if (ok) {
+        store.update(comment.id, { status: "sent" });
+        store.setActive(null);
+      }
+    };
+
+    const quote =
+      comment.kind === "text"
+        ? comment.quote?.exact
+        : [comment.filePath, lineRangeLabel(comment.lines)].filter(Boolean).join(":") + (comment.quote?.exact ? `\n${comment.quote.exact}` : "");
+    return h(
+      "div",
+      {
+        ref,
+        className: "bwv-comment-popover",
+        role: "dialog",
+        "aria-label": "Comment",
+        style: { top: position.top, left: position.left, width: POPOVER_WIDTH_PX },
+        onKeyDown: (event) => {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            store.update(comment.id, { note });
+            store.close();
+          }
+        },
+      },
+      quote && h("div", { className: "bwv-comment-quote" }, quote),
+      h("textarea", {
+        className: "bwv-textarea",
+        rows: 3,
+        value: note,
+        placeholder: "Add a comment…",
+        "aria-label": "Comment text",
+        onChange: (event) => setNote(event.target.value),
+        onKeyDown: (event) => {
+          if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+            event.preventDefault();
+            void submit();
+          }
+        },
+      }),
+      h(
+        "div",
+        { className: "bwv-row" },
+        h("span", { className: "bwv-muted bwv-grow" }, comment.status === "sent" ? "Sent to chat" : "⌘↵ to add · Esc keeps it"),
+        h("button", { type: "button", className: "bwv-btn", onClick: () => store.remove(comment.id) }, "Delete"),
+        h(
+          "button",
+          { type: "button", className: "bwv-btn bwv-btn-primary", disabled: !note.trim() || sending, onClick: () => void submit() },
+          comment.status === "sent" ? "Send again" : "Add to chat",
+        ),
+      ),
+    );
+  }
+
+  /** "N comments · M unsent" with Send all, for the comment dock. */
+  function CommentSummary({ fileKey, send }) {
+    const { store, comments } = useComments(React, fileKey);
+    const written = comments.filter((c) => c.note.trim());
+    const unsent = written.filter((c) => c.status !== "sent");
+    if (!written.length) return null;
+    return h(
+      React.Fragment,
+      null,
+      h(
+        "span",
+        { className: "bwv-chip" },
+        `${written.length} comment${written.length === 1 ? "" : "s"}${unsent.length ? ` · ${unsent.length} unsent` : ""}`,
+      ),
+      unsent.length > 0 &&
+        h(
+          "button",
+          {
+            type: "button",
+            className: "bwv-btn",
+            onClick: async () => {
+              if (await send(unsent)) for (const comment of unsent) store.update(comment.id, { status: "sent" });
+            },
+          },
+          "Send all to chat",
+        ),
+    );
+  }
+
+  return { CommentSurface, CommentSummary };
+}
+
+/** Pierre line annotations for a file's diff comments. */
+export function diffAnnotations(comments, activeId) {
+  return comments
+    .filter((c) => c.kind === "diff")
+    .map((c) => ({
+      side: c.side,
+      lineNumber: c.lines[1],
+      metadata: { id: c.id, note: c.note, status: c.status, active: c.id === activeId },
+    }));
+}
+
+/** The element Pierre places under a commented diff line. */
+export function renderDiffAnnotation(annotation, onOpen) {
+  const { id, note, status, active } = annotation.metadata ?? {};
+  const el = document.createElement("button");
+  el.type = "button";
+  el.className = "bwv-diff-annotation";
+  el.dataset.bwvCommentId = id;
+  el.dataset.status = status;
+  if (active) el.dataset.active = "true";
+  el.textContent = `💬 ${note?.split("\n")[0] || "Writing a comment…"}`;
+  el.addEventListener("click", () => onOpen(id));
+  return el;
+}
+
+export const COMMENT_CSS = `
+.bwv-comment-surface { position: relative; display: flex; flex: 1 1 auto; min-width: 0; min-height: 0; }
+.bwv-comment-content { display: flex; flex: 1 1 auto; min-width: 0; min-height: 0; }
+.bwv-comment-rail {
+  position: relative; flex: 0 0 14px; border-left: 1px solid var(--border-standard, rgba(128,128,128,0.2));
+  background: var(--surface-inset, rgba(128,128,128,0.06));
+}
+.bwv-comment-marker {
+  position: absolute; left: 2px; width: 9px; height: 9px; padding: 0; border: 0; border-radius: 3px; cursor: pointer;
+  background: var(--icon-status-progress, #e3a008);
+}
+.bwv-comment-marker[data-status="sent"] { background: var(--icon-status-complete, #22a06b); }
+.bwv-comment-marker[data-active="true"] { outline: 2px solid var(--border-focus, #3b82f6); outline-offset: 1px; }
+.bwv-comment-pill {
+  position: absolute; z-index: 20; display: inline-flex; align-items: center; height: 26px; padding: 0 10px 0 8px;
+  border-radius: 999px; border: 1px solid var(--border-prominent, rgba(128,128,128,0.4));
+  background: var(--surface-popover, #1b1d24); color: var(--text-standard, inherit);
+  box-shadow: var(--shadow-panel, 0 8px 24px rgba(0,0,0,0.25)); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; white-space: nowrap;
+}
+.bwv-comment-popover {
+  position: absolute; z-index: 21; box-sizing: border-box; display: grid; gap: 8px; padding: 10px 12px;
+  background: var(--surface-popover, #1b1d24); border: 1px solid var(--border-standard, rgba(128,128,128,0.25));
+  border-radius: 14px; box-shadow: var(--shadow-panel, 0 8px 24px rgba(0,0,0,0.25)), var(--shadow-sm, none);
+}
+.bwv-comment-quote {
+  font-size: 12px; color: var(--text-metadata, #8b93a1); border-left: 2px solid var(--icon-status-progress, #e3a008);
+  padding-left: 8px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-wrap;
+}
+::highlight(bwv-comment) {
+  background-color: color-mix(in srgb, var(--icon-status-progress, #e3a008) 26%, transparent);
+  text-decoration: underline 2px color-mix(in srgb, var(--icon-status-progress, #e3a008) 75%, transparent);
+}
+::highlight(bwv-comment-active) {
+  background-color: color-mix(in srgb, var(--icon-status-progress, #e3a008) 42%, transparent);
+  text-decoration: underline 2px var(--icon-status-progress, #e3a008);
+}
+::highlight(bwv-comment-sent) {
+  background-color: color-mix(in srgb, var(--icon-status-complete, #22a06b) 18%, transparent);
+}
+.bwv-diff-annotation {
+  display: block; width: calc(100% - 16px); margin: 4px 8px; padding: 6px 10px; text-align: left; cursor: pointer;
+  font: inherit; font-size: 12px; color: var(--text-standard, inherit); border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--icon-status-progress, #e3a008) 45%, transparent);
+  background: color-mix(in srgb, var(--icon-status-progress, #e3a008) 14%, var(--surface-panel, transparent));
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.bwv-diff-annotation[data-active="true"] { border-color: var(--icon-status-progress, #e3a008); }
+.bwv-diff-annotation[data-status="sent"] {
+  border-color: color-mix(in srgb, var(--icon-status-complete, #22a06b) 45%, transparent);
+  background: color-mix(in srgb, var(--icon-status-complete, #22a06b) 12%, var(--surface-panel, transparent));
+}
+.bwv-code-row[data-commented] { background: color-mix(in srgb, var(--icon-status-progress, #e3a008) 16%, transparent); box-shadow: inset 3px 0 0 var(--icon-status-progress, #e3a008); }
+.bwv-code-row[data-commented="active"] { background: color-mix(in srgb, var(--icon-status-progress, #e3a008) 30%, transparent); }
+`;

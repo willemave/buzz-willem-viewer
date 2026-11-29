@@ -1,4 +1,4 @@
-import { openInSystemApp, writeClipboard } from "../composer-bridge.js";
+import { formatCommentBlock, openInSystemApp, writeClipboard } from "../composer-bridge.js";
 import { discoverWorktrees, getWorkspaceFolders } from "../git.js";
 import { createPdfViewer } from "../pdf-viewer.js";
 import { highlightCodeLines, useColorMode } from "../pierre.js";
@@ -19,6 +19,7 @@ import {
 } from "../targets.js";
 import { createApprovalCards } from "./ApprovalCard.js";
 import { createCodeView } from "./CodeView.js";
+import { commentedLines, createCommentKit, lineRangeLabel, useComments } from "./comments.js";
 import { createCsvView, createJsonViewer, parseJsonContent } from "./StructuredViews.js";
 
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: false });
@@ -114,10 +115,39 @@ async function readBoundedResponseBytes(response, maxBytes = MAX_ATTACHMENT_BYTE
   return combined;
 }
 
+/** Posts comments to the conversation's composer (or clipboard); true when delivered. */
+async function sendComments(comments, { composerBridge, conversation, host, title, url, filePath, lines }) {
+  const text = comments
+    .map((comment) =>
+      formatCommentBlock({
+        kind: "file",
+        title,
+        url,
+        filePath,
+        lineRange: comment.kind === "lines" ? lineRangeLabel(comment.lines) : "",
+        quote:
+          comment.kind === "lines" && !comment.quote?.exact
+            ? lines.slice(comment.lines[0] - 1, comment.lines[1]).join("\n")
+            : comment.quote?.exact,
+        note: comment.note,
+      }),
+    )
+    .join("\n\n");
+  const result = await composerBridge.deliver({
+    scope: conversation.scope,
+    channelId: conversation.channelId,
+    threadRootId: conversation.threadRootId,
+    text,
+    host,
+  });
+  return Boolean(result.ok);
+}
+
 export function createFilePanel(React, deps) {
   const h = React.createElement;
   const PdfViewer = createPdfViewer(React);
   const CodeView = createCodeView(React);
+  const { CommentSurface, CommentSummary } = createCommentKit(React);
   const JsonViewer = createJsonViewer(React);
   const CsvView = createCsvView(React);
   const { ApprovalCard, UnresolvedRefCard } = createApprovalCards(React);
@@ -370,13 +400,12 @@ export function createFilePanel(React, deps) {
       [open, resolvedPath, parsed.path, selectedRoot, repoRegistry],
     );
 
-    const handleSelectCodeLine = React.useCallback((lineNo, lineText) => {
-      setCommentCtx((prev) => ({
-        lineRange: `L${lineNo}`,
-        quote: lineText,
-        signal: prev.signal + 1,
-      }));
-    }, []);
+    const commentKey = `file:${selectedRoot}|${parsed.path}`;
+    const { store: commentStore, comments, activeId } = useComments(React, commentKey);
+    const handleSelectCodeLines = React.useCallback(
+      (start, end) => commentStore.add({ kind: "lines", lines: [start, end] }),
+      [commentStore],
+    );
 
     const handleSelectPdfQuote = React.useCallback(({ lineRange, quote }) => {
       setCommentCtx((prev) => ({ lineRange, quote, signal: prev.signal + 1 }));
@@ -388,7 +417,8 @@ export function createFilePanel(React, deps) {
         tokens,
         anchorLine: parsed.line,
         anchorEndLine: parsed.endLine,
-        onSelectLine: handleSelectCodeLine,
+        onSelectLines: handleSelectCodeLines,
+        commented: commentedLines(comments, activeId),
       });
 
     const renderContent = () => {
@@ -531,6 +561,27 @@ export function createFilePanel(React, deps) {
 
     const canOpenInSystem = Boolean(resolvedPath && bytes && !pendingApproval && !error && host?.spawn);
 
+    // Text views take selection comments; the code view takes line comments.
+    const contentReady = !loading && bytes && !error && !pendingApproval && !(unresolvedRef && !selectedRoot && !isAbs);
+    const showsCode = Boolean(text) && (rawMode || fileKind === "code" || (fileKind === "json" && !parsedJson.ok));
+    const commentMode = !contentReady
+      ? null
+      : showsCode
+        ? "lines"
+        : ["markdown", "json", "csv", "pdf"].includes(fileKind)
+          ? "text"
+          : null;
+    const sendFileComments = (list) =>
+      sendComments(list, {
+        composerBridge,
+        conversation,
+        host,
+        title: baseName(parsed.path),
+        url: commentTargetUrl,
+        filePath: isAbs ? baseName(parsed.path) : parsed.path,
+        lines,
+      });
+
     return h(
       "div",
       { className: "bwv-panel" },
@@ -590,8 +641,15 @@ export function createFilePanel(React, deps) {
         ),
       ),
       systemOpenError ? h("div", { className: "bwv-error", role: "alert" }, systemOpenError) : null,
-      h("div", { className: "bwv-body" }, renderContent()),
+      h(
+        "div",
+        { className: "bwv-body" },
+        commentMode
+          ? h(CommentSurface, { fileKey: commentKey, mode: commentMode, lineCount: lines.length, send: sendFileComments }, renderContent())
+          : renderContent(),
+      ),
       h(CommentStrip, {
+        extraActions: commentMode ? h(CommentSummary, { fileKey: commentKey, send: sendFileComments }) : null,
         kind: "file",
         title: baseName(parsed.path),
         url: commentTargetUrl,
@@ -613,6 +671,7 @@ export function createFilePanel(React, deps) {
 export function createAttachmentPanel(React, deps) {
   const h = React.createElement;
   const CodeView = createCodeView(React);
+  const { CommentSurface, CommentSummary } = createCommentKit(React);
   const JsonViewer = createJsonViewer(React);
   const { CommentStrip } = deps;
 
@@ -707,11 +766,17 @@ export function createAttachmentPanel(React, deps) {
       };
     }, [text, rawMode, parsedJson.ok, fileName, themeType]);
 
-    const handleSelectCodeLine = React.useCallback((lineNo, lineText) => {
-      setCommentCtx((prev) => ({ lineRange: `L${lineNo}`, quote: lineText, signal: prev.signal + 1 }));
-    }, []);
+    const commentKey = `attachment:${parsed.id}`;
+    const { store: commentStore, comments, activeId } = useComments(React, commentKey);
+    const handleSelectCodeLines = React.useCallback(
+      (start, end) => commentStore.add({ kind: "lines", lines: [start, end] }),
+      [commentStore],
+    );
 
     const externalHref = entry?.url && isBrowsableWebUrl(entry.url) ? stripUrlCredentials(entry.url) : "";
+    const attachmentCommentMode = entry && !loading && !error && text ? (!rawMode && parsedJson.ok ? "text" : "lines") : null;
+    const sendAttachmentComments = (list) =>
+      sendComments(list, { composerBridge, conversation, host, title: fileName, url: externalHref, filePath: fileName, lines });
 
     const renderBody = () => {
       if (!entry) {
@@ -731,7 +796,8 @@ export function createAttachmentPanel(React, deps) {
       return h(CodeView, {
         lines,
         tokens,
-        onSelectLine: handleSelectCodeLine,
+        onSelectLines: handleSelectCodeLines,
+        commented: commentedLines(comments, activeId),
       });
     };
 
@@ -783,8 +849,15 @@ export function createAttachmentPanel(React, deps) {
             )
           : null,
       ),
-      h("div", { className: "bwv-body" }, renderBody()),
+      h(
+        "div",
+        { className: "bwv-body" },
+        attachmentCommentMode
+          ? h(CommentSurface, { fileKey: commentKey, mode: attachmentCommentMode, lineCount: lines.length, send: sendAttachmentComments }, renderBody())
+          : renderBody(),
+      ),
       h(CommentStrip, {
+        extraActions: attachmentCommentMode ? h(CommentSummary, { fileKey: commentKey, send: sendAttachmentComments }) : null,
         kind: "file",
         title: fileName,
         url: externalHref,
