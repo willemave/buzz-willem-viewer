@@ -606,7 +606,7 @@ export function createCommentKit(React) {
     );
   }
 
-  /** "N comments · M unsent" with Send all, for the comment dock. */
+  /** A bar under the view with "N comments · M unsent" and Send all, shown once there are comments. */
   function CommentSummary({ fileKey, send }) {
     const { store, comments } = useComments(React, fileKey);
     const [sending, setSending] = React.useState(false);
@@ -621,9 +621,12 @@ export function createCommentKit(React) {
     const unsent = written.filter((c) => c.status !== "sent");
     if (!written.length) return null;
     return h(
-      React.Fragment,
-      null,
+      "div",
+      { className: "bwv-comment-dock" },
       h(
+        "div",
+        { className: "bwv-row" },
+        h(
         "span",
         { className: "bwv-chip" },
         `${written.length} comment${written.length === 1 ? "" : "s"}${unsent.length ? ` · ${unsent.length} unsent` : ""}`,
@@ -651,6 +654,7 @@ export function createCommentKit(React) {
           },
           sending ? "Sending…" : "Send all to chat",
         ),
+      ),
     );
   }
 

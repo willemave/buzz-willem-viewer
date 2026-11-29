@@ -143,6 +143,24 @@ async function sendComments(comments, { composerBridge, conversation, host, titl
   return Boolean(result.ok);
 }
 
+const MAX_REPOSITORY_FOLDERS = 64;
+const REPOSITORY_LIST_TIMEOUT_MS = 3000;
+
+/** The folders in Buzz's repositories folder for this community, or none. */
+async function repositoryFolderPaths(host, scope) {
+  if (!host?.repositoryFolders || !scope) return [];
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REPOSITORY_LIST_TIMEOUT_MS);
+  try {
+    const folders = await host.repositoryFolders({ scope, viewer: "", incarnation: "" }, controller.signal);
+    return folders.map((folder) => folder.path);
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function createFilePanel(React, deps) {
   const h = React.createElement;
   const PdfViewer = createPdfViewer(React);
@@ -151,7 +169,6 @@ export function createFilePanel(React, deps) {
   const JsonViewer = createJsonViewer(React);
   const CsvView = createCsvView(React);
   const { ApprovalCard, UnresolvedRefCard } = createApprovalCards(React);
-  const { CommentStrip } = deps;
 
   return function FilePanel({ parsed, conversation, host, git, open }) {
     const { ctx, settingsStore, composerBridge, repoRegistry } = deps;
@@ -187,11 +204,6 @@ export function createFilePanel(React, deps) {
     const [loading, setLoading] = React.useState(true);
     const [error, setError] = React.useState(null);
     const [systemOpenError, setSystemOpenError] = React.useState("");
-    const [commentCtx, setCommentCtx] = React.useState(() => ({
-      lineRange: parsed.line ? (parsed.endLine ? `L${parsed.line}-L${parsed.endLine}` : `L${parsed.line}`) : "",
-      quote: "",
-      signal: 0,
-    }));
 
     // Discover workspace roots:
     // - For absolute paths: canonicalize configured workspace folders once (no git worktree waterfall)
@@ -303,18 +315,29 @@ export function createFilePanel(React, deps) {
             !explicitRef &&
             !/^Blocked\b/i.test(msg);
           if (!canSearchRepos) throw err;
-          const found = await findFileInRepos(
-            git,
-            [
-              selectedRoot,
-              ...roots.map((r) => r.dir),
-              ...repoRegistry.dirs(),
-              ...settings.extraRoots,
-              ...settings.approvedRoots,
-            ],
-            parsed.path,
-          );
-          if (!found || cancelled) throw err;
+          // Search the repositories this chat and the viewer already know first, then
+          // every repository in Buzz's repositories folder.
+          const found =
+            (await findFileInRepos(
+              git,
+              [
+                selectedRoot,
+                ...roots.map((r) => r.dir),
+                ...repoRegistry.dirs(),
+                ...settings.extraRoots,
+                ...settings.approvedRoots,
+              ],
+              parsed.path,
+            )) ||
+            (await findFileInRepos(git, await repositoryFolderPaths(host, conversation.scope), parsed.path, {
+              maxRepos: MAX_REPOSITORY_FOLDERS,
+            }));
+          if (cancelled) throw err;
+          if (!found) {
+            throw /^No workspace folder/.test(msg)
+              ? new Error(`Couldn't find ${parsed.path} in this chat's workspace or in your repositories folder.`)
+              : err;
+          }
           const res = await read(found.path, found.dir, [{ dir: found.dir }]);
           return { res, found };
         })
@@ -448,9 +471,6 @@ export function createFilePanel(React, deps) {
       [commentStore],
     );
 
-    const handleSelectPdfQuote = React.useCallback(({ lineRange, quote }) => {
-      setCommentCtx((prev) => ({ lineRange, quote, signal: prev.signal + 1 }));
-    }, []);
 
     const renderCodeView = () =>
       h(CodeView, {
@@ -507,7 +527,6 @@ export function createFilePanel(React, deps) {
         return h(PdfViewer, {
           bytes,
           fileName: baseName(parsed.path),
-          onSelectQuote: handleSelectPdfQuote,
         });
       }
 
@@ -689,21 +708,7 @@ export function createFilePanel(React, deps) {
           ? h(CommentSurface, { fileKey: commentKey, mode: commentMode, lineCount: lines.length, send: sendFileComments }, renderContent())
           : renderContent(),
       ),
-      h(CommentStrip, {
-        extraActions: commentMode ? h(CommentSummary, { fileKey: commentKey, send: sendFileComments }) : null,
-        kind: "file",
-        title: baseName(parsed.path),
-        url: commentTargetUrl,
-        filePath: isAbs ? baseName(parsed.path) : parsed.path,
-        lineRange: commentCtx.lineRange,
-        initialQuote: commentCtx.quote,
-        openSignal: commentCtx.signal,
-        scope: conversation.scope,
-        channelId: conversation.channelId,
-        threadRootId: conversation.threadRootId,
-        composerBridge,
-        host,
-      }),
+      h(CommentSummary, { fileKey: commentKey, send: sendFileComments }),
     );
   };
 }
@@ -714,7 +719,6 @@ export function createAttachmentPanel(React, deps) {
   const CodeView = createCodeView(React);
   const { CommentSurface, CommentSummary } = createCommentKit(React);
   const JsonViewer = createJsonViewer(React);
-  const { CommentStrip } = deps;
 
   return function AttachmentPanel({ parsed, conversation, host }) {
     const { attachmentStore, composerBridge } = deps;
@@ -902,18 +906,7 @@ export function createAttachmentPanel(React, deps) {
           ? h(CommentSurface, { fileKey: commentKey, mode: attachmentCommentMode, lineCount: lines.length, send: sendAttachmentComments }, renderBody())
           : renderBody(),
       ),
-      h(CommentStrip, {
-        extraActions: attachmentCommentMode ? h(CommentSummary, { fileKey: commentKey, send: sendAttachmentComments }) : null,
-        kind: "file",
-        title: fileName,
-        url: externalHref,
-        filePath: fileName,
-        scope: conversation.scope,
-        channelId: conversation.channelId,
-        threadRootId: conversation.threadRootId,
-        composerBridge,
-        host,
-      }),
+      h(CommentSummary, { fileKey: commentKey, send: sendAttachmentComments }),
     );
   };
 }

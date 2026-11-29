@@ -86,12 +86,12 @@ const MAX_SEARCH_REPOS = 24;
  * in the given repositories. Returns the first repository (in order) holding a
  * tracked or untracked file whose path is, or ends with, `relPath`.
  */
-export async function findFileInRepos(git, dirs, relPath) {
+export async function findFileInRepos(git, dirs, relPath, { maxRepos = MAX_SEARCH_REPOS } = {}) {
   const wanted = String(relPath || "").replace(/^\.\//, "");
   if (!git || !wanted || wanted.includes("\0") || /[*?[\]\\]/.test(wanted) || /(?:^|\/)\.\.(?:\/|$)/.test(wanted)) {
     return null;
   }
-  const candidates = [...new Set(dirs.filter(Boolean))].slice(0, MAX_SEARCH_REPOS);
+  const candidates = [...new Set(dirs.filter(Boolean))].slice(0, maxRepos);
   const results = await Promise.all(
     candidates.map((dir) =>
       git(["-C", gitDirArg(dir), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", `:(glob)**/${wanted}`], {

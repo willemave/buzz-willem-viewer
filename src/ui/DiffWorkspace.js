@@ -21,7 +21,6 @@ export function createDiffWorkspace(React, deps) {
   const h = React.createElement;
   const PierreDiffView = createPierreDiffView(React);
   const { CommentSurface, CommentSummary } = createCommentKit(React);
-  const { CommentStrip } = deps;
 
   return function DiffWorkspace({
     headerControls,
@@ -389,18 +388,7 @@ export function createDiffWorkspace(React, deps) {
           h("div", { className: "bwv-scroll bwv-scroll-flush" }, renderMainBody()),
         ),
       ),
-      h(CommentStrip, {
-        extraActions: h(CommentSummary, { fileKey: commentKey, send: sendDiffComments }),
-        kind: "diff",
-        title: compareLabel,
-        url: shareableLink,
-        filePath: currentFile?.path || "",
-        scope: conversation.scope,
-        channelId: conversation.channelId,
-        threadRootId: conversation.threadRootId,
-        composerBridge,
-        host,
-      }),
+      h(CommentSummary, { fileKey: commentKey, send: sendDiffComments }),
     );
   };
 }
