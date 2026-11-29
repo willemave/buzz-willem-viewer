@@ -260,34 +260,25 @@ export async function listRefs(git, dir) {
   }
 }
 
-/** Parses NUL-delimited `--name-status -z` and `--numstat -z` outputs into ChangedFile[]. */
-export function parseGitChangedFiles(nameStatusZ, numstatZ) {
-  const nameTokens = nameStatusZ ? nameStatusZ.split("\0") : [];
-  const countTokens = numstatZ ? numstatZ.split("\0") : [];
+/** Git emits raw status records first, then numstat records in the same order. */
+function parseGitChangedFiles(output) {
+  const tokens = output.split("\0");
   const files = [];
-
-  for (let n = 0, c = 0; n < nameTokens.length - 1; c++) {
-    const rawStatus = nameTokens[n++] || "M";
-    const letter = rawStatus.charAt(0);
-    const isRename = letter === "R" || letter === "C";
-    const from = isRename ? nameTokens[n++] : undefined;
-    const path = nameTokens[n++] || "";
-    const countLine = countTokens[c] || "";
-    const [added = "0", deleted = "0", inlinePath = ""] = countLine.split("\t");
-    if (!inlinePath) {
-      // Rename/copy numstat emits `added\tdeleted\t\0from\0to\0`.
-      c += 2;
-    }
-    const binary = added === "-";
-    files.push({
-      path,
-      ...(from ? { from } : {}),
-      status: STATUS_MAP[letter] || "modified",
-      additions: binary ? 0 : Number(added) || 0,
-      deletions: binary ? 0 : Number(deleted) || 0,
-      binary,
-      untracked: false,
-    });
+  let i = 0;
+  while (tokens[i]?.startsWith(":")) {
+    const status = tokens[i++].split(" ").at(-1)[0];
+    const from = status === "R" || status === "C" ? tokens[i++] : undefined;
+    const path = tokens[i++];
+    files.push({ path, from, status: STATUS_MAP[status] || "modified", untracked: false });
+  }
+  for (const file of files) {
+    const count = tokens[i++];
+    const [added, deleted] = count.split("\t", 2);
+    file.binary = added === "-";
+    file.additions = file.binary ? 0 : Number(added);
+    file.deletions = file.binary ? 0 : Number(deleted);
+    // Rename and copy counts are followed by separate old and new paths.
+    if (file.from) i += 2;
   }
   return files;
 }
@@ -309,17 +300,16 @@ export function validateGitRef(ref) {
 
 /** Resolves a validated git ref to its canonical commit SHA using `--end-of-options`. */
 async function resolveCommitSha(git, dir, ref) {
-  const safe = validateGitRef(ref);
   const sha = (
-    await git(["-C", dir, "rev-parse", "--verify", "-q", "--end-of-options", `${safe}^{commit}`])
+    await git(["-C", dir, "rev-parse", "--verify", "-q", "--end-of-options", `${ref}^{commit}`])
   ).trim();
   if (!/^[0-9a-f]{40,64}$/i.test(sha)) {
-    throw new Error(`Could not resolve git ref: ${safe}`);
+    throw new Error(`Could not resolve git ref: ${ref}`);
   }
   return sha;
 }
 
-/** Shared comparison spec resolver for listDiffFiles and loadFilePatch. */
+/** Resolve comparison endpoints once for the file list and its patches. */
 async function resolveDiffSpec(git, dir, { mode = "working", base, head } = {}) {
   const at = ["-C", dir];
   if (mode === "staged") {
@@ -328,38 +318,25 @@ async function resolveDiffSpec(git, dir, { mode = "working", base, head } = {}) 
   if (mode === "unstaged") {
     return { refArgs: [], includeUntracked: false, label: "Unstaged changes" };
   }
-  if (mode === "branch") {
-    const baseNameRef = base ? validateGitRef(base) : await resolveBaseRef(git, dir);
-    const headNameRef = head ? validateGitRef(head) : "HEAD";
+  if (mode === "branch" || (mode === "range" && base)) {
+    const baseRef = base ? validateGitRef(base) : await resolveBaseRef(git, dir);
+    const headRef = head ? validateGitRef(head) : "HEAD";
     const [baseSha, headSha] = await Promise.all([
-      resolveCommitSha(git, dir, baseNameRef),
-      resolveCommitSha(git, dir, headNameRef),
+      resolveCommitSha(git, dir, baseRef),
+      resolveCommitSha(git, dir, headRef),
     ]);
+    const separator = mode === "branch" ? "..." : "..";
     return {
-      refArgs: [`${baseSha}...${headSha}`],
+      refArgs: [baseSha + separator + headSha],
       includeUntracked: false,
-      label: `${baseNameRef}...${headNameRef}`,
+      label: baseRef + separator + headRef,
     };
   }
-  if (mode === "range" && base) {
-    const baseNameRef = validateGitRef(base);
-    const headNameRef = head ? validateGitRef(head) : "HEAD";
-    const [baseSha, headSha] = await Promise.all([
-      resolveCommitSha(git, dir, baseNameRef),
-      resolveCommitSha(git, dir, headNameRef),
-    ]);
-    return {
-      refArgs: [`${baseSha}..${headSha}`],
-      includeUntracked: false,
-      label: `${baseNameRef}..${headNameRef}`,
-    };
-  }
-  const hasHead = await git([...at, "rev-parse", "--verify", "-q", "HEAD"]).then(
-    () => true,
-    () => false,
-  );
+  const headSha = (await git([...at, "rev-parse", "--verify", "-q", "HEAD"], { acceptExitCodes: [0, 1] })).trim();
+  // Before the first commit, compare all working content against Git's empty tree.
+  const baseline = headSha || (await git([...at, "hash-object", "-t", "tree", "--stdin"])).trim();
   return {
-    refArgs: hasHead ? ["HEAD"] : ["--cached"],
+    refArgs: [baseline],
     includeUntracked: true,
     label: "Working tree",
   };
@@ -374,12 +351,10 @@ export async function listDiffFiles(git, dir, options = {}) {
   const pathspec =
     filterFiles.length > 0 ? ["--", ...filterFiles.map((f) => `:(top,literal)${f}`)] : [];
 
-  const [nameStatus, numstat] = await Promise.all([
-    git([...at, ...baseArgs, "--name-status", ...pathspec], { limit: MAX_LIST_BYTES }),
-    git([...at, ...baseArgs, "--numstat", ...pathspec], { limit: MAX_LIST_BYTES }),
-  ]);
-
-  const files = parseGitChangedFiles(nameStatus, numstat);
+  const raw = await git([...at, ...baseArgs, "--raw", "--numstat", ...pathspec], {
+    limit: MAX_LIST_BYTES * 2,
+  });
+  const files = parseGitChangedFiles(raw);
 
   if (spec.includeUntracked) {
     try {
@@ -404,7 +379,7 @@ export async function listDiffFiles(git, dir, options = {}) {
     }
   }
 
-  return { files, label: spec.label };
+  return { files, label: spec.label, comparison: { dir, refArgs: spec.refArgs } };
 }
 
 /** Builds a synthetic unified patch for an untracked file from its UTF-8 content. */
@@ -434,7 +409,7 @@ export function buildUntrackedPatch(filePath, bytes) {
 }
 
 /** Loads a single file's unified patch for the given worktree & comparison mode. */
-export async function loadFilePatch(git, host, dir, file, options = {}) {
+export async function loadFilePatch(git, host, { dir, refArgs }, file) {
   if (file.binary) return { binary: true, truncated: false, patch: "" };
 
   if (file.untracked) {
@@ -462,7 +437,6 @@ export async function loadFilePatch(git, host, dir, file, options = {}) {
   }
 
   const at = ["-C", dir];
-  const spec = await resolveDiffSpec(git, dir, options);
   const flags = [
     "diff",
     "--patch",
@@ -478,7 +452,7 @@ export async function loadFilePatch(git, host, dir, file, options = {}) {
     .filter(Boolean)
     .map((p) => `:(top,literal)${p}`);
 
-  const patch = await git([...at, ...flags, ...spec.refArgs, "--", ...paths], {
+  const patch = await git([...at, ...flags, ...refArgs, "--", ...paths], {
     limit: MAX_PATCH_BYTES,
   });
   return { binary: false, truncated: false, patch };

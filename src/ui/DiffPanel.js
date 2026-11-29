@@ -59,11 +59,8 @@ export function createDiffPanel(React, deps) {
     const [refs, setRefs] = React.useState([]);
     const [refreshTick, setRefreshTick] = React.useState(0);
 
-    const [files, setFiles] = React.useState([]);
-    // Tracks the exact approved canonical repo that produced `files` so patch loading
-    // never runs with a stale file list against a newly selected unapproved repo.
-    const [approvedListRepo, setApprovedListRepo] = React.useState("");
-    const [compareLabel, setCompareLabel] = React.useState("");
+    const [fileList, setFileList] = React.useState({ files: [] });
+    const { files, label: compareLabel, comparison } = fileList;
     const [activeFile, setActiveFile] = React.useState(parsed?.file || "");
     const [loadingFiles, setLoadingFiles] = React.useState(true);
     const [listError, setListError] = React.useState(null);
@@ -202,8 +199,7 @@ export function createDiffPanel(React, deps) {
       setLoadingFiles(true);
       setListError(null);
       setPendingApproval(null);
-      setApprovedListRepo("");
-      setFiles([]);
+      setFileList({ files: [] });
 
       (async () => {
         if (isChatDiff) {
@@ -213,8 +209,7 @@ export function createDiffPanel(React, deps) {
           }
           const summary = summarizePatchFiles(entry.patch);
           if (cancelled) return;
-          setFiles(summary);
-          setCompareLabel(entry.label || "Shared chat patch");
+          setFileList({ files: summary, label: entry.label || "Shared chat patch" });
           setActiveFile((prev) =>
             summary.some((f) => f.path === prev) ? prev : summary[0]?.path || "",
           );
@@ -244,8 +239,7 @@ export function createDiffPanel(React, deps) {
           }
           const text = new TextDecoder("utf-8", { fatal: false }).decode(res.bytes);
           const summary = summarizePatchFiles(text);
-          setFiles(summary);
-          setCompareLabel(baseName(parsed.path));
+          setFileList({ files: summary, label: baseName(parsed.path) });
           setActiveFile((prev) =>
             summary.some((f) => f.path === prev) ? prev : summary[0]?.path || "",
           );
@@ -257,8 +251,7 @@ export function createDiffPanel(React, deps) {
           throw new Error("Git process access requires Buzz desktop.");
         }
         if (!selectedRepo) {
-          setFiles([]);
-          setCompareLabel("No workspace repository found");
+          setFileList({ files: [], label: "No workspace repository found" });
           setLoadingFiles(false);
           return;
         }
@@ -272,7 +265,6 @@ export function createDiffPanel(React, deps) {
         if (!repoCheck.approved) {
           if (!cancelled) {
             setPendingApproval({ root: repoCheck.canonical, detail: selectedRepo });
-            setFiles([]);
             setLoadingFiles(false);
           }
           return;
@@ -286,9 +278,7 @@ export function createDiffPanel(React, deps) {
           filterFiles,
         });
         if (cancelled) return;
-        setApprovedListRepo(repoCheck.canonical);
-        setFiles(result.files);
-        setCompareLabel(result.label);
+        setFileList(result);
         setActiveFile((prev) => {
           if (parsed?.file && result.files.some((f) => f.path === parsed.file)) return parsed.file;
           if (prev && result.files.some((f) => f.path === prev)) return prev;
@@ -298,7 +288,6 @@ export function createDiffPanel(React, deps) {
       })().catch((err) => {
         if (!cancelled) {
           setListError(err instanceof Error ? err.message : String(err));
-          setFiles([]);
           setLoadingFiles(false);
         }
       });
@@ -348,17 +337,13 @@ export function createDiffPanel(React, deps) {
         setPatchLoading(false);
         return;
       }
-      if (!git || !approvedListRepo) return;
+      if (!git || !comparison) return;
 
       let cancelled = false;
       setPatchLoading(true);
       setPatchError(null);
       setPatchTruncated(false);
-      loadFilePatch(git, ctx.host, approvedListRepo, currentFile, {
-        mode,
-        base: baseRef || undefined,
-        head: headRef || "HEAD",
-      })
+      loadFilePatch(git, ctx.host, comparison, currentFile)
         .then((res) => {
           if (cancelled) return;
           setPatchBinary(Boolean(res.binary));
@@ -377,7 +362,7 @@ export function createDiffPanel(React, deps) {
       return () => {
         cancelled = true;
       };
-    }, [currentFile, pendingApproval, loadingFiles, isChatDiff, isDiffFile, approvedListRepo, mode, baseRef, headRef, refreshTick]);
+    }, [currentFile, pendingApproval, loadingFiles, isChatDiff, isDiffFile, comparison]);
 
     const totals = React.useMemo(() => {
       let add = 0;
@@ -678,15 +663,15 @@ export function createDiffPanel(React, deps) {
             },
             "Split",
           ),
-          !isChatDiff && !isDiffFile && approvedListRepo && currentFile && currentFile.status !== "deleted" && open
+          !isChatDiff && !isDiffFile && comparison && currentFile && currentFile.status !== "deleted" && open
             ? h(
                 "button",
                 {
                   type: "button",
                   className: "bwv-btn",
                   onClick: () => {
-                    const ref = opaqueRepoId(approvedListRepo);
-                    repoRegistry.remember(ref, approvedListRepo);
+                    const ref = opaqueRepoId(comparison.dir);
+                    repoRegistry.remember(ref, comparison.dir);
                     open(buildFileTarget({ path: currentFile.path, ref }));
                   },
                 },

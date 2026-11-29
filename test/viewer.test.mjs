@@ -198,6 +198,11 @@ test("git: discovers linked worktrees and computes staged, unstaged, untracked, 
     writeFileSync(join(mainRepo, "app.ts"), "export const a = 1;\n");
     writeFileSync(join(mainRepo, "old.txt"), "rename me\n");
     runGit(mainRepo, ["add", "."]);
+    const git = createGitRunner(createHostSpawn());
+    writeFileSync(join(mainRepo, "old.txt"), "rename me\nworking edit\n");
+    const unborn = await listDiffFiles(git, mainRepo, { mode: "working" });
+    assert.equal(unborn.files.find((f) => f.path === "old.txt").additions, 2);
+    writeFileSync(join(mainRepo, "old.txt"), "rename me\n");
     runGit(mainRepo, ["commit", "-m", "initial"]);
 
     // Add a linked worktree on a feature branch with a committed change + working edits.
@@ -212,7 +217,6 @@ test("git: discovers linked worktrees and computes staged, unstaged, untracked, 
     writeFileSync(join(linkedWt, "untracked.md"), "# New note\nLine 2\n");
     writeFileSync(join(linkedWt, "blob.bin"), Buffer.from([0, 1, 2, 3, 0, 255]));
 
-    const git = createGitRunner(createHostSpawn());
     const worktrees = await discoverWorktrees(git, [mainRepo]);
     assert.equal(worktrees.length, 2);
     assert.ok(worktrees.some((w) => w.branch === "main"));
@@ -228,14 +232,24 @@ test("git: discovers linked worktrees and computes staged, unstaged, untracked, 
     assert.equal(staged.files.length, 1);
     assert.equal(staged.files[0].status, "renamed");
     assert.equal(staged.files[0].path, "renamed.txt");
+    assert.equal(staged.files[0].from, "old.txt");
+    assert.equal(staged.files[0].additions, 0);
+    assert.equal(staged.files[0].deletions, 0);
 
     const unstaged = await listDiffFiles(git, wtDir, { mode: "unstaged" });
     assert.equal(unstaged.files.length, 1);
     assert.equal(unstaged.files[0].path, "app.ts");
+    assert.equal(unstaged.files[0].additions, 1);
+    assert.equal(unstaged.files[0].deletions, 1);
 
     const branch = await listDiffFiles(git, wtDir, { mode: "branch", base: "main", head: "HEAD" });
     assert.equal(branch.files.length, 1);
     assert.equal(branch.files[0].path, "app.ts");
+
+    // The selected branch can move while a reader browses the current file list.
+    runGit(wtDir, ["commit", "--only", "-m", "move branch tip", "app.ts"]);
+    const listedPatch = await loadFilePatch(git, null, branch.comparison, branch.files[0]);
+    assert.match(listedPatch.patch, /\+export const a = 2;/);
 
     // Verify synthetic untracked patch & binary detection.
     const hostMock = {
@@ -246,12 +260,12 @@ test("git: discovers linked worktrees and computes staged, unstaged, untracked, 
       },
     };
     const untrackedFile = working.files.find((f) => f.path === "untracked.md");
-    const untrackedPatch = await loadFilePatch(git, hostMock, wtDir, untrackedFile, { mode: "working" });
+    const untrackedPatch = await loadFilePatch(git, hostMock, working.comparison, untrackedFile);
     assert.equal(untrackedPatch.binary, false);
     assert.match(untrackedPatch.patch, /\+# New note/);
 
     const binaryFile = working.files.find((f) => f.path === "blob.bin");
-    const binaryPatch = await loadFilePatch(git, hostMock, wtDir, binaryFile, { mode: "working" });
+    const binaryPatch = await loadFilePatch(git, hostMock, working.comparison, binaryFile);
     assert.equal(binaryPatch.binary, true);
 
     assert.equal(buildUntrackedPatch("bin", new Uint8Array([0, 1, 2])), null);
