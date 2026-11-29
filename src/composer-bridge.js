@@ -124,10 +124,17 @@ export function createByteLruCache({ maxEntries = 50, maxTotalBytes = 10 * 1024 
   };
 }
 
-/** Tracks mounted conversation composers strictly scoped by exact (scope, channelId, threadRootId). */
+/**
+ * Tracks mounted conversation composers scoped by (scope, channelId, threadRootId).
+ * Keeps closed thread composers isolated from the channel draft while allowing links
+ * opened from top-level channel/Solo messages (whose `context.rootId` is the message's own ID)
+ * to deliver straight into the mounted channel/Solo composer.
+ */
 export function createComposerBridge() {
   const handles = new Map();
+  const seenThreads = new Set();
   const listeners = new Set();
+  const MAX_SEEN_THREADS = 2000;
 
   const keyFor = (scope, channelId, threadRootId) =>
     `${scope || ""}::${channelId || ""}::${threadRootId || ""}`;
@@ -138,6 +145,15 @@ export function createComposerBridge() {
   function register(scope, channelId, threadRootId, handle) {
     const key = keyFor(scope, channelId, threadRootId);
     handles.set(key, handle);
+    if (threadRootId) {
+      seenThreads.delete(key);
+      seenThreads.add(key);
+      while (seenThreads.size > MAX_SEEN_THREADS) {
+        const oldest = seenThreads.values().next().value;
+        if (oldest !== undefined) seenThreads.delete(oldest);
+        else break;
+      }
+    }
     notify();
     return () => {
       if (handles.get(key) === handle) {
@@ -148,15 +164,27 @@ export function createComposerBridge() {
   }
 
   /**
-   * Resolves a mounted composer strictly by exact (scope, channelId, threadRootId).
-   * Never crosses scopes and never falls back from a thread/message rootId to the channel draft;
-   * ambiguous or closed destinations stay in the viewer with Copy.
+   * Resolves a mounted composer within the exact (scope, channelId).
+   * - If an exact thread composer is mounted, delivers there.
+   * - If `threadRootId` was a mounted thread that has since closed (`seenThreads`), refuses
+   *   to fall back to the channel composer so closed thread comments never leak.
+   * - If `threadRootId` never had a thread composer (top-level channel/Solo message `row.id`),
+   *   delivers into the mounted channel/Solo composer.
    */
   function resolve(scope, channelId, threadRootId) {
     if (!scope || !channelId) return undefined;
-    const exact = handles.get(keyFor(scope, channelId, threadRootId || ""));
-    if (!exact || exact.disabled) return undefined;
-    return { handle: exact, destination: threadRootId ? "thread" : "channel" };
+    const exactKey = keyFor(scope, channelId, threadRootId || "");
+    const exact = handles.get(exactKey);
+    if (exact && !exact.disabled) {
+      return { handle: exact, destination: threadRootId ? "thread" : "channel" };
+    }
+    if (threadRootId && !seenThreads.has(exactKey)) {
+      const channel = handles.get(keyFor(scope, channelId, ""));
+      if (channel && !channel.disabled) {
+        return { handle: channel, destination: "channel" };
+      }
+    }
+    return undefined;
   }
 
   function destinationKind(scope, channelId, threadRootId) {

@@ -274,14 +274,15 @@ export const VIEWER_CSS = `
 
 .bwv-btn-active,
 .bwv-btn-primary {
-  background: var(--affordance-prominent, #2563eb);
-  border-color: var(--affordance-prominent, #2563eb);
-  color: var(--text-on-prominent, #fff);
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #ffffff;
 }
 
 .bwv-btn-primary:hover:not(:disabled) {
-  filter: brightness(1.08);
-  background: var(--affordance-prominent, #2563eb);
+  background: #1d4ed8;
+  border-color: #1d4ed8;
+  color: #ffffff;
 }
 
 .bwv-body {

@@ -607,15 +607,16 @@ test("composer-bridge: strictly enforces session scope and thread isolation, str
   });
   assert.equal(closedOnlyThread.mode, "clipboard");
 
-  // Never-mounted thread/message rootId MUST NOT fall back into the channel composer.
-  const neverMountedThread = await bridge.deliver({
+  // A top-level channel/Solo message rootId (never mounted as a thread composer) delivers to the active channel draft.
+  const topLevelMessageLink = await bridge.deliver({
     scope: "scope-a",
     channelId: "chan-1",
-    threadRootId: "never-mounted-thread-id",
+    threadRootId: "top-level-message-id",
     text: block,
     host: { writeClipboardText: async (t) => (copied = t) },
   });
-  assert.equal(neverMountedThread.mode, "clipboard");
+  assert.equal(topLevelMessageLink.mode, "composer");
+  assert.equal(topLevelMessageLink.destination, "channel");
 
   // Confirmed top-level channel destination (empty threadRootId) reaches channel draft.
   const topLevel = await bridge.deliver({
@@ -666,6 +667,7 @@ test("built plugin.js: loads cleanly as ESM and registers all Buzz contributions
   }
   const mod = await import("../plugin.js");
   assert.ok(Array.isArray(mod.inject));
+  assert.ok(mod.inject.includes("relay"), "relay must be injected so panel scope, Canvas folders, and composer bridge work");
   assert.equal(typeof mod.apply, "function");
 
   const panels = [];

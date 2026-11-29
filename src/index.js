@@ -74,7 +74,7 @@ function createRuntimeStore(initial) {
   };
 }
 
-export const inject = ["react", "panels", "conversation"];
+export const inject = ["react", "panels", "conversation", "relay"];
 
 export function apply(ctx) {
   const React = ctx.react;
@@ -85,10 +85,11 @@ export function apply(ctx) {
   const attachmentStore = createAttachmentStore();
   const repoRegistry = createRepoRegistry();
 
-  // Reactive capability store so panels immediately adopt replaced or retired host/browser providers.
+  // Reactive capability store so panels immediately adopt replaced or retired host/browser/relay state.
   const runtimeStore = createRuntimeStore({
     host: ctx.host || null,
     git: ctx.host?.spawn ? createGitRunner(ctx.host.spawn.bind(ctx.host)) : null,
+    scope: ctx.relay?.snapshot?.()?.scope || "",
     browser: {
       available: Boolean(ctx.browser?.available),
       View: ctx.browser?.View || null,
@@ -116,7 +117,16 @@ export function apply(ctx) {
 
   ctx.effect(() => {
     const removeStyles = injectViewerStyles();
+    const syncRelayScope = () => {
+      const nextScope = ctx.relay?.snapshot?.()?.scope || "";
+      if (runtimeStore.snapshot().scope !== nextScope) {
+        runtimeStore.update({ scope: nextScope });
+      }
+    };
+    syncRelayScope();
+    const unsubRelay = ctx.relay?.subscribe?.(syncRelayScope);
     return () => {
+      unsubRelay?.();
       removeStyles();
       cleanupPdfWorker();
       clearAllCommentStores();
@@ -173,9 +183,9 @@ export function apply(ctx) {
     // Let BrowserHostView own the live webpage tab title for browser tabs.
     ctx.panels.useTabTitle?.(tabTitle);
 
-    const scope = channelContext?.scope || ctx.relay?.snapshot?.()?.scope;
+    const scope = channelContext?.scope || runtime.scope || ctx.relay?.snapshot?.()?.scope;
     const channelId = context?.channelId || channelContext?.channelId;
-    const threadRootId = context?.rootId || channelContext?.threadId;
+    const threadRootId = channelContext?.threadId || context?.rootId;
     const conversation = React.useMemo(
       () => ({ scope, channelId, threadRootId }),
       [scope, channelId, threadRootId],
