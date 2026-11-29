@@ -652,7 +652,6 @@ export function ensureGitHeader(patchChunk, fallbackPath = "file.txt", status = 
 }
 
 const BUZZ_MEDIA_PATH_RE = /\/media\/[0-9a-f]{64}\.[a-z0-9]+$/i;
-const JSON_FILE_NAME_RE = /\.(?:json|jsonl|ndjson|geojson)$/i;
 const JSON_MIME_RE = /^(?:application\/(?:json|ld\+json|geo\+json|x-ndjson|jsonl|problem\+json)|text\/json)(?:\s*;|$)/i;
 
 function cleanInlineCandidate(raw) {
@@ -675,58 +674,118 @@ function isMediaEmbedUrl(rawUrl) {
   }
 }
 
-/** Returns true when a Buzz file attachment is a JSON / JSONL / NDJSON / GeoJSON file. */
-export function isJsonAttachment(attachment) {
-  if (!attachment || attachment.kind !== "file") return false;
-  if (typeof attachment.name === "string" && JSON_FILE_NAME_RE.test(attachment.name.trim())) {
-    return true;
+const VIEWABLE_ATTACHMENT_KINDS = new Set(["markdown", "pdf", "html", "json", "csv", "diff", "code"]);
+const MIME_TO_KIND = [
+  [JSON_MIME_RE, "json"],
+  [/^text\/(?:markdown|x-markdown)(?:\s*;|$)/i, "markdown"],
+  [/^application\/pdf(?:\s*;|$)/i, "pdf"],
+  [/^text\/html(?:\s*;|$)/i, "html"],
+  [/^text\/(?:csv|tab-separated-values)(?:\s*;|$)/i, "csv"],
+  [/^text\/(?:x-diff|x-patch)(?:\s*;|$)/i, "diff"],
+  [/^(?:text\/(?:plain|css|javascript|xml|yaml|x-[a-z0-9.+_-]+)|application\/(?:xml|javascript|typescript|x-yaml|yaml|toml))(?:\s*;|$)/i, "code"],
+];
+
+/** Classifies a Buzz file attachment into a supported viewer fileKind, or "" if not viewable inline. */
+export function classifyAttachment(attachment) {
+  if (!attachment || attachment.kind !== "file") return "";
+  if (typeof attachment.name === "string" && attachment.name.trim()) {
+    const byName = classifyPath(attachment.name.trim());
+    if (VIEWABLE_ATTACHMENT_KINDS.has(byName)) return byName;
   }
-  if (typeof attachment.mime === "string" && JSON_MIME_RE.test(attachment.mime.trim())) {
-    return true;
+  if (typeof attachment.mime === "string" && attachment.mime.trim()) {
+    const mime = attachment.mime.trim();
+    for (const [re, kind] of MIME_TO_KIND) {
+      if (re.test(mime)) return kind;
+    }
   }
   if (typeof attachment.url === "string") {
     try {
-      const pathname = new URL(attachment.url).pathname;
-      if (JSON_FILE_NAME_RE.test(pathname)) return true;
+      const byUrl = classifyPath(new URL(attachment.url).pathname);
+      if (VIEWABLE_ATTACHMENT_KINDS.has(byUrl)) return byUrl;
     } catch {
       // Ignore malformed attachment URLs.
     }
   }
-  return false;
+  return "";
+}
+
+/** Returns true when a Buzz file attachment can be opened directly in Willem Viewer. */
+export function isViewableAttachment(attachment) {
+  return Boolean(classifyAttachment(attachment));
+}
+
+/** Returns true when a Buzz file attachment is a JSON / JSONL / NDJSON / GeoJSON file. */
+export function isJsonAttachment(attachment) {
+  return classifyAttachment(attachment) === "json";
 }
 
 const OS_ABS_PATH_PREFIX_RE = /^\/(?:Users|home|tmp|var|opt|etc|Volumes|private)\//;
 
-/**
- * Resolves the text inside an inline `code` span into a clickable viewer target
- * (web URL, viewer:// link, or local/relative file path). Returns null for ordinary code tokens.
- */
-// `owner/repo` in backticks links to GitHub, except where the first segment is a
-// common folder, branch prefix or MIME type, which read as paths or branch names.
-const GITHUB_REPO_RE = /^([A-Za-z0-9][A-Za-z0-9-]{0,38})\/([A-Za-z0-9._-]{1,100})$/;
+// Local Git branch names discovered from worktrees on this machine, so they are never mislinked as GitHub repos.
+const knownLocalBranches = new Set();
+
+export function rememberLocalBranch(branch) {
+  const clean = typeof branch === "string" ? branch.trim().toLowerCase() : "";
+  if (!clean || !clean.includes("/")) return;
+  knownLocalBranches.add(clean);
+  if (knownLocalBranches.size > 500) {
+    const oldest = knownLocalBranches.values().next().value;
+    if (oldest !== undefined) knownLocalBranches.delete(oldest);
+  }
+}
+
+export function clearLocalBranches() {
+  knownLocalBranches.clear();
+}
+
+// `owner/repo` (or `owner/repo#123`) in backticks links to GitHub, except where the first segment is a
+// common folder, branch prefix, agent name, MIME type, known local branch, or surrounded by branch prose.
+const GITHUB_REPO_RE = /^([A-Za-z0-9][A-Za-z0-9-]{0,38})\/([A-Za-z0-9._-]{1,100})(?:#(\d+))?$/;
 const NOT_GITHUB_OWNERS = new Set([
   "src", "lib", "libs", "test", "tests", "spec", "docs", "doc", "app", "apps", "packages", "pkg", "cmd",
   "bin", "dist", "build", "out", "scripts", "public", "static", "assets", "config", "configs", "components",
   "ui", "api", "internal", "examples", "example", "vendor", "tmp", "temp", "data", "fixtures", "node_modules",
   "origin", "upstream", "refs", "heads", "feat", "feature", "features", "fix", "bugfix", "hotfix", "release",
-  "chore", "wip", "main", "master", "dev", "application", "text", "image", "audio", "video", "font",
+  "chore", "refactor", "perf", "ci", "revert", "wip", "exp", "experiment", "draft", "ops", "user",
+  "main", "master", "dev", "application", "text", "image", "audio", "video", "font",
   "multipart", "model", "message", "and", "or",
+  "codex", "claude", "goose", "agent", "bot", "vader", "art", "daneel", "luke", "honey", "fizz", "pollen",
 ]);
 
-/** The GitHub URL for a backticked `owner/repo`, or null. */
-export function githubRepoUrl(candidate) {
+const EXPLICIT_BRANCH_BEFORE_RE =
+  /(?:\b(?:branch|branches|worktree|worktrees|checkout|rebased?(?:\s+onto)?|merged?(?:\s+(?:into|from))?|pushed(?:\s+to)?|pulled(?:\s+from)?|switched(?:\s+to)?)\s*[(["']?\s*|\b[0-9a-f]{7,40}\s*[(,:–—-]\s*)$/i;
+const SOFT_BRANCH_BEFORE_RE = /(?:\b(?:on|onto|from)\s*[(["']?\s*)$/i;
+const BRANCH_AFTER_RE = /^\s*[)"']?\s*(?:branch|branches|worktree|worktrees|commits?)\b/i;
+const REPO_CONTEXT_RE =
+  /\b(?:repos?|repositor(?:y|ies)|github|cloned?|installed?|forked?|packages?|issues?|prs?|pull\s+requests?)\b/i;
+
+function looksLikeBranchContext(beforeText, afterText) {
+  const before = typeof beforeText === "string" ? beforeText.slice(-64) : "";
+  const after = typeof afterText === "string" ? afterText.slice(0, 32) : "";
+  if (EXPLICIT_BRANCH_BEFORE_RE.test(before) || BRANCH_AFTER_RE.test(after)) return true;
+  if (!SOFT_BRANCH_BEFORE_RE.test(before)) return false;
+  const currentSentence = before.split(/[.!?\n]/).pop() || "";
+  return !REPO_CONTEXT_RE.test(currentSentence);
+}
+
+/** The GitHub URL for a backticked `owner/repo` (or `owner/repo#123`), or null. */
+export function githubRepoUrl(candidate, { beforeText = "", afterText = "" } = {}) {
   const match = GITHUB_REPO_RE.exec(candidate);
   if (!match) return null;
-  const [, owner, rawRepo] = match;
-  if (NOT_GITHUB_OWNERS.has(owner.toLowerCase())) return null;
+  const [, owner, rawRepo, issueNum] = match;
   const repo = rawRepo.replace(/\.git$/i, "");
   if (!repo || repo === "." || repo === "..") return null;
   // A repo segment with a known file extension reads as a path (`docs/README.md`).
   if (classifyPath(rawRepo) !== "unknown") return null;
+  // Explicit `owner/repo#123` shorthand always resolves to GitHub.
+  if (issueNum) return `https://github.com/${owner}/${repo}/issues/${issueNum}`;
+  if (NOT_GITHUB_OWNERS.has(owner.toLowerCase())) return null;
+  if (knownLocalBranches.has(`${owner}/${repo}`.toLowerCase())) return null;
+  if (looksLikeBranchContext(beforeText, afterText)) return null;
   return `https://github.com/${owner}/${repo}`;
 }
 
-export function resolveBacktickTarget(rawText, { allowLocal = true } = {}) {
+export function resolveBacktickTarget(rawText, { allowLocal = true, beforeText = "", afterText = "" } = {}) {
   if (typeof rawText !== "string") return null;
   if (rawText.includes("\n") || rawText.includes("\r")) return null;
   const candidate = cleanInlineCandidate(rawText);
@@ -742,7 +801,7 @@ export function resolveBacktickTarget(rawText, { allowLocal = true } = {}) {
   }
 
   // Resolve backticked `owner/repo` to GitHub regardless of allowLocal since it opens a web URL.
-  const github = githubRepoUrl(candidate);
+  const github = githubRepoUrl(candidate, { beforeText, afterText });
   if (github) {
     return { kind: "browser", target: buildBrowserTarget(github), title: github };
   }

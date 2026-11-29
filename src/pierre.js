@@ -217,6 +217,12 @@ function extractPatchLineText(fileDiff, range) {
   return collected.slice(0, 18).join("\n");
 }
 
+function annotationsForFile(list, fileName, multiFile) {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  if (!multiFile) return list;
+  return list.filter((ann) => !ann?.metadata?.filePath || ann.metadata.filePath === fileName);
+}
+
 /** React component wrapping @pierre/diffs core FileDiff without bundling React. */
 export function createPierreDiffView(React) {
   const h = React.createElement;
@@ -308,8 +314,13 @@ export function createPierreDiffView(React) {
                   });
                 },
               });
-              instance.render({ fileDiff, containerWrapper: slot, lineAnnotations: annotationsRef.current ?? [] });
-              instances.push(instance);
+              const targetName = fileDiff.name || filePath || "";
+              instance.render({
+                fileDiff,
+                containerWrapper: slot,
+                lineAnnotations: annotationsForFile(annotationsRef.current, targetName, parsedFiles.length > 1),
+              });
+              instances.push({ instance, fileName: targetName });
             }
           } catch {
             if (!disposed) setFailed(true);
@@ -320,9 +331,9 @@ export function createPierreDiffView(React) {
       return () => {
         disposed = true;
         instancesRef.current = [];
-        for (const inst of instances) {
+        for (const { instance } of instances) {
           try {
-            inst.cleanUp?.();
+            instance.cleanUp?.();
           } catch {
             // Ignore cleanup errors on unmount.
           }
@@ -333,9 +344,10 @@ export function createPierreDiffView(React) {
 
     // Comment annotations follow the comments without re-rendering the diff.
     React.useEffect(() => {
-      for (const instance of instancesRef.current) {
+      const multiFile = instancesRef.current.length > 1;
+      for (const { instance, fileName } of instancesRef.current) {
         try {
-          instance.setLineAnnotations?.(annotations ?? []);
+          instance.setLineAnnotations?.(annotationsForFile(annotations, fileName, multiFile));
           instance.rerender?.();
         } catch {
           // Ignore annotation rerender errors on disposed diff instances.

@@ -17,20 +17,23 @@ import {
   buildChatDiffTarget,
   buildDiffTarget,
   buildFileTarget,
+  classifyAttachment,
+  clearLocalBranches,
   countPatchFiles,
   DIFF_PREFIX,
   extractChatDiffs,
   findInlinePathRanges,
   isBrowsableWebUrl,
-  isJsonAttachment,
+  isViewableAttachment,
   parseViewerTarget,
   resolveBacktickTarget,
 } from "./targets.js";
+import { createAttachmentPanel } from "./ui/AttachmentPanel.js";
 import { createBrowserPanel } from "./ui/BrowserPanel.js";
 import { createCommentStrip } from "./ui/CommentStrip.js";
 import { clearAllCommentStores } from "./ui/comments.js";
 import { createDiffPanel } from "./ui/DiffPanel.js";
-import { createAttachmentPanel, createFilePanel } from "./ui/FilePanel.js";
+import { createFilePanel } from "./ui/FilePanel.js";
 import { createSettingsCard } from "./ui/SettingsCard.js";
 import { injectViewerStyles } from "./ui/styles.js";
 
@@ -44,7 +47,7 @@ const BADGE_LABELS = Object.freeze({
   diff: "DIFF",
   "chat-diff": "DIFF",
   "diff-file": "DIFF",
-  attachment: "JSON",
+  attachment: "FILE",
   markdown: "MD",
   pdf: "PDF",
   html: "HTML",
@@ -57,6 +60,65 @@ const BADGE_LABELS = Object.freeze({
   unknown: "FILE",
   browser: "WEB",
 });
+
+const INLINE_WRAPPER_TAGS = new Set(["SPAN", "STRONG", "B", "EM", "I", "MARK", "DEL", "S", "SMALL"]);
+const INLINE_PHRASING_TAGS = new Set([
+  ...INLINE_WRAPPER_TAGS,
+  "CODE",
+  "A",
+  "ABBR",
+  "SUB",
+  "SUP",
+  "U",
+  "TIME",
+]);
+
+function readSiblingText(el, direction, maxChars) {
+  const prop = direction === "before" ? "previousSibling" : "nextSibling";
+  let out = "";
+  let current = el;
+  for (let depth = 0; depth < 2 && current; depth++) {
+    let node = current[prop];
+    let steps = 0;
+    while (node && steps < 6 && out.length < maxChars) {
+      if (node.nodeType === 3) {
+        const chunk = node.nodeValue || "";
+        out = direction === "before" ? chunk + out : out + chunk;
+      } else if (node.nodeType === 1 && INLINE_PHRASING_TAGS.has(node.tagName)) {
+        const chunk = node.textContent || "";
+        out = direction === "before" ? chunk + out : out + chunk;
+      } else {
+        return direction === "before" ? out.slice(-maxChars) : out.slice(0, maxChars);
+      }
+      node = node[prop];
+      steps++;
+    }
+    if (out.length >= maxChars) break;
+    const parent = current.parentElement;
+    if (!parent || !INLINE_WRAPPER_TAGS.has(parent.tagName)) break;
+    current = parent;
+  }
+  return direction === "before" ? out.slice(-maxChars) : out.slice(0, maxChars);
+}
+
+function attachmentTypeLabel(fileKind, fileName) {
+  switch (fileKind) {
+    case "markdown":
+      return "Markdown file";
+    case "pdf":
+      return "PDF file";
+    case "html":
+      return "HTML file";
+    case "json":
+      return /\.(?:jsonl|ndjson)$/i.test(fileName) ? "JSONL file" : "JSON file";
+    case "csv":
+      return /\.tsv$/i.test(fileName) ? "TSV file" : "CSV file";
+    case "diff":
+      return "Diff file";
+    default:
+      return /\.(?:txt|log)$/i.test(fileName) ? "Text file" : "Code file";
+  }
+}
 
 function createRuntimeStore(initial) {
   let state = initial;
@@ -130,6 +192,7 @@ export function apply(ctx) {
       removeStyles();
       cleanupPdfWorker();
       clearAllCommentStores();
+      clearLocalBranches();
       try {
         disposeHighlighter?.();
       } catch {
@@ -174,7 +237,7 @@ export function apply(ctx) {
       if (!parsed || parsed.kind === "browser") return undefined;
       if (parsed.kind === "diff") return parsed.file ? `Diff · ${baseName(parsed.file)}` : "Changes";
       if (parsed.kind === "chat-diff") return "Chat diff";
-      if (parsed.kind === "attachment") return attachmentStore.get(parsed.id)?.name || "JSON";
+      if (parsed.kind === "attachment") return attachmentStore.get(parsed.id)?.name || "File";
       if (parsed.kind === "diff-file") return `Diff · ${baseName(parsed.path)}`;
       if (parsed.kind === "file") return baseName(parsed.path) || "File";
       return "Viewer";
@@ -211,6 +274,7 @@ export function apply(ctx) {
         parsed,
         conversation,
         host: runtime.host,
+        open: context?.open,
       });
     }
     if (parsed.kind === "file") {
@@ -459,7 +523,11 @@ export function apply(ctx) {
             if (codeEl.closest("pre, a, button, [contenteditable='true'], [contenteditable='']")) continue;
             if (codeEl.closest("[data-message-id]") !== rowEl) continue;
             const text = codeEl.textContent || "";
-            const hit = resolveBacktickTarget(text, { allowLocal });
+            const needsProseContext =
+              text.includes("/") && !text.includes("://") && !text.startsWith("/") && !text.startsWith(".");
+            const beforeText = needsProseContext ? readSiblingText(codeEl, "before", 64) : "";
+            const afterText = needsProseContext ? readSiblingText(codeEl, "after", 32) : "";
+            const hit = resolveBacktickTarget(text, { allowLocal, beforeText, afterText });
             if (!hit) continue;
             seen.add(codeEl);
 
@@ -540,20 +608,22 @@ export function apply(ctx) {
     },
   });
 
-  // 5c. Attached JSON / JSONL / GeoJSON file viewer via Buzz's native FileCard preview.
+  // 5c. Attached viewable files (Markdown, PDF, HTML, JSON, CSV, diff, code/text) via Buzz's native FileCard preview.
   if (typeof ctx.conversation.registerAttachment === "function") {
     ctx.conversation.registerAttachment({
-      id: "viewer-json-attachment",
-      title: "JSON attachment viewer",
-      matches: isJsonAttachment,
-      component: function JsonAttachmentCard({ attachment, source, message, FileCard, open, onRemove }) {
-        const fileName = attachment?.name || "data.json";
-        const isLineDelimited = /\.(?:jsonl|ndjson)$/i.test(fileName);
+      id: "viewer-file-attachment",
+      title: "File attachment viewer",
+      matches: isViewableAttachment,
+      component: function FileAttachmentCard({ attachment, source, message, FileCard, open, onRemove }) {
+        const fileKind = classifyAttachment(attachment) || "code";
+        const fileName = attachment?.name || "attachment";
+        const typeLabel = attachmentTypeLabel(fileKind, fileName);
         const handlePreview = () => {
           const id = `${message?.id || "att"}:${attachment?.url || source || fileName}`;
           attachmentStore.put(id, {
             name: fileName,
-            mime: attachment?.mime || "application/json",
+            fileKind,
+            mime: attachment?.mime || "",
             size: attachment?.size,
             url: attachment?.url || "",
             source,
@@ -566,7 +636,7 @@ export function apply(ctx) {
             attachment,
             source,
             onOpenLink: open,
-            typeLabel: isLineDelimited ? "JSONL file" : "JSON file",
+            typeLabel,
             onPreview: handlePreview,
           });
         }
@@ -577,7 +647,7 @@ export function apply(ctx) {
           h(
             "button",
             { type: "button", className: "bwv-msg-pill", onClick: handlePreview },
-            `${fileName} (${isLineDelimited ? "JSONL" : "JSON"})`,
+            `${fileName} (${typeLabel})`,
           ),
           onRemove
             ? h(

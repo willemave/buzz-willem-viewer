@@ -668,7 +668,13 @@ export function diffAnnotations(comments, activeId) {
     .map((c) => ({
       side: c.side,
       lineNumber: c.lines[1],
-      metadata: { id: c.id, note: c.note, status: c.status, active: c.id === activeId },
+      metadata: {
+        id: c.id,
+        filePath: c.filePath || "",
+        note: c.note,
+        status: c.status,
+        active: c.id === activeId,
+      },
     }));
 }
 

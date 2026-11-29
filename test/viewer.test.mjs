@@ -11,15 +11,19 @@ import {
   buildBrowserTarget,
   buildDiffTarget,
   buildFileTarget,
+  classifyAttachment,
   classifyPath,
+  clearLocalBranches,
   countPatchFiles,
   extractChatDiffs,
   findInlinePathRanges,
   isBrowsableWebUrl,
   isJsonAttachment,
   isPathInsideRoot,
+  isViewableAttachment,
   opaqueRepoId,
   parseViewerTarget,
+  rememberLocalBranch,
   resolveBacktickTarget,
   resolveInsideRoot,
   stripLineAnchor,
@@ -190,7 +194,7 @@ test("targets: resolves inline backtick targets without false positives on MIME 
   // Reject hashes, MIME types, prefixed branch names (feat/…), slash commands, routes, regexes, media embeds, and multiline text.
   assert.equal(resolveBacktickTarget("ad9980c"), null);
   assert.equal(resolveBacktickTarget("application/json"), null);
-  // owner/repo opens GitHub (even when allowLocal is false); .git-only, branch prefixes, and folders stay plain code.
+  // owner/repo opens GitHub (even when allowLocal is false); branches, .git-only, and folders stay plain code.
   assert.equal(
     resolveBacktickTarget("willemave/buzz-willem-viewer")?.target,
     buildBrowserTarget("https://github.com/willemave/buzz-willem-viewer"),
@@ -198,6 +202,56 @@ test("targets: resolves inline backtick targets without false positives on MIME 
   assert.equal(
     resolveBacktickTarget("willemave/buzz-willem-viewer", { allowLocal: false })?.target,
     buildBrowserTarget("https://github.com/willemave/buzz-willem-viewer"),
+  );
+  assert.equal(
+    resolveBacktickTarget("willemave/buzz-willem-viewer#42")?.target,
+    buildBrowserTarget("https://github.com/willemave/buzz-willem-viewer/issues/42"),
+  );
+  assert.equal(
+    resolveBacktickTarget("willemave/buzz-willem-viewer", { beforeText: "installed from " })?.target,
+    buildBrowserTarget("https://github.com/willemave/buzz-willem-viewer"),
+  );
+  assert.equal(
+    resolveBacktickTarget("willemave/buzz-willem-viewer", { beforeText: "cloned from " })?.target,
+    buildBrowserTarget("https://github.com/willemave/buzz-willem-viewer"),
+  );
+  assert.equal(
+    resolveBacktickTarget("willemave/buzz-willem-viewer", { beforeText: "opened a PR on " })?.target,
+    buildBrowserTarget("https://github.com/willemave/buzz-willem-viewer"),
+  );
+  assert.equal(
+    resolveBacktickTarget("alice/fix-header", { beforeText: "Check the repo. Work is on " }),
+    null,
+  );
+  assert.equal(resolveBacktickTarget("vader/comment-highlights"), null);
+  assert.equal(resolveBacktickTarget("art/release-cleanup"), null);
+  assert.equal(resolveBacktickTarget("daneel/viewer-git-review"), null);
+  assert.equal(
+    resolveBacktickTarget("alice/comment-highlights", { beforeText: "both of my tracks are in on " }),
+    null,
+  );
+  assert.equal(
+    resolveBacktickTarget("alice/comment-highlights", { beforeText: "Picked up d2e9479 (" }),
+    null,
+  );
+  assert.equal(
+    resolveBacktickTarget("alice/fix-header", { beforeText: "the plugin branch " }),
+    null,
+  );
+  assert.equal(
+    resolveBacktickTarget("alice/fix-header", { beforeText: "pushed to " }),
+    null,
+  );
+  assert.equal(
+    resolveBacktickTarget("alice/fix-header", { afterText: " branch is green" }),
+    null,
+  );
+  rememberLocalBranch("alice/local-wt-branch");
+  assert.equal(resolveBacktickTarget("alice/local-wt-branch"), null);
+  clearLocalBranches();
+  assert.equal(
+    resolveBacktickTarget("alice/local-wt-branch")?.target,
+    buildBrowserTarget("https://github.com/alice/local-wt-branch"),
   );
   assert.equal(resolveBacktickTarget("foo/.git"), null);
   assert.equal(resolveBacktickTarget("feat/foo"), null);
@@ -221,6 +275,27 @@ test("json: detects JSON attachments, parses JSON/JSONL, and filters keys and va
   assert.equal(isJsonAttachment({ kind: "file", name: "payload", mime: "application/json; charset=utf-8" }), true);
   assert.equal(isJsonAttachment({ kind: "file", name: "notes.txt", mime: "text/plain" }), false);
   assert.equal(isJsonAttachment({ kind: "image", name: "card.json" }), false);
+
+  // Viewable attachment classification covers Markdown (even with octet-stream/.bin upload), PDF, HTML, CSV, diff, JSON, and code.
+  assert.equal(
+    classifyAttachment({
+      kind: "file",
+      name: "VIEWER_SCROLL_AUDIT.md",
+      mime: "application/octet-stream",
+      url: "https://example.test/media/762dad05.bin",
+    }),
+    "markdown",
+  );
+  assert.equal(classifyAttachment({ kind: "file", name: "spec.pdf" }), "pdf");
+  assert.equal(classifyAttachment({ kind: "file", name: "report.html" }), "html");
+  assert.equal(classifyAttachment({ kind: "file", name: "metrics.csv" }), "csv");
+  assert.equal(classifyAttachment({ kind: "file", name: "change.patch" }), "diff");
+  assert.equal(classifyAttachment({ kind: "file", name: "notes.txt" }), "code");
+  assert.equal(classifyAttachment({ kind: "file", name: "script", mime: "text/x-python" }), "code");
+  assert.equal(classifyAttachment({ kind: "file", name: "styles", mime: "text/css; charset=utf-8" }), "code");
+  assert.equal(isViewableAttachment({ kind: "file", name: "VIEWER_SCROLL_AUDIT.md" }), true);
+  assert.equal(isViewableAttachment({ kind: "file", name: "archive.zip", mime: "application/zip" }), false);
+  assert.equal(isViewableAttachment({ kind: "image", name: "shot.png" }), false);
 
   const attTarget = buildAttachmentTarget("msg1:https://relay.test/a.json");
   assert.deepEqual(parseViewerTarget(attTarget), {
@@ -756,8 +831,14 @@ test("built plugin.js: loads cleanly as ESM and registers all Buzz contributions
   assert.equal(accessories[0].placement, "message");
   assert.equal(accessories[1].id, "viewer-inline-backticks");
   assert.equal(attachments.length, 1);
-  assert.equal(attachments[0].id, "viewer-json-attachment");
+  assert.equal(attachments[0].id, "viewer-file-attachment");
   assert.equal(attachments[0].matches({ kind: "file", name: "config.json" }), true);
+  assert.equal(
+    attachments[0].matches({ kind: "file", name: "VIEWER_SCROLL_AUDIT.md", mime: "application/octet-stream" }),
+    true,
+  );
+  assert.equal(attachments[0].matches({ kind: "file", name: "spec.pdf" }), true);
+  assert.equal(attachments[0].matches({ kind: "file", name: "archive.zip" }), false);
   assert.equal(attachments[0].matches({ kind: "file", name: "photo.png" }), false);
   assert.equal(tools.length, 1);
   assert.equal(instructions.length, 1);

@@ -1,5 +1,12 @@
 import { assertRegularFile } from "./safe-fs.js";
-import { baseName, dirName, isPathInsideRoot, normalizePosixPath, resolveInsideRoot } from "./targets.js";
+import {
+  baseName,
+  dirName,
+  isPathInsideRoot,
+  normalizePosixPath,
+  rememberLocalBranch,
+  resolveInsideRoot,
+} from "./targets.js";
 
 export const MAX_PATCH_BYTES = 250_000;
 export const MAX_LIST_BYTES = 8 * 1024 * 1024;
@@ -239,6 +246,7 @@ export async function discoverWorktrees(git, folders) {
       }
       const repoName = baseName(entries[0]?.dir || top);
       for (const entry of entries) {
+        if (entry.branch) rememberLocalBranch(entry.branch);
         if (seenDirs.has(entry.dir)) continue;
         seenDirs.add(entry.dir);
         worktrees.push({ ...entry, repoName });
