@@ -1,5 +1,5 @@
 import { assertRegularFile } from "./safe-fs.js";
-import { baseName, dirName, opaqueRepoId, stripUrlCredentials } from "./targets.js";
+import { baseName, dirName, normalizePosixPath, opaqueRepoId, stripLineAnchor, stripUrlCredentials } from "./targets.js";
 
 const BLOCKED_SYSTEM_OPEN_EXT_RE =
   /\.(?:command|tool|pkg|mpkg|dmg|app|webloc|inetloc|fileloc|scpt|scptd|applescript|workflow|terminal|action|jar|jnlp|prefpane|qlgenerator|saver|service|xpc|kext|dylib|so|bundle|framework|exe|bat|cmd|msi|vbs)$/i;
@@ -296,6 +296,150 @@ export function createRepoRegistry(storage = typeof localStorage !== "undefined"
     /** Every repository folder the viewer has opened, newest first. */
     dirs() {
       return [...new Set(map.values())].reverse();
+    },
+  };
+}
+
+const LOCAL_PATH_MENTION_RE =
+  /(?:^|[\s(`"'[<{,])((?:\/(?:Users|home|tmp|var|opt|etc|Volumes|private)\/|~\/)[^\s`"'<>()[\]{},;]+)/g;
+
+/** Extracts deduplicated absolute local paths mentioned in a chat message. */
+export function extractLocalPathsFromText(text, maxPaths = 16) {
+  if (typeof text !== "string" || (!text.includes("/") && !text.includes("~/"))) return [];
+  const out = [];
+  const seen = new Set();
+  LOCAL_PATH_MENTION_RE.lastIndex = 0;
+  let match;
+  while ((match = LOCAL_PATH_MENTION_RE.exec(text)) !== null) {
+    let raw = match[1].replace(/[.,;:!?)'"`>\]}]+$/, "");
+    if (!raw || raw.includes("\0") || /(?:^|\/)\.\.(?:\/|$)/.test(raw)) continue;
+    raw = stripLineAnchor(raw).path.replace(/\/+$/, "");
+    if (!raw || raw === "/" || raw === "~") continue;
+    const norm = normalizePosixPath(raw);
+    if (!norm || norm === "/" || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(norm);
+    if (out.length >= maxPaths) break;
+  }
+  return out;
+}
+
+/**
+ * Tracks absolute local paths observed in each channel's messages (and explicitly
+ * opened/selected checkouts), ordered newest-first, so chats without a workspace
+ * Canvas still resolve relative links and worktree diffs.
+ */
+export function createChannelFolderTracker() {
+  const MAX_CHANNELS = 40;
+  const MAX_ENTRIES = 32;
+  const MAX_SEEN = 500;
+  const byChannel = new Map(); // channelId -> { map: Map<path, entry>, version: number }
+  const seenMessages = new Map(); // `${channelId}:${msgId}` -> content.length
+  const listeners = new Set();
+  let seq = 0;
+
+  const notify = () => {
+    for (const fn of listeners) fn();
+  };
+
+  function getChannel(channelId) {
+    let state = byChannel.get(channelId);
+    if (!state) {
+      state = { map: new Map(), version: 0 };
+      byChannel.set(channelId, state);
+      if (byChannel.size > MAX_CHANNELS) {
+        const oldest = byChannel.keys().next().value;
+        if (oldest !== undefined) byChannel.delete(oldest);
+      }
+    }
+    return state;
+  }
+
+  function trimChannel(state) {
+    if (state.map.size <= MAX_ENTRIES) return;
+    const sorted = [...state.map.values()].sort((a, b) => b.at - a.at || b.seq - a.seq);
+    state.map.clear();
+    for (const entry of sorted.slice(0, MAX_ENTRIES)) state.map.set(entry.path, entry);
+  }
+
+  function upsert(channelId, rawPath, { pubkey = "", trusted = false, at = 0 } = {}) {
+    if (!channelId || !rawPath) return false;
+    const norm = normalizePosixPath(String(rawPath).trim().replace(/\/+$/, ""));
+    if (!norm || norm === "/" || norm.includes("\0")) return false;
+    const state = getChannel(channelId);
+    const prev = state.map.get(norm);
+    const nextSeq = ++seq;
+    if (prev) {
+      const nextTrusted = prev.trusted || trusted;
+      const nextAt = Math.max(prev.at, at);
+      const nextPubkey = prev.pubkey || pubkey;
+      const changed = nextTrusted !== prev.trusted || nextAt !== prev.at || nextPubkey !== prev.pubkey;
+      if (!changed) return false;
+      state.map.set(norm, { path: norm, pubkey: nextPubkey, trusted: nextTrusted, at: nextAt, seq: nextSeq });
+      state.version++;
+      return true;
+    }
+    state.map.set(norm, { path: norm, pubkey, trusted, at, seq: nextSeq });
+    trimChannel(state);
+    state.version++;
+    return true;
+  }
+
+  return {
+    observeMessage(message) {
+      const channelId = message?.channelId;
+      const content = typeof message?.content === "string" ? message.content : "";
+      if (!channelId || !content) return false;
+      const msgKey = message?.id ? `${channelId}:${message.id}` : "";
+      if (msgKey) {
+        if (seenMessages.get(msgKey) === content.length) return false;
+        seenMessages.set(msgKey, content.length);
+        if (seenMessages.size > MAX_SEEN) {
+          const oldest = seenMessages.keys().next().value;
+          if (oldest !== undefined) seenMessages.delete(oldest);
+        }
+      }
+      const paths = extractLocalPathsFromText(content);
+      if (paths.length === 0) return false;
+      const rawTs = Number(message?.createdAt ?? message?.created_at ?? 0) || 0;
+      const at = rawTs > 1e12 ? rawTs / 1000 : rawTs;
+      const pubkey = typeof message?.pubkey === "string" ? message.pubkey : "";
+      let changed = false;
+      for (let i = paths.length - 1; i >= 0; i--) {
+        if (upsert(channelId, paths[i], { pubkey, at })) changed = true;
+      }
+      if (changed) notify();
+      return changed;
+    },
+    remember(channelId, dir, { pubkey = "", trusted = true } = {}) {
+      if (!channelId || !dir) return false;
+      const state = byChannel.get(channelId);
+      let maxAt = Date.now() / 1000;
+      if (state) {
+        for (const entry of state.map.values()) {
+          if (entry.at >= maxAt) maxAt = entry.at + 1;
+        }
+      }
+      const changed = upsert(channelId, dir, { pubkey, trusted, at: maxAt });
+      if (changed) notify();
+      return changed;
+    },
+    entries(channelId) {
+      const state = channelId ? byChannel.get(channelId) : null;
+      if (!state || state.map.size === 0) return [];
+      return [...state.map.values()].sort((a, b) => b.at - a.at || b.seq - a.seq);
+    },
+    versionFor(channelId) {
+      return (channelId && byChannel.get(channelId)?.version) || 0;
+    },
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    clear() {
+      byChannel.clear();
+      seenMessages.clear();
+      listeners.clear();
     },
   };
 }

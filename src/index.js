@@ -1,5 +1,6 @@
 import {
   createAttachmentStore,
+  createChannelFolderTracker,
   createChatDiffStore,
   createComposerBridge,
   createRepoRegistry,
@@ -171,6 +172,7 @@ export function apply(ctx) {
   const attachmentStore = createAttachmentStore();
   const repoRegistry = createRepoRegistry();
   const repoIndex = createRepoIndex();
+  const channelFolders = createChannelFolderTracker();
   const backtickBindings = new WeakMap();
 
   // Reactive capability store so panels immediately adopt replaced or retired host/browser/relay state.
@@ -253,6 +255,7 @@ export function apply(ctx) {
       clearAllCommentStores();
       clearLocalBranches();
       repoIndex.clear();
+      channelFolders.clear();
       try {
         disposeHighlighter?.();
       } catch {
@@ -271,6 +274,7 @@ export function apply(ctx) {
     attachmentStore,
     repoRegistry,
     repoIndex,
+    channelFolders,
   };
   const DocumentStage = createDocumentStage(React, baseDeps);
   const deps = { ...baseDeps, DocumentStage };
@@ -597,6 +601,10 @@ export function apply(ctx) {
       const content = typeof message?.content === "string" ? message.content : "";
       const hasBackticks = enabled && content.includes("`");
 
+      React.useEffect(() => {
+        channelFolders.observeMessage(message);
+      }, [message?.id, message?.channelId, message?.pubkey, message?.createdAt, content]);
+
       const anchorRef = React.useRef(null);
       const openRef = React.useRef(open);
       openRef.current = open;
@@ -813,21 +821,28 @@ export function apply(ctx) {
         () => settingsStore.snapshot().extraRoots,
         () => settingsStore.snapshot().extraRoots,
       );
+      const channelFoldersVersion = React.useSyncExternalStore(
+        channelFolders.subscribe,
+        () => channelFolders.versionFor(props.channelId),
+        () => 0,
+      );
 
       React.useEffect(() => {
-        const { git, host } = runtimeStore.snapshot();
+        const { git, host, scope } = runtimeStore.snapshot();
         if (!hasGit || !git || !props.channelId) return undefined;
         void repoIndex.warm({
           channelId: props.channelId,
+          scope: props.scope || scope,
           ctx,
           git,
           host,
           approvedRoots,
           extraRoots,
           repoRegistry,
+          channelFolders,
         });
         return undefined;
-      }, [props.channelId, hasGit, approvedRoots, extraRoots]);
+      }, [props.channelId, props.scope, hasGit, approvedRoots, extraRoots, channelFoldersVersion]);
 
       return null;
     },

@@ -1,5 +1,11 @@
 import { openInSystemApp } from "../composer-bridge.js";
-import { discoverWorktrees, getWorkspaceFolders, listDiffFiles, listRefs } from "../git.js";
+import {
+  collectChannelFolders,
+  discoverGitRepos,
+  discoverWorktrees,
+  listDiffFiles,
+  listRefs,
+} from "../git.js";
 import { createPatchQueue, isImmutableComparison } from "../patch-queue.js";
 import {
   canonicalizeRoots,
@@ -92,7 +98,7 @@ export function createDiffPanel(React, deps) {
 
   /** Handles local `.diff` / `.patch` files on disk. */
   function DiffFilePanel({ target, parsed, conversation, host, git }) {
-    const { ctx, settingsStore, composerBridge, repoRegistry } = deps;
+    const { ctx, settingsStore, composerBridge, repoRegistry, channelFolders } = deps;
     const approvedRoots = React.useSyncExternalStore(
       settingsStore.subscribe,
       () => settingsStore.snapshot().approvedRoots,
@@ -138,7 +144,15 @@ export function createDiffPanel(React, deps) {
       setState((prev) => ({ ...prev, kind: "loading", error: "", approvalRoot: "", resolvedPath: "" }));
 
       (async () => {
-        const folders = await getWorkspaceFolders(ctx, conversation.channelId, extraRoots);
+        const { folders, repoFolders } = await collectChannelFolders({
+          ctx,
+          host,
+          channelId: conversation.channelId,
+          scope: conversation.scope,
+          approvedRoots,
+          extraRoots,
+          channelFolders,
+        });
         let activeRoot = userSelectedRoot || initialRoot;
         let knownRoots = [];
 
@@ -153,6 +167,7 @@ export function createDiffPanel(React, deps) {
             folders,
             approvedRoots,
             extraRoots,
+            trustedRoots: repoFolders,
             initialRoot,
             requestedRef: explicitRef,
             discoverWorktrees,
@@ -240,11 +255,13 @@ export function createDiffPanel(React, deps) {
       parsed.path,
       userSelectedRoot,
       conversation.channelId,
+      conversation.scope,
       host,
       git,
       approvedRoots,
       extraRoots,
       repoRegistry,
+      channelFolders,
       settingsStore,
       ctx,
     ]);
@@ -321,7 +338,7 @@ export function createDiffPanel(React, deps) {
 
   /** Handles live Git worktree comparisons backed by createPatchQueue (AbortController + LRU cache). */
   function GitDiffPanel({ target, parsed, conversation, host, git, open }) {
-    const { ctx, settingsStore, composerBridge, repoRegistry, repoIndex } = deps;
+    const { ctx, settingsStore, composerBridge, repoRegistry, repoIndex, channelFolders } = deps;
     const approvedRoots = React.useSyncExternalStore(
       settingsStore.subscribe,
       () => settingsStore.snapshot().approvedRoots,
@@ -336,6 +353,11 @@ export function createDiffPanel(React, deps) {
       settingsStore.subscribe,
       () => settingsStore.snapshot().defaultDiffStyle,
       () => "auto",
+    );
+    const channelFoldersVersion = React.useSyncExternalStore(
+      channelFolders ? channelFolders.subscribe : () => () => {},
+      () => (channelFolders ? channelFolders.versionFor(conversation.channelId) : 0),
+      () => 0,
     );
 
     const explicitRef = parsed.ref || "";
@@ -393,32 +415,49 @@ export function createDiffPanel(React, deps) {
       setSystemOpenError("");
     }, [selectedRepo, activeFile, mode]);
 
-    const selectRepoExplicitly = React.useCallback((dir) => {
-      userPickedRepoRef.current = true;
-      setSelectedRepo((prev) => {
-        if (prev !== dir) {
-          setBaseRef("");
-          setHeadRef("HEAD");
-          setRefs([]);
-          setRefsLoaded(false);
+    const selectRepoExplicitly = React.useCallback(
+      (dir) => {
+        userPickedRepoRef.current = true;
+        if (dir) {
+          channelFolders?.remember(conversation.channelId, dir, { trusted: true });
         }
-        return dir;
-      });
-      setUnresolvedRef(false);
-    }, []);
+        setSelectedRepo((prev) => {
+          if (prev !== dir) {
+            setBaseRef("");
+            setHeadRef("HEAD");
+            setRefs([]);
+            setRefsLoaded(false);
+          }
+          return dir;
+        });
+        setUnresolvedRef(false);
+      },
+      [channelFolders, conversation.channelId],
+    );
 
-    // 1. Discover worktrees inside approved workspace folders + preserve unapproved roots; re-runs on Refresh.
+    // 1. Discover worktrees from Canvas + chat-mentioned paths, falling back to Buzz's repositories folder.
     React.useEffect(() => {
       let cancelled = false;
       setDiscovering(true);
       (async () => {
-        const folders = await getWorkspaceFolders(ctx, conversation.channelId, extraRoots);
+        const { canvasFolders, repoFolders, folders } = await collectChannelFolders({
+          ctx,
+          host,
+          channelId: conversation.channelId,
+          scope: conversation.scope,
+          approvedRoots,
+          extraRoots,
+          channelFolders,
+        });
+        const canonicalCanvas = new Set(await canonicalizeRoots(host, canvasFolders));
+
         const discovered = await discoverWorkspaceRoots({
           host,
           git,
           folders,
           approvedRoots,
           extraRoots,
+          trustedRoots: repoFolders,
           initialRoot: initialRepo,
           requestedRef: explicitRef,
           discoverWorktrees,
@@ -429,9 +468,24 @@ export function createDiffPanel(React, deps) {
         const mergedMap = new Map();
         for (const wt of discovered.worktrees) mergedMap.set(wt.dir, wt);
         for (const root of discovered.roots) {
-          if (!mergedMap.has(root.dir)) mergedMap.set(root.dir, root);
+          // Keep unapproved Canvas/initial roots, but don't list non-git directories extracted from chat text.
+          if (!mergedMap.has(root.dir) && (canonicalCanvas.has(root.dir) || root.dir === initialRepo)) {
+            mergedMap.set(root.dir, root);
+          }
         }
-        const mergedWts = [...mergedMap.values()];
+        let mergedWts = [...mergedMap.values()];
+        let fromFallbackRepos = false;
+
+        if (mergedWts.length === 0 && git) {
+          const fallbackCandidates = [...new Set([...repoRegistry.dirs(), ...repoFolders])];
+          const fallbackRepos = await discoverGitRepos(git, fallbackCandidates);
+          if (cancelled) return;
+          if (fallbackRepos.length > 0) {
+            mergedWts = fallbackRepos;
+            fromFallbackRepos = true;
+          }
+        }
+
         setWorktrees(mergedWts);
         if (mergedWts.length > 0) repoRegistry.rememberMany(mergedWts.map((wt) => wt.dir));
 
@@ -452,7 +506,10 @@ export function createDiffPanel(React, deps) {
           setSelectedRepo(matched || rawRepoParam);
         } else {
           setUnresolvedRef(false);
-          setSelectedRepo((prev) => prev || mergedWts[0]?.dir || "");
+          // Auto-select channel-pinned/mentioned worktrees (or a sole fallback repo); otherwise let user pick.
+          if (!fromFallbackRepos || mergedWts.length === 1) {
+            setSelectedRepo((prev) => prev || mergedWts[0]?.dir || "");
+          }
         }
         setDiscovering(false);
       })().catch(() => {
@@ -464,15 +521,18 @@ export function createDiffPanel(React, deps) {
       };
     }, [
       conversation.channelId,
+      conversation.scope,
       explicitRef,
       rawRepoParam,
       initialRepo,
+      channelFoldersVersion,
       refreshTick,
       host,
       git,
       approvedRoots,
       extraRoots,
       repoRegistry,
+      channelFolders,
       ctx,
     ]);
 
@@ -734,9 +794,9 @@ export function createDiffPanel(React, deps) {
           onChange: (e) => selectRepoExplicitly(e.target.value),
         },
         repoOptions.length === 0
-          ? h("option", { value: "" }, discovering ? "Discovering worktrees…" : "No git worktrees in channel")
+          ? h("option", { value: "" }, discovering ? "Discovering worktrees…" : "No git repositories found")
           : [
-              !selectedRepo ? h("option", { key: "__pick", value: "" }, "Select worktree…") : null,
+              !selectedRepo ? h("option", { key: "__pick", value: "" }, "Select repository…") : null,
               ...repoOptions.map((wt) =>
                 h(
                   "option",
@@ -827,7 +887,9 @@ export function createDiffPanel(React, deps) {
               ? h(
                   "div",
                   { className: "bwv-empty" },
-                  "No git repositories found in this channel’s workspace Canvas. Add repo paths to the channel Canvas or under Settings → Plugins → Willem Viewer.",
+                  repoOptions.length > 0
+                    ? "No workspace folder is configured for this chat. Pick a repository above, or add one to the channel Canvas."
+                    : "No git repositories found in this chat or in your repositories folder. Add repo paths to the channel Canvas or under Settings → Plugins → Willem Viewer.",
                 )
               : null;
 
@@ -836,7 +898,7 @@ export function createDiffPanel(React, deps) {
       shareableLink,
       linkForFile,
       commentScope: `${selectedRepo || target}|${mode}|${baseRef}|${headRef}|${filterKey}`,
-      compareLabel: listState.label,
+      compareLabel: !selectedRepo && repoOptions.length > 0 ? "Select a repository" : listState.label,
       files: listState.files,
       activeFile,
       onSelectFile: setActiveFile,

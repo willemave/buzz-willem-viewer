@@ -1,5 +1,12 @@
 import { openInSystemApp, writeClipboard } from "../composer-bridge.js";
-import { discoverWorktrees, findFileInRepos, getWorkspaceFolders } from "../git.js";
+import {
+  collectChannelFolders,
+  discoverWorktrees,
+  findFileInRepos,
+  findFileInRepositoryWorktrees,
+  getRepositoryFolders,
+  MAX_REPOSITORY_FOLDERS,
+} from "../git.js";
 import { canonicalizeRoots, discoverWorkspaceRoots, readApprovedLocalFile } from "../safe-fs.js";
 import {
   baseName,
@@ -17,24 +24,6 @@ import { createApprovalCards } from "./ApprovalCard.js";
 import { createDocumentStage, formatBytes } from "./DocumentView.js";
 import { createIcons } from "./icons.js";
 
-const MAX_REPOSITORY_FOLDERS = 64;
-const REPOSITORY_LIST_TIMEOUT_MS = 3000;
-
-/** The folders in Buzz's repositories folder for this community, or none. */
-async function repositoryFolderPaths(host, scope) {
-  if (!host?.repositoryFolders || !scope) return [];
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REPOSITORY_LIST_TIMEOUT_MS);
-  try {
-    const folders = await host.repositoryFolders({ scope, viewer: "", incarnation: "" }, controller.signal);
-    return folders.map((folder) => folder.path);
-  } catch {
-    return [];
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 export function createFilePanel(React, deps) {
   const h = React.createElement;
   const icons = deps.icons || createIcons(React);
@@ -42,7 +31,7 @@ export function createFilePanel(React, deps) {
   const { ApprovalCard, UnresolvedRefCard } = createApprovalCards(React);
 
   return function FilePanel({ parsed, conversation, host, git, open }) {
-    const { ctx, settingsStore, repoRegistry, repoIndex } = deps;
+    const { ctx, settingsStore, repoRegistry, repoIndex, channelFolders } = deps;
     const approvedRoots = React.useSyncExternalStore(
       settingsStore.subscribe,
       () => settingsStore.snapshot().approvedRoots,
@@ -52,6 +41,11 @@ export function createFilePanel(React, deps) {
       settingsStore.subscribe,
       () => settingsStore.snapshot().extraRoots,
       () => [],
+    );
+    const channelFoldersVersion = React.useSyncExternalStore(
+      channelFolders ? channelFolders.subscribe : () => () => {},
+      () => (channelFolders ? channelFolders.versionFor(conversation.channelId) : 0),
+      () => 0,
     );
 
     const fileKind = parsed.fileKind || classifyPath(parsed.path);
@@ -88,12 +82,22 @@ export function createFilePanel(React, deps) {
       };
     }, []);
 
+    const retryChannelVersion = error ? channelFoldersVersion : 0;
+
     // 1. Discover workspace roots (or canonicalize folders for absolute paths).
     React.useEffect(() => {
       let cancelled = false;
       setRootsLoaded(false);
       (async () => {
-        const folders = await getWorkspaceFolders(ctx, conversation.channelId, extraRoots);
+        const { folders, repoFolders } = await collectChannelFolders({
+          ctx,
+          host,
+          channelId: conversation.channelId,
+          scope: conversation.scope,
+          approvedRoots,
+          extraRoots,
+          channelFolders,
+        });
         if (isAbs) {
           const canonical = await canonicalizeRoots(host, folders);
           if (cancelled) return;
@@ -107,6 +111,7 @@ export function createFilePanel(React, deps) {
           folders,
           approvedRoots,
           extraRoots,
+          trustedRoots: repoFolders,
           initialRoot,
           requestedRef: explicitRef,
           discoverWorktrees,
@@ -135,7 +140,21 @@ export function createFilePanel(React, deps) {
       return () => {
         cancelled = true;
       };
-    }, [conversation.channelId, isAbs, explicitRef, initialRoot, host, git, approvedRoots, extraRoots, repoRegistry, ctx]);
+    }, [
+      conversation.channelId,
+      conversation.scope,
+      isAbs,
+      explicitRef,
+      initialRoot,
+      retryChannelVersion,
+      host,
+      git,
+      approvedRoots,
+      extraRoots,
+      repoRegistry,
+      channelFolders,
+      ctx,
+    ]);
 
     // 2. Read file with fast workspace-index lookup, a/b diff-prefix retry, and single-pass autoApprove.
     React.useEffect(() => {
@@ -199,7 +218,8 @@ export function createFilePanel(React, deps) {
         try {
           res = await tryReadPath(parsed.path, primaryRoot);
         } catch (err) {
-          if (isAbs || explicitRef) throw err;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (isAbs || explicitRef || /^Blocked\b/i.test(msg)) throw err;
 
           // Retry with leading git diff `a/` or `b/` stripped inside the current root.
           if (strippedDiffPath && primaryRoot) {
@@ -218,7 +238,7 @@ export function createFilePanel(React, deps) {
             }
           }
 
-          // Bare or unrooted relative path: search known repos, then Buzz's repositories folder.
+          // Bare or unrooted relative path: search known repos, Buzz's repositories folder, then linked worktrees.
           const candidatePath = strippedDiffPath || parsed.path;
           const knownDirs = [
             selectedRoot,
@@ -227,13 +247,38 @@ export function createFilePanel(React, deps) {
             ...extraRoots,
             ...approvedRoots,
           ].filter(Boolean);
-          let found = await findFileInRepos(git, knownDirs, candidatePath);
+          let found = await findFileInRepos(git, knownDirs, candidatePath, { host });
           if (!found && !cancelled) {
             const known = new Set(knownDirs);
-            const repoDirs = (await repositoryFolderPaths(host, conversation.scope)).filter((dir) => !known.has(dir));
-            found = await findFileInRepos(git, repoDirs, candidatePath, { maxRepos: MAX_REPOSITORY_FOLDERS });
+            const allRepoDirs = await getRepositoryFolders(host, conversation.scope);
+            const repoDirs = allRepoDirs.filter((dir) => !known.has(dir));
+            if (candidatePath.includes("/")) {
+              found = await findFileInRepos(git, repoDirs, candidatePath, {
+                host,
+                exactOnly: true,
+                maxRepos: MAX_REPOSITORY_FOLDERS,
+              });
+              if (!found && !cancelled && allRepoDirs.length > 0) {
+                found = await findFileInRepositoryWorktrees(git, host, allRepoDirs, candidatePath, {
+                  excludeDirs: [...knownDirs, ...allRepoDirs],
+                });
+              }
+            }
+            if (!found && !cancelled) {
+              found = await findFileInRepos(git, repoDirs, candidatePath, {
+                maxRepos: MAX_REPOSITORY_FOLDERS,
+                includeUntrackedGlob: false,
+              });
+            }
           }
-          if (!found || cancelled) throw err;
+          if (cancelled) throw err;
+          if (!found) {
+            throw /^No workspace folder/.test(msg)
+              ? new Error(`Couldn't find ${parsed.path} in this chat's workspace or in your repositories folder.`)
+              : err;
+          }
+          repoRegistry.refFor(found.dir);
+          channelFolders?.remember(conversation.channelId, found.dir, { trusted: true });
           setMatchedFile(found);
           res = await tryReadPath(found.path, found.dir);
         }
@@ -276,6 +321,7 @@ export function createFilePanel(React, deps) {
       conversation.scope,
       repoRegistry,
       repoIndex,
+      channelFolders,
       settingsStore,
     ]);
 

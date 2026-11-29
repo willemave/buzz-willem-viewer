@@ -1,5 +1,10 @@
-import { assertRegularFile, resolveSafeFilePath } from "./safe-fs.js";
-import { baseName, isPathInsideRoot, normalizePosixPath, rememberLocalBranch } from "./targets.js";
+import {
+  assertRegularFile,
+  resolveDirCached,
+  resolveSafeFilePath,
+  resolveTrustedChannelFolders,
+} from "./safe-fs.js";
+import { baseName, dirName, isPathInsideRoot, normalizePosixPath, rememberLocalBranch } from "./targets.js";
 
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: false });
 export const MAX_PATCH_BYTES = 1_000_000;
@@ -129,20 +134,51 @@ async function mapBounded(items, concurrency, fn) {
 }
 
 const MAX_SEARCH_REPOS = 24;
+export const MAX_REPOSITORY_FOLDERS = 256;
+const REPO_FOLDERS_CACHE_TTL_MS = 15_000;
+const REPO_FOLDERS_TIMEOUT_MS = 3000;
+const repoFoldersCacheByHost = new WeakMap();
 
-/**
- * Finds a repository-relative path, such as a bare `CommentStrip.js` from chat,
- * in the given repositories. Returns the first repository (in order) holding a
- * tracked or untracked file whose path is, or ends with, `relPath`.
- */
-export async function findFileInRepos(git, dirs, relPath, { maxRepos = MAX_SEARCH_REPOS } = {}) {
-  const wanted = String(relPath || "").replace(/^\.\//, "");
-  if (!git || !wanted || wanted.includes("\0") || /[*?[\]\\]/.test(wanted) || /(?:^|\/)\.\.(?:\/|$)/.test(wanted)) {
-    return null;
+/** Lists Buzz's configured community repositories folders (cached briefly per host + scope). */
+export async function getRepositoryFolders(host, scope, { timeoutMs = REPO_FOLDERS_TIMEOUT_MS } = {}) {
+  if (!host?.repositoryFolders || !scope) return [];
+  let byScope = repoFoldersCacheByHost.get(host);
+  if (!byScope) {
+    byScope = new Map();
+    repoFoldersCacheByHost.set(host, byScope);
   }
-  const candidates = [...new Set(dirs.filter(Boolean))].slice(0, maxRepos);
-  const results = await mapBounded(candidates, 6, (dir) =>
-    git(["-C", gitDirArg(dir), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", `:(glob)**/${wanted}`], {
+  const hit = byScope.get(scope);
+  if (hit && Date.now() - hit.at < REPO_FOLDERS_CACHE_TTL_MS) return hit.paths;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const folders = await host.repositoryFolders({ scope, viewer: "", incarnation: "" }, controller.signal);
+    const out = [];
+    const seen = new Set();
+    for (const folder of Array.isArray(folders) ? folders : []) {
+      const raw = typeof folder === "string" ? folder : folder?.path;
+      const trimmed = typeof raw === "string" ? raw.trim() : "";
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      out.push(trimmed);
+      if (out.length >= MAX_REPOSITORY_FOLDERS) break;
+    }
+    byScope.set(scope, { paths: out, at: Date.now() });
+    return out;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function lsFilesMatch(git, candidates, pathspec, concurrency, { includeUntracked = true } = {}) {
+  const flags = includeUntracked
+    ? ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", pathspec]
+    : ["ls-files", "-z", "--cached", "--", pathspec];
+  const results = await mapBounded(candidates, concurrency, (dir) =>
+    git(["-C", gitDirArg(dir), ...flags], {
       limit: 256 * 1024,
       timeoutMs: 4000,
     })
@@ -155,6 +191,122 @@ export async function findFileInRepos(git, dirs, relPath, { maxRepos = MAX_SEARC
     if (path) return { dir: candidates[index], path };
   }
   return null;
+}
+
+async function filterDirsContaining(host, dirs, relSubdir) {
+  if (!host?.resolveDirectory || !relSubdir || relSubdir === ".") return dirs;
+  const checks = await mapBounded(dirs, 12, async (dir) => {
+    const sub = dir.endsWith("/") ? `${dir}${relSubdir}` : `${dir}/${relSubdir}`;
+    const hit = await resolveDirCached(host, sub, { allowMissing: true });
+    return hit ? dir : "";
+  });
+  return checks.filter(Boolean);
+}
+
+/**
+ * Finds a repository-relative path, such as a bare `CommentStrip.js` or
+ * `apps/foo/bar.yaml` from chat, in the given repositories. Returns the first
+ * repository (in order) holding a tracked or untracked file whose path is,
+ * or ends with, `relPath`.
+ */
+export async function findFileInRepos(
+  git,
+  dirs,
+  relPath,
+  { maxRepos = MAX_SEARCH_REPOS, host = null, exactOnly = false, includeUntrackedGlob = true } = {},
+) {
+  const wanted = String(relPath || "").replace(/^\.\//, "");
+  if (!git || !wanted || wanted.includes("\0") || /[*?[\]\\]/.test(wanted) || /(?:^|\/)\.\.(?:\/|$)/.test(wanted)) {
+    return null;
+  }
+  const candidates = [...new Set(dirs.filter(Boolean))].slice(0, maxRepos);
+  if (candidates.length === 0) return null;
+
+  // Fast exact-path pass for multi-segment repo-relative paths before glob fallback.
+  if (wanted.includes("/")) {
+    const parentSubdir = dirName(wanted);
+    const exactCandidates = await filterDirsContaining(host, candidates, parentSubdir);
+    if (exactCandidates.length > 0) {
+      const exact = await lsFilesMatch(git, exactCandidates, `:(top,literal)${wanted}`, 8, {
+        includeUntracked: true,
+      });
+      if (exact) return exact;
+    }
+    if (exactOnly) return null;
+  }
+  const cachedHit = await lsFilesMatch(git, candidates, `:(glob)**/${wanted}`, 8, { includeUntracked: false });
+  if (cachedHit || !includeUntrackedGlob) return cachedHit;
+  return lsFilesMatch(git, candidates, `:(glob)**/${wanted}`, 6, { includeUntracked: true });
+}
+
+/**
+ * Searches linked worktrees of candidate repositories whose top-level directory
+ * matches `relPath`'s leading segment (for files that exist only on a worktree branch).
+ */
+export async function findFileInRepositoryWorktrees(git, host, repoDirs, relPath, { excludeDirs = [] } = {}) {
+  const wanted = String(relPath || "").replace(/^\.\//, "");
+  if (!git || !wanted || !wanted.includes("/") || !Array.isArray(repoDirs) || repoDirs.length === 0) {
+    return null;
+  }
+  const firstSeg = wanted.split("/")[0];
+  if (!firstSeg || firstSeg === "." || firstSeg === "..") return null;
+
+  const matchingRepos = (await filterDirsContaining(host, repoDirs, firstSeg)).slice(0, 12);
+  if (matchingRepos.length === 0) return null;
+
+  const excluded = new Set(excludeDirs.filter(Boolean));
+  const worktrees = await discoverWorktrees(git, matchingRepos);
+  const worktreeDirs = worktrees.map((wt) => wt.dir).filter((dir) => dir && !excluded.has(dir));
+  if (worktreeDirs.length === 0) return null;
+  return findFileInRepos(git, worktreeDirs, wanted, { host, exactOnly: true, maxRepos: 128 });
+}
+
+/** Lightweight probe that identifies top-level git repositories and their current branch. */
+export async function discoverGitRepos(git, folders, { maxRepos = MAX_REPOSITORY_FOLDERS } = {}) {
+  if (!git) return [];
+  const candidates = [...new Set((folders || []).filter(Boolean))].slice(0, maxRepos);
+  if (candidates.length === 0) return [];
+  const probed = await mapBounded(candidates, 8, async (folder) => {
+    try {
+      const raw = await git(["-C", gitDirArg(folder), "rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"], {
+        limit: 4096,
+        timeoutMs: 3000,
+      });
+      const lines = raw
+        .trim()
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      const top = lines[0];
+      if (!top) return null;
+      const headRef = lines[1] || "";
+      const detached = headRef === "HEAD";
+      const branch = detached ? "" : headRef;
+      const name = baseName(top);
+      return {
+        dir: top,
+        head: "",
+        branch,
+        detached,
+        isMain: true,
+        name,
+        repoName: name,
+        label: branch ? `${name} (${branch})` : name,
+      };
+    } catch {
+      return null;
+    }
+  });
+
+  const seen = new Set();
+  const repos = [];
+  for (const entry of probed) {
+    if (!entry || seen.has(entry.dir)) continue;
+    seen.add(entry.dir);
+    if (entry.branch) rememberLocalBranch(entry.branch);
+    repos.push(entry);
+  }
+  return repos;
 }
 
 /** Converts `~/foo` to `foo` relative to `~` for `git -C`. */
@@ -282,7 +434,10 @@ export async function discoverWorktrees(git, folders) {
         ];
       }
       const repoName = baseName(entries[0]?.dir || top);
-      return entries.map((entry) => ({ ...entry, repoName }));
+      const topIdx = entries.findIndex((entry) => entry.dir === top);
+      const ordered =
+        topIdx > 0 ? [entries[topIdx], ...entries.slice(0, topIdx), ...entries.slice(topIdx + 1)] : entries;
+      return ordered.map((entry) => ({ ...entry, repoName }));
     } catch {
       return [];
     }
@@ -578,4 +733,33 @@ export async function getWorkspaceFolders(ctx, channelId, extraRoots = []) {
 
   for (const extra of extraRoots || []) add(extra);
   return folders;
+}
+
+/** Collects Canvas/extra folders, Buzz repositories folders, and trusted chat-mentioned folders. */
+export async function collectChannelFolders({
+  ctx,
+  host,
+  channelId,
+  scope = "",
+  approvedRoots = [],
+  extraRoots = [],
+  channelFolders,
+}) {
+  const [canvasFolders, repoFolders] = await Promise.all([
+    getWorkspaceFolders(ctx, channelId, extraRoots),
+    getRepositoryFolders(host, scope),
+  ]);
+  const ownerPubkey = ctx?.relay?.snapshot?.()?.viewer || "";
+  const mentionedFolders = channelFolders
+    ? await resolveTrustedChannelFolders({
+        host,
+        entries: channelFolders.entries(channelId),
+        approvedRoots,
+        extraRoots,
+        repoFolders,
+        ownerPubkey,
+      })
+    : [];
+  const folders = [...new Set([...canvasFolders, ...mentionedFolders])];
+  return { canvasFolders, repoFolders, mentionedFolders, folders };
 }

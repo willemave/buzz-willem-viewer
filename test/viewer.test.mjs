@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -46,17 +46,28 @@ import {
 import {
   buildUntrackedPatch,
   createGitRunner,
+  discoverGitRepos,
   discoverWorktrees,
   findFileInRepos,
+  findFileInRepositoryWorktrees,
+  getRepositoryFolders,
   listDiffFiles,
   loadFilePatch,
   parseCanvasFolders,
   validateGitRef,
 } from "../src/git.js";
-import { discoverWorkspaceRoots, readApprovedLocalFile } from "../src/safe-fs.js";
 import {
+  discoverWorkspaceRoots,
+  inferRepositoriesRoot,
+  readApprovedLocalFile,
+  resolveSafeFilePath,
+  resolveTrustedChannelFolders,
+} from "../src/safe-fs.js";
+import {
+  createChannelFolderTracker,
   createComposerBridge,
   createRepoRegistry,
+  extractLocalPathsFromText,
   formatCommentBlock,
   openInSystemApp,
 } from "../src/composer-bridge.js";
@@ -1533,4 +1544,179 @@ test("overhaul: patch SQL split, JSONC/JSONL, CSV quoting, KV, ZIP, GitHub remot
     host: null,
   });
   assert.ok(stripTree && stripTree.props.className === "bwv-comment-dock");
+});
+
+test("channel folder tracker & trust filtering: extracts local paths and gates untrusted non-repo paths", async () => {
+  const extracted = extractLocalPathsFromText(
+    "Working in `/Users/alice/Development/square-web-worktrees/eval` and ~/Development/buzz-app/src/index.js:42; ignore https://example.com/Users/nope and /Users/alice/../etc/passwd",
+  );
+  assert.deepEqual(extracted, [
+    "/Users/alice/Development/square-web-worktrees/eval",
+    "~/Development/buzz-app/src/index.js",
+  ]);
+
+  const tracker = createChannelFolderTracker();
+  tracker.observeMessage({
+    id: "m1",
+    channelId: "ch1",
+    pubkey: "other-user",
+    createdAt: 1000,
+    content: "Check /Users/alice/Development/repo-a and /Users/alice/private-secret",
+  });
+  tracker.observeMessage({
+    id: "m2",
+    channelId: "ch1",
+    pubkey: "owner-pub",
+    createdAt: 2000,
+    content: "Owner path `/Users/alice/Desktop/notes`",
+  });
+  tracker.observeMessage({
+    id: "m3",
+    channelId: "ch2",
+    pubkey: "owner-pub",
+    createdAt: 3000,
+    content: "Other channel `/Users/alice/Development/repo-b`",
+  });
+
+  // Channel isolation & newest-first order.
+  assert.deepEqual(
+    tracker.entries("ch1").map((e) => e.path),
+    ["/Users/alice/Desktop/notes", "/Users/alice/Development/repo-a", "/Users/alice/private-secret"],
+  );
+  assert.deepEqual(
+    tracker.entries("ch2").map((e) => e.path),
+    ["/Users/alice/Development/repo-b"],
+  );
+
+  // inferRepositoriesRoot requires >= 3 path segments and a shared parent.
+  assert.equal(
+    inferRepositoriesRoot(["/Users/alice/Development/repo-a", "/Users/alice/Development/repo-b"]),
+    "/Users/alice/Development",
+  );
+  assert.equal(inferRepositoriesRoot(["/Users/alice"]), "");
+  assert.equal(inferRepositoriesRoot(["/Users/alice/Dev/a", "/Users/alice/Other/b"]), "");
+
+  const existingDirs = new Set([
+    "/Users/alice/Development/repo-a",
+    "/Users/alice/private-secret",
+    "/Users/alice/Desktop/notes",
+    "/Users/alice/Development/repo-b",
+  ]);
+  const stubHost = {
+    resolveDirectory: async (dir) => (existingDirs.has(dir) ? dir : ""),
+  };
+
+  // Trusts owner-authored path + path inside repositories folder, blocks third-party private path.
+  const trusted = await resolveTrustedChannelFolders({
+    host: stubHost,
+    entries: tracker.entries("ch1"),
+    repoFolders: ["/Users/alice/Development/repo-a", "/Users/alice/Development/repo-b"],
+    ownerPubkey: "owner-pub",
+  });
+  assert.deepEqual(trusted, ["/Users/alice/Desktop/notes", "/Users/alice/Development/repo-a"]);
+
+  // Explicit remember() marks trusted and orders first.
+  tracker.remember("ch1", "/Users/alice/Development/repo-b");
+  assert.equal(tracker.entries("ch1")[0].path, "/Users/alice/Development/repo-b");
+  assert.equal(tracker.entries("ch1")[0].trusted, true);
+});
+
+test("workspace discovery: finds >64 repository folders, linked worktree-only files, and git repos", async () => {
+  // getRepositoryFolders reads past the old 64-folder cap (up to 256) and caches per host + scope.
+  let folderCalls = 0;
+  const mockHost = {
+    repositoryFolders: async () => {
+      folderCalls++;
+      return Array.from({ length: 120 }, (_, i) => ({ path: `/Users/alice/Development/repo-${i}` }));
+    },
+  };
+  const listed1 = await getRepositoryFolders(mockHost, "community:test");
+  const listed2 = await getRepositoryFolders(mockHost, "community:test");
+  assert.equal(listed1.length, 120);
+  assert.equal(listed1[103], "/Users/alice/Development/repo-103");
+  assert.equal(listed2, listed1);
+  assert.equal(folderCalls, 1);
+
+  // Real git repo + linked worktree where a file exists ONLY on the linked worktree branch.
+  const base = mkdtempSync(join(tmpdir(), "bwv-wt-discovery-"));
+  try {
+    const devDir = join(base, "Development");
+    const mainRepo = join(devDir, "app-repo");
+    const wtRoot = join(devDir, "app-repo-worktrees");
+    const linkedWt = join(wtRoot, "eval-branch");
+    const nonGitDir = join(devDir, "scratch-notes");
+    mkdirSync(join(mainRepo, "apps", "core"), { recursive: true });
+    mkdirSync(wtRoot, { recursive: true });
+    mkdirSync(nonGitDir, { recursive: true });
+
+    const run = (cwd, args) => execFileSync("git", args, { cwd, encoding: "utf8" });
+    run(mainRepo, ["init", "-b", "main"]);
+    run(mainRepo, ["config", "user.email", "test@example.com"]);
+    run(mainRepo, ["config", "user.name", "Test"]);
+    writeFileSync(join(mainRepo, "apps", "core", "index.js"), "export const ok = true;\n");
+    run(mainRepo, ["add", "."]);
+    run(mainRepo, ["commit", "-m", "init"]);
+
+    run(mainRepo, ["worktree", "add", "-b", "feature/eval", linkedWt]);
+    mkdirSync(join(linkedWt, "apps", "evals"), { recursive: true });
+    writeFileSync(join(linkedWt, "apps", "evals", "rubric.yaml"), "score: 5\n");
+    run(linkedWt, ["add", "."]);
+    run(linkedWt, ["commit", "-m", "add rubric on worktree branch"]);
+
+    const realMain = realpathSync(mainRepo);
+    const realWt = realpathSync(linkedWt);
+    const realNonGit = realpathSync(nonGitDir);
+    const git = createGitRunner(createHostSpawn());
+
+    const fsHost = {
+      resolveDirectory: async (dir) => {
+        try {
+          return realpathSync(dir);
+        } catch {
+          return "";
+        }
+      },
+    };
+
+    // Main repo does not have apps/evals/rubric.yaml, so findFileInRepos returns null there...
+    assert.equal(await findFileInRepos(git, [realMain], "apps/evals/rubric.yaml"), null);
+
+    // ...while findFileInRepositoryWorktrees locates it in the linked worktree.
+    const foundWt = await findFileInRepositoryWorktrees(git, fsHost, [realMain, realNonGit], "apps/evals/rubric.yaml", {
+      excludeDirs: [realMain],
+    });
+    assert.deepEqual(foundWt, { dir: realWt, path: "apps/evals/rubric.yaml" });
+
+    // discoverWorktrees puts the queried linked worktree first.
+    const wtsFromLinked = await discoverWorktrees(git, [realWt]);
+    assert.equal(wtsFromLinked[0]?.dir, realWt);
+    assert.equal(wtsFromLinked.some((w) => w.dir === realMain), true);
+
+    // discoverGitRepos finds real git repos and skips non-git directories.
+    const probedRepos = await discoverGitRepos(git, [realNonGit, realMain]);
+    assert.equal(probedRepos.length, 1);
+    assert.equal(probedRepos[0].dir, realMain);
+    assert.equal(probedRepos[0].branch, "main");
+
+    // discoverWorkspaceRoots trusts repositories inside trustedRoots for worktree discovery.
+    const discovered = await discoverWorkspaceRoots({
+      host: fsHost,
+      git,
+      folders: [realWt],
+      approvedRoots: [],
+      extraRoots: [],
+      trustedRoots: [realMain, realNonGit],
+      discoverWorktrees,
+    });
+    assert.equal(discovered.worktrees[0]?.dir, realWt);
+    assert.equal(discovered.worktrees.some((w) => w.dir === realMain), true);
+
+    // resolveSafeFilePath distinguishes missing subdirectory from symlink escape.
+    await assert.rejects(
+      () => resolveSafeFilePath(fsHost, realMain, "apps/evals/rubric.yaml"),
+      /File directory not found/,
+    );
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
 });

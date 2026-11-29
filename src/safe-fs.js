@@ -63,7 +63,10 @@ export async function resolveSafeFilePath(host, rootDir, relPath) {
     throw new Error(`Blocked path outside workspace root: ${relPath}`);
   }
   const canonicalParent = await resolveDirDirect(host, dirName(safeJoined));
-  if (!canonicalParent || !isPathInsideRoot(canonicalParent, canonicalRoot)) {
+  if (!canonicalParent) {
+    throw new Error(`File directory not found: ${relPath}`);
+  }
+  if (!isPathInsideRoot(canonicalParent, canonicalRoot)) {
     throw new Error(`Blocked symlink directory outside approved root: ${relPath}`);
   }
   return {
@@ -111,9 +114,77 @@ export async function checkRootApproval({ host, candidateDir, approvedRoots = []
 }
 
 /**
- * Resolves candidate workspace folders once in parallel, discovers git worktrees only inside
- * already-approved folders, canonicalizes worktree dirs + upgrades candidate labels, and
- * optionally resolves an explicit opaque `wt_…` ref against them.
+ * Infers the shared repositories parent folder (e.g. `/Users/willem/Development`)
+ * when all folders returned by `host.repositoryFolders` live directly inside one
+ * dedicated subdirectory (at least 3 path segments deep, never `/` or `$HOME`).
+ */
+export function inferRepositoriesRoot(canonicalRepoFolders) {
+  if (!Array.isArray(canonicalRepoFolders) || canonicalRepoFolders.length === 0) return "";
+  const parent = dirName(canonicalRepoFolders[0]);
+  if (!parent || parent === "/" || parent.split("/").filter(Boolean).length < 3) return "";
+  for (let i = 1; i < canonicalRepoFolders.length; i++) {
+    if (dirName(canonicalRepoFolders[i]) !== parent) return "";
+  }
+  return parent;
+}
+
+/**
+ * Resolves absolute paths observed in a channel's messages into canonical local
+ * directories, keeping only directories trusted via explicit selection, signed-in
+ * owner authorship, approved/extra roots, or Buzz's configured repositories folder.
+ */
+export async function resolveTrustedChannelFolders({
+  host,
+  entries = [],
+  approvedRoots = [],
+  extraRoots = [],
+  repoFolders = [],
+  ownerPubkey = "",
+}) {
+  if (!Array.isArray(entries) || entries.length === 0) return [];
+  const [canonicalApproved, canonicalRepoFolders] = await Promise.all([
+    canonicalizeRoots(host, [...approvedRoots, ...extraRoots]),
+    canonicalizeRoots(host, repoFolders),
+  ]);
+  const repoParent = inferRepositoriesRoot(canonicalRepoFolders);
+  const trustedRoots = repoParent
+    ? [...canonicalApproved, ...canonicalRepoFolders, repoParent]
+    : [...canonicalApproved, ...canonicalRepoFolders];
+
+  const resolvedList = await Promise.all(
+    entries.map(async (entry) => {
+      const raw = typeof entry === "string" ? entry : entry?.path;
+      if (!raw) return "";
+      let dir = await resolveDirCached(host, raw, { allowMissing: true });
+      if (!dir) {
+        const parent = dirName(raw);
+        if (parent && parent !== raw && parent !== "/") {
+          dir = await resolveDirCached(host, parent, { allowMissing: true });
+        }
+      }
+      if (!dir) return "";
+      const isTrusted =
+        Boolean(entry?.trusted) ||
+        Boolean(ownerPubkey && entry?.pubkey && entry.pubkey === ownerPubkey) ||
+        trustedRoots.some((root) => isPathInsideRoot(dir, root));
+      return isTrusted ? dir : "";
+    }),
+  );
+
+  const out = [];
+  const seen = new Set();
+  for (const dir of resolvedList) {
+    if (!dir || seen.has(dir)) continue;
+    seen.add(dir);
+    out.push(dir);
+  }
+  return out;
+}
+
+/**
+ * Resolves candidate workspace folders once in parallel, discovers git worktrees inside
+ * approved or trusted repository folders, canonicalizes worktree dirs + upgrades candidate
+ * labels, and optionally resolves an explicit opaque `wt_…` ref against them.
  */
 export async function discoverWorkspaceRoots({
   host,
@@ -121,16 +192,22 @@ export async function discoverWorkspaceRoots({
   folders = [],
   approvedRoots = [],
   extraRoots = [],
+  trustedRoots = [],
   initialRoot = "",
   requestedRef = "",
   discoverWorktrees,
   repoRegistry,
 }) {
   const rawFolders = initialRoot ? [initialRoot, ...folders] : [...folders];
-  const [canonicalFolders, canonicalApproved] = await Promise.all([
+  const [canonicalFolders, canonicalApproved, canonicalTrusted] = await Promise.all([
     canonicalizeRoots(host, rawFolders),
     canonicalizeRoots(host, [...approvedRoots, ...extraRoots]),
+    canonicalizeRoots(host, trustedRoots),
   ]);
+  const trustedParent = inferRepositoriesRoot(canonicalTrusted);
+  const discoveryAllowed = trustedParent
+    ? [...canonicalApproved, ...canonicalTrusted, trustedParent]
+    : [...canonicalApproved, ...canonicalTrusted];
 
   const byDir = new Map();
   const approvedFolders = [];
@@ -139,7 +216,7 @@ export async function discoverWorkspaceRoots({
     if (!byDir.has(dir)) {
       byDir.set(dir, { dir, name: baseName(dir), branch: "", label: baseName(dir), isMain: true });
     }
-    if (canonicalApproved.some((root) => isPathInsideRoot(dir, root))) {
+    if (discoveryAllowed.some((root) => isPathInsideRoot(dir, root))) {
       approvedFolders.push(dir);
     }
   }

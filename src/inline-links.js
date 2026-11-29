@@ -86,7 +86,7 @@ const NOT_BARE_FILES = new Set([
 ]);
 
 const EXPLICIT_BRANCH_BEFORE_RE =
-  /(?:\b(?:branch|branches|worktree|worktrees|checkout|rebased?(?:\s+onto)?|merged?(?:\s+(?:into|from))?|pushed(?:\s+to)?|pulled(?:\s+from)?|switched(?:\s+to)?)\s*[(["']?\s*|\b[0-9a-f]{7,40}\s*[(,:–—-]\s*)$/i;
+  /(?:\b(?:branch|branches|worktree|worktrees|checkout|rebased?(?:\s+onto)?|merged?(?:\s+(?:into|from))?|pushed(?:\s+to)?|pulled(?:\s+from)?|switched(?:\s+to)?)\s*[:(["']?\s*|\b[0-9a-f]{7,40}\s*[(,:–—-]\s*)$/i;
 const SOFT_BRANCH_BEFORE_RE = /(?:\b(?:on|onto|from)\s*[(["']?\s*)$/i;
 const BRANCH_AFTER_RE = /^\s*[)"']?\s*(?:branch|branches|worktree|worktrees|commits?)\b/i;
 const REPO_CONTEXT_RE =

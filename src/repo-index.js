@@ -1,5 +1,5 @@
-import { getWorkspaceFolders, gitDirArg } from "./git.js";
-import { canonicalizeRoots } from "./safe-fs.js";
+import { collectChannelFolders, gitDirArg } from "./git.js";
+import { canonicalizeRoots, inferRepositoriesRoot } from "./safe-fs.js";
 import { baseName, isPathInsideRoot, normalizePosixPath, rememberLocalBranch } from "./targets.js";
 
 const INDEX_TTL_MS = 60_000;
@@ -85,7 +85,14 @@ export function createRepoIndex() {
   };
 
   async function indexRepo(git, dir) {
-    const at = ["-C", gitDirArg(dir)];
+    const top = (
+      await git(["-C", gitDirArg(dir), "rev-parse", "--show-toplevel"], {
+        limit: 4096,
+        timeoutMs: 2000,
+      }).catch(() => "")
+    ).trim();
+    if (!top) return { dir, files: [], branches: [], githubRepo: "" };
+    const at = ["-C", gitDirArg(top)];
     const [filesRaw, branchesRaw, remoteRaw] = await Promise.all([
       git([...at, "ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
         limit: 4 * 1024 * 1024,
@@ -108,7 +115,7 @@ export function createRepoIndex() {
           .filter(Boolean)
       : [];
     const githubRepo = parseGitHubRemote(remoteRaw);
-    return { dir, files, branches, githubRepo };
+    return { dir: top, files, branches, githubRepo };
   }
 
   return {
@@ -137,10 +144,22 @@ export function createRepoIndex() {
       inFlight.clear();
       listeners.clear();
     },
-    async warm({ channelId, ctx, git, host, approvedRoots = [], extraRoots = [], repoRegistry, force = false }) {
+    async warm({
+      channelId,
+      scope = "",
+      ctx,
+      git,
+      host,
+      approvedRoots = [],
+      extraRoots = [],
+      repoRegistry,
+      channelFolders,
+      force = false,
+    }) {
       if (!git) return null;
       const key = channelId || "__default";
-      const rootsKey = `${(approvedRoots || []).join("\0")}|${(extraRoots || []).join("\0")}`;
+      const channelVer = channelFolders ? channelFolders.versionFor(channelId) : 0;
+      const rootsKey = `${(approvedRoots || []).join("\0")}|${(extraRoots || []).join("\0")}|${channelVer}`;
       const existing = entries.get(key);
       if (
         !force &&
@@ -154,10 +173,17 @@ export function createRepoIndex() {
 
       const job = (async () => {
         try {
-          const allowed = await canonicalizeRoots(host, [...approvedRoots, ...extraRoots]);
+          const [{ folders, repoFolders }, canonicalApproved] = await Promise.all([
+            collectChannelFolders({ ctx, host, channelId, scope, approvedRoots, extraRoots, channelFolders }),
+            canonicalizeRoots(host, [...approvedRoots, ...extraRoots]),
+          ]);
+          const canonicalRepoFolders = await canonicalizeRoots(host, repoFolders);
+          const repoParent = inferRepositoriesRoot(canonicalRepoFolders);
+          const allowed = repoParent
+            ? [...canonicalApproved, ...canonicalRepoFolders, repoParent]
+            : [...canonicalApproved, ...canonicalRepoFolders];
           if (allowed.length === 0) return null;
 
-          const folders = await getWorkspaceFolders(ctx, channelId, extraRoots);
           const merged = [...folders, ...(repoRegistry?.dirs?.() || [])];
           const canonical = (await canonicalizeRoots(host, merged))
             .filter((dir) => allowed.some((root) => isPathInsideRoot(dir, root)))
@@ -177,8 +203,11 @@ export function createRepoIndex() {
           const localBranches = new Set();
           const githubRepos = [];
           const seenGh = new Set();
+          const seenRepoDirs = new Set();
 
           for (const repo of results) {
+            if (!repo.dir || seenRepoDirs.has(repo.dir)) continue;
+            seenRepoDirs.add(repo.dir);
             if (repo.githubRepo && !seenGh.has(repo.githubRepo)) {
               seenGh.add(repo.githubRepo);
               githubRepos.push(repo.githubRepo);
