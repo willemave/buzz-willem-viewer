@@ -787,6 +787,26 @@ test("pdfjs-dist: lazy-loads, parses offline, restores both globals on unload, a
   assert.equal(Object.prototype.hasOwnProperty.call(globalThis, "pdfjsWorker"), false);
   assert.equal(Object.prototype.hasOwnProperty.call(globalThis, "pdfjsLib"), false);
 
+  // Reload race: start load 1, unload, immediately start load 2 — load 2 must keep its worker and open a PDF.
+  const retiredLoad = loadPdfJs();
+  cleanupPdfWorker();
+  const freshLoad = loadPdfJs();
+  await assert.rejects(() => retiredLoad, /PDF viewer unloaded/);
+  const pdfjsReloaded = await freshLoad;
+  const reloadedDoc = await pdfjsReloaded.getDocument({
+    data: new Uint8Array(minimalPdf),
+    useWorkerFetch: false,
+    isEvalSupported: false,
+  }).promise;
+  try {
+    assert.equal(reloadedDoc.numPages, 1);
+  } finally {
+    await reloadedDoc.destroy();
+    cleanupPdfWorker();
+  }
+  assert.equal(Object.prototype.hasOwnProperty.call(globalThis, "pdfjsWorker"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(globalThis, "pdfjsLib"), false);
+
   // If another consumer installs its own pdfjsWorker before unload, cleanupPdfWorker must preserve it.
   await loadPdfJs();
   const foreignWorker = { foreign: true };

@@ -77,26 +77,35 @@ export async function loadPdfJs() {
     pdfjsPromise = Promise.all([
       import("pdfjs-dist/build/pdf.min.mjs"),
       import("pdfjs-dist/build/pdf.worker.min.mjs"),
-    ])
-      .then(([pdfjsLib, pdfjsWorker]) => {
-        recordOwnedGlobal(ownership.worker, pdfjsWorker);
-        recordOwnedGlobal(ownership.lib, undefined);
+    ]).then(
+      ([pdfjsLib, pdfjsWorker]) => {
         if (gen !== loadGeneration) {
-          // Plugin unloaded while import was in flight — restore only globals owned by this load.
-          restoreOwnership(ownership);
+          // Only clean up if no newer load has taken ownership of the globals.
+          if (activeOwnership === null) {
+            recordOwnedGlobal(ownership.worker, undefined);
+            recordOwnedGlobal(ownership.lib, undefined);
+            restoreOwnership(ownership);
+          }
           throw new Error("PDF viewer unloaded.");
         }
-        return pdfjsLib;
-      })
-      .catch((err) => {
-        recordOwnedGlobal(ownership.worker, undefined);
+        recordOwnedGlobal(ownership.worker, pdfjsWorker);
         recordOwnedGlobal(ownership.lib, undefined);
+        return pdfjsLib;
+      },
+      (err) => {
         if (gen === loadGeneration) {
           pdfjsPromise = null;
+          recordOwnedGlobal(ownership.worker, undefined);
+          recordOwnedGlobal(ownership.lib, undefined);
+          restoreOwnership(ownership);
+        } else if (activeOwnership === null) {
+          recordOwnedGlobal(ownership.worker, undefined);
+          recordOwnedGlobal(ownership.lib, undefined);
+          restoreOwnership(ownership);
         }
-        restoreOwnership(ownership);
         throw err;
-      });
+      },
+    );
   }
   return pdfjsPromise;
 }
