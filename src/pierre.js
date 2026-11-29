@@ -1,4 +1,5 @@
 import {
+  disposeHighlighter,
   FileDiff,
   getFiletypeFromFileName,
   getSharedHighlighter,
@@ -7,54 +8,70 @@ import {
 } from "@pierre/diffs";
 import { ensureGitHeader } from "./targets.js";
 
+export { disposeHighlighter };
+
 const PIERRE_THEME = Object.freeze({
   light: "pierre-light",
   dark: "pierre-dark",
 });
 
-const SUPPORTED_LANGS = new Set([
-  "tsx",
-  "typescript",
-  "ts",
-  "javascript",
-  "js",
-  "jsx",
-  "json",
-  "jsonl",
-  "css",
-  "scss",
-  "html",
-  "xml",
-  "python",
-  "py",
-  "rust",
-  "rs",
-  "go",
-  "zsh",
-  "bash",
-  "sh",
-  "shellscript",
-  "yaml",
-  "yml",
-  "toml",
-  "sql",
-  "diff",
-  "patch",
-  "swift",
-]);
+/**
+ * Maps every supported filetype / extension to the exact canonical Shiki grammar ID
+ * registered by build.mjs so bundled grammars always match their internal grammar name.
+ */
+const CANONICAL_LANG = Object.freeze({
+  tsx: "tsx",
+  typescript: "tsx",
+  ts: "tsx",
+  mts: "tsx",
+  cts: "tsx",
+  javascript: "tsx",
+  js: "tsx",
+  jsx: "tsx",
+  mjs: "tsx",
+  cjs: "tsx",
+  json: "json",
+  jsonc: "json",
+  jsonl: "json",
+  ndjson: "json",
+  css: "css",
+  scss: "css",
+  less: "css",
+  html: "html",
+  htm: "html",
+  xml: "html",
+  svg: "html",
+  python: "python",
+  py: "python",
+  rust: "rust",
+  rs: "rust",
+  go: "go",
+  shellscript: "shellscript",
+  shell: "shellscript",
+  sh: "shellscript",
+  bash: "shellscript",
+  zsh: "shellscript",
+  yaml: "yaml",
+  yml: "yaml",
+  toml: "toml",
+  sql: "sql",
+  diff: "diff",
+  patch: "diff",
+  swift: "swift",
+});
 
 export function resolveSupportedLang(filePath) {
-  try {
-    const detected = getFiletypeFromFileName(filePath || "file.txt");
-    if (detected && SUPPORTED_LANGS.has(detected)) return detected;
-  } catch {
-    // Fall back to extension check.
-  }
   const ext = String(filePath || "")
     .split(".")
     .pop()
     ?.toLowerCase();
-  if (ext && SUPPORTED_LANGS.has(ext)) return ext;
+  if (ext && CANONICAL_LANG[ext]) return CANONICAL_LANG[ext];
+  try {
+    const detected = getFiletypeFromFileName(filePath || "file.txt");
+    if (detected && CANONICAL_LANG[detected]) return CANONICAL_LANG[detected];
+  } catch {
+    // Fall back to plain text.
+  }
   return "text";
 }
 
@@ -63,16 +80,43 @@ export function detectColorMode() {
   return document.documentElement.dataset.colorMode === "light" ? "light" : "dark";
 }
 
+// One shared MutationObserver across all mounted viewer panels.
+const colorModeListeners = new Set();
+let colorModeObserver = null;
+let cachedColorMode = detectColorMode();
+
+function subscribeColorMode(listener) {
+  colorModeListeners.add(listener);
+  if (!colorModeObserver && typeof document !== "undefined" && typeof MutationObserver !== "undefined") {
+    cachedColorMode = detectColorMode();
+    colorModeObserver = new MutationObserver(() => {
+      const next = detectColorMode();
+      if (next !== cachedColorMode) {
+        cachedColorMode = next;
+        for (const fn of colorModeListeners) fn();
+      }
+    });
+    colorModeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-color-mode"],
+    });
+  }
+  return () => {
+    colorModeListeners.delete(listener);
+    if (colorModeListeners.size === 0 && colorModeObserver) {
+      colorModeObserver.disconnect();
+      colorModeObserver = null;
+    }
+  };
+}
+
+function getColorModeSnapshot() {
+  if (!colorModeObserver) return detectColorMode();
+  return cachedColorMode;
+}
+
 export function useColorMode(React) {
-  const [mode, setMode] = React.useState(detectColorMode);
-  React.useEffect(() => {
-    if (typeof document === "undefined") return;
-    const root = document.documentElement;
-    const obs = new MutationObserver(() => setMode(detectColorMode()));
-    obs.observe(root, { attributes: true, attributeFilter: ["data-color-mode"] });
-    return () => obs.disconnect();
-  }, []);
-  return mode;
+  return React.useSyncExternalStore(subscribeColorMode, getColorModeSnapshot, () => "dark");
 }
 
 /** Highlights standalone code lines via Pierre's shared Shiki-JS highlighter. */
@@ -147,8 +191,11 @@ function extractPatchLineText(fileDiff, range) {
 export function createPierreDiffView(React) {
   const h = React.createElement;
 
-  return function PierreDiffView({ patch, filePath, diffStyle = "unified", onSelectLines }) {
+  function PierreDiffViewInner({ patch, filePath, diffStyle = "unified", onSelectLines }) {
     const containerRef = React.useRef(null);
+    const onSelectRef = React.useRef(onSelectLines);
+    onSelectRef.current = onSelectLines;
+    const hasSelectHandler = Boolean(onSelectLines);
     const themeType = useColorMode(React);
     const [failed, setFailed] = React.useState(false);
 
@@ -191,12 +238,13 @@ export function createPierreDiffView(React) {
               container.appendChild(slot);
 
               const handleSelect = (range) => {
-                if (!range || !onSelectLines) return;
+                const callback = onSelectRef.current;
+                if (!range || !callback) return;
                 const start = Math.min(range.start, range.end ?? range.start);
                 const end = Math.max(range.start, range.end ?? range.start);
                 const lineRange = end > start ? `L${start}-L${end}` : `L${start}`;
                 const quote = extractPatchLineText(fileDiff, range);
-                onSelectLines({
+                callback({
                   filePath: fileDiff.name || filePath || "",
                   lineRange,
                   quote,
@@ -209,11 +257,11 @@ export function createPierreDiffView(React) {
                 diffStyle,
                 overflow: "scroll",
                 disableFileHeader: parsedFiles.length === 1,
-                enableLineSelection: Boolean(onSelectLines),
-                enableGutterUtility: Boolean(onSelectLines),
+                enableLineSelection: hasSelectHandler,
+                enableGutterUtility: hasSelectHandler,
                 onGutterUtilityClick: handleSelect,
                 onLineNumberClick: (info) => {
-                  if (!onSelectLines || !info?.lineNumber) return;
+                  if (!onSelectRef.current || !info?.lineNumber) return;
                   handleSelect({
                     start: info.lineNumber,
                     end: info.lineNumber,
@@ -240,7 +288,7 @@ export function createPierreDiffView(React) {
         }
         if (container) container.innerHTML = "";
       };
-    }, [parsedFiles, diffStyle, themeType, filePath, onSelectLines]);
+    }, [parsedFiles, diffStyle, themeType, filePath, hasSelectHandler]);
 
     if (!patch || !patch.trim()) {
       return h("div", { className: "bwv-empty" }, "No changes to display.");
@@ -253,5 +301,7 @@ export function createPierreDiffView(React) {
       );
     }
     return h("div", { ref: containerRef, className: "bwv-pierre-host" });
-  };
+  }
+
+  return React.memo ? React.memo(PierreDiffViewInner) : PierreDiffViewInner;
 }

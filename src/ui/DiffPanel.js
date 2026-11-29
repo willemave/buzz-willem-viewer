@@ -5,155 +5,194 @@ import {
   listRefs,
   loadFilePatch,
 } from "../git.js";
-import { createPierreDiffView } from "../pierre.js";
-import { canonicalizeRoots, checkRootApproval, readApprovedLocalFile } from "../safe-fs.js";
+import {
+  checkRootApproval,
+  discoverWorkspaceRoots,
+  readApprovedLocalFile,
+} from "../safe-fs.js";
 import {
   baseName,
   buildDiffTarget,
   buildFileTarget,
   isAbsoluteLocalPath,
-  isPathInsideRoot,
   opaqueRepoId,
   summarizePatchFiles,
 } from "../targets.js";
+import { createApprovalCards } from "./ApprovalCard.js";
+import { createDiffWorkspace } from "./DiffWorkspace.js";
 
-const SPLIT_BREAKPOINT_PX = 760;
-const RAIL_BREAKPOINT_PX = 880;
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: false });
+const MAX_PATCH_CACHE_ENTRIES = 24;
+const MAX_PATCH_CACHE_BYTES = 4 * 1024 * 1024;
 
-const STATUS_LETTER = {
-  added: "A",
-  deleted: "D",
-  renamed: "R",
-  copied: "C",
-  modified: "M",
-};
+function createPatchCache() {
+  const map = new Map();
+  let totalBytes = 0;
+
+  const sizeOf = (entry) => (typeof entry?.patch === "string" ? entry.patch.length * 2 : 0);
+
+  return {
+    get(key) {
+      if (!map.has(key)) return undefined;
+      const val = map.get(key);
+      map.delete(key);
+      map.set(key, val);
+      return val;
+    },
+    set(key, val) {
+      if (map.has(key)) {
+        totalBytes -= sizeOf(map.get(key));
+        map.delete(key);
+      }
+      map.set(key, val);
+      totalBytes += sizeOf(val);
+      while (map.size > MAX_PATCH_CACHE_ENTRIES || (map.size > 1 && totalBytes > MAX_PATCH_CACHE_BYTES)) {
+        const oldest = map.keys().next().value;
+        if (oldest === undefined) break;
+        totalBytes -= sizeOf(map.get(oldest));
+        map.delete(oldest);
+      }
+    },
+    clear() {
+      map.clear();
+      totalBytes = 0;
+    },
+  };
+}
 
 export function createDiffPanel(React, deps) {
   const h = React.createElement;
-  const PierreDiffView = createPierreDiffView(React);
-  const { CommentStrip } = deps;
+  const DiffWorkspace = createDiffWorkspace(React, deps);
+  const { ApprovalCard, UnresolvedRefCard } = createApprovalCards(React);
 
-  return function DiffPanel({ target, parsed, context, channelContext, activeScope, open }) {
-    const { ctx, git, settingsStore, composerBridge, chatDiffStore, repoRegistry } = deps;
+  /** Handles in-memory chat patches and local `.diff`/`.patch` files without Git state. */
+  function StaticDiffPanel({ target, parsed, conversation, git }) {
+    const { ctx, settingsStore, composerBridge, chatDiffStore, repoRegistry } = deps;
     const settings = React.useSyncExternalStore(
       settingsStore.subscribe,
       settingsStore.snapshot,
       settingsStore.snapshot,
     );
+    const isChatDiff = parsed.kind === "chat-diff";
+    const isAbs = !isChatDiff && isAbsoluteLocalPath(parsed.path);
+    const explicitRef = !isChatDiff ? parsed.ref || "" : "";
 
-    const requestedRepo = parsed?.ref ? repoRegistry.lookup(parsed.ref) || "" : parsed?.repo || "";
-
-    const panelRef = React.useRef(null);
-    const [paneWidth, setPaneWidth] = React.useState(520);
-    const [styleOverride, setStyleOverride] = React.useState(null);
-    const [drawerOpen, setDrawerOpen] = React.useState(false);
-    const [treeQuery, setTreeQuery] = React.useState("");
-
-    const [worktrees, setWorktrees] = React.useState([]);
-    const [selectedRepo, setSelectedRepo] = React.useState(requestedRepo);
-    const [mode, setMode] = React.useState(
-      parsed?.mode || (parsed?.base ? "branch" : "working"),
+    const [roots, setRoots] = React.useState([]);
+    const [selectedRoot, setSelectedRoot] = React.useState(
+      () => (explicitRef && repoRegistry.lookup(explicitRef)) || parsed.root || "",
     );
-    const [baseRef, setBaseRef] = React.useState(parsed?.base || "");
-    const [headRef, setHeadRef] = React.useState(parsed?.head || "HEAD");
-    const [refs, setRefs] = React.useState([]);
-    const [refreshTick, setRefreshTick] = React.useState(0);
-
-    const [fileList, setFileList] = React.useState({ files: [] });
-    const { files, label: compareLabel, comparison } = fileList;
-    const [activeFile, setActiveFile] = React.useState(parsed?.file || "");
-    const [loadingFiles, setLoadingFiles] = React.useState(true);
-    const [listError, setListError] = React.useState(null);
-
-    const [patchText, setPatchText] = React.useState("");
-    const [patchBinary, setPatchBinary] = React.useState(false);
-    const [patchTruncated, setPatchTruncated] = React.useState(false);
-    const [patchLoading, setPatchLoading] = React.useState(false);
-    const [patchError, setPatchError] = React.useState(null);
-    const [pendingApproval, setPendingApproval] = React.useState(null);
-
-    const [commentCtx, setCommentCtx] = React.useState({
-      filePath: "",
-      lineRange: "",
-      quote: "",
-      signal: 0,
+    const [unresolvedRef, setUnresolvedRef] = React.useState(false);
+    const [state, setState] = React.useState({
+      kind: "loading",
+      files: [],
+      label: isChatDiff ? "Shared chat patch" : baseName(parsed.path),
+      approvalRoot: "",
+      approvalDetail: "",
+      error: "",
     });
-    const [copiedLink, setCopiedLink] = React.useState(false);
-
-    const isChatDiff = parsed?.kind === "chat-diff";
-    const isDiffFile = parsed?.kind === "diff-file";
-    const filterKey = (parsed?.files || []).join(",");
+    const [activeFile, setActiveFile] = React.useState("");
 
     React.useEffect(() => {
-      const el = panelRef.current;
-      if (!el || typeof ResizeObserver === "undefined") return;
-      const obs = new ResizeObserver((entries) => {
-        const width = entries[0]?.contentRect?.width;
-        if (width && width > 0) setPaneWidth(Math.round(width));
-      });
-      obs.observe(el);
-      return () => obs.disconnect();
-    }, []);
-
-    const effectiveDiffStyle =
-      styleOverride ||
-      (settings.defaultDiffStyle === "auto"
-        ? paneWidth >= SPLIT_BREAKPOINT_PX
-          ? "split"
-          : "unified"
-        : settings.defaultDiffStyle);
-
-    const dockRail = paneWidth >= RAIL_BREAKPOINT_PX;
-
-    // Discover worktrees ONLY inside already-approved folders (never spawn git before approval).
-    React.useEffect(() => {
-      if (isChatDiff || isDiffFile || !git) return;
       let cancelled = false;
+      setState((prev) => ({ ...prev, kind: "loading", error: "", approvalRoot: "" }));
 
       (async () => {
-        const channelId = context?.channelId || channelContext?.channelId;
-        const folders = await getWorkspaceFolders(ctx, channelId, settings.extraRoots);
-        const approved = await canonicalizeRoots(ctx.host, [
-          ...(settings.approvedRoots || []),
-          ...(settings.extraRoots || []),
-        ]);
+        if (isChatDiff) {
+          const entry = chatDiffStore.get(parsed.id);
+          if (!entry) {
+            throw new Error(
+              "This chat diff is no longer in memory. Click the diff button on the message again.",
+            );
+          }
+          const summary = summarizePatchFiles(entry.patch);
+          if (cancelled) return;
+          setState({
+            kind: "ready",
+            files: summary,
+            label: entry.label || "Shared chat patch",
+            approvalRoot: "",
+            approvalDetail: "",
+            error: "",
+          });
+          setActiveFile((prev) => (summary.some((f) => f.path === prev) ? prev : summary[0]?.path || ""));
+          return;
+        }
 
-        const approvedFolders = [];
-        let firstUnapproved = "";
-        for (const folder of folders) {
-          const canonical = ctx.host?.resolveDirectory
-            ? await ctx.host.resolveDirectory(folder, { create: false }).catch(() => "")
-            : folder;
-          if (!canonical) continue;
-          if (approved.some((root) => isPathInsideRoot(canonical, root))) {
-            approvedFolders.push(canonical);
-          } else if (!firstUnapproved) {
-            firstUnapproved = canonical;
+        const folders = await getWorkspaceFolders(ctx, conversation.channelId, settings.extraRoots);
+        let activeRoot = selectedRoot;
+        let candidateRoots = folders.map((dir) => ({ dir, label: baseName(dir) }));
+
+        if (!isAbs) {
+          const discovered = await discoverWorkspaceRoots({
+            host: ctx.host,
+            git,
+            folders,
+            approvedRoots: settings.approvedRoots,
+            extraRoots: settings.extraRoots,
+            initialRoot: selectedRoot,
+            requestedRef: explicitRef,
+            discoverWorktrees,
+            repoRegistry,
+          });
+          if (cancelled) return;
+          candidateRoots = discovered.roots;
+          setRoots(discovered.roots);
+          if (explicitRef) {
+            if (discovered.matchedRefDir) {
+              activeRoot = discovered.matchedRefDir;
+              setSelectedRoot(activeRoot);
+              setUnresolvedRef(false);
+            } else if (!activeRoot) {
+              setUnresolvedRef(true);
+              setState((prev) => ({ ...prev, kind: "unresolved-ref", files: [] }));
+              return;
+            }
+          } else if (!activeRoot && discovered.roots.length > 0) {
+            activeRoot = discovered.roots[0].dir;
+            setSelectedRoot(activeRoot);
           }
         }
 
-        const discovered =
-          approvedFolders.length > 0 ? await discoverWorktrees(git, approvedFolders) : [];
-        if (cancelled) return;
-        for (const wt of discovered) repoRegistry.remember(opaqueRepoId(wt.dir), wt.dir);
-        setWorktrees(discovered);
-        setSelectedRepo((prev) => {
-          if (parsed?.ref) {
-            const byRef = discovered.find((w) => opaqueRepoId(w.dir) === parsed.ref);
-            if (byRef) return byRef.dir;
-            if (requestedRepo) return requestedRepo;
-          }
-          if (requestedRepo) {
-            const matched = discovered.find(
-              (w) => w.dir === requestedRepo || w.name === requestedRepo || w.branch === requestedRepo,
-            );
-            return matched ? matched.dir : requestedRepo;
-          }
-          if (prev && discovered.some((w) => w.dir === prev)) return prev;
-          return discovered[0]?.dir || firstUnapproved || "";
+        const res = await readApprovedLocalFile({
+          host: ctx.host,
+          git,
+          rawPath: parsed.path,
+          activeRoot,
+          roots: candidateRoots,
+          approvedRoots: settings.approvedRoots,
+          extraRoots: settings.extraRoots,
         });
-      })().catch(() => {
-        if (!cancelled) setWorktrees([]);
+        if (cancelled) return;
+        if (res.status === "needs-approval") {
+          setState((prev) => ({
+            ...prev,
+            kind: "needs-approval",
+            files: [],
+            approvalRoot: res.approvalRoot,
+            approvalDetail: res.path,
+          }));
+          return;
+        }
+        const text = UTF8_DECODER.decode(res.bytes);
+        const summary = summarizePatchFiles(text);
+        setState({
+          kind: "ready",
+          files: summary,
+          label: baseName(parsed.path),
+          approvalRoot: "",
+          approvalDetail: "",
+          error: "",
+        });
+        setActiveFile((prev) => (summary.some((f) => f.path === prev) ? prev : summary[0]?.path || ""));
+      })().catch((err) => {
+        if (!cancelled) {
+          setState((prev) => ({
+            ...prev,
+            kind: "error",
+            files: [],
+            error: err instanceof Error ? err.message : String(err),
+          }));
+        }
       });
 
       return () => {
@@ -161,19 +200,182 @@ export function createDiffPanel(React, deps) {
       };
     }, [
       isChatDiff,
-      isDiffFile,
-      context?.channelId,
-      channelContext?.channelId,
-      parsed?.ref,
-      requestedRepo,
+      isAbs,
+      explicitRef,
+      parsed.id,
+      parsed.path,
+      selectedRoot,
+      conversation.channelId,
+      git,
       settings.approvedRoots,
       settings.extraRoots,
-      refreshTick,
+      chatDiffStore,
+      repoRegistry,
     ]);
 
-    // Load git refs ONLY after selectedRepo passes folder approval.
+    const currentFile = state.files.find((f) => f.path === activeFile) || state.files[0];
+    const patchState = !currentFile
+      ? { kind: "idle", patch: "" }
+      : currentFile.binary
+        ? { kind: "binary", patch: "" }
+        : { kind: "ready", patch: currentFile.patch || "" };
+
+    const shareableLink = React.useMemo(() => {
+      if (isChatDiff) return target;
+      if (!parsed.path || isAbs) return "";
+      const ref = selectedRoot ? opaqueRepoId(selectedRoot) : parsed.ref || undefined;
+      return buildFileTarget({ path: parsed.path, ref });
+    }, [isChatDiff, isAbs, parsed.path, parsed.ref, selectedRoot, target]);
+
+    const bodyOverride =
+      state.kind === "unresolved-ref" || (unresolvedRef && !selectedRoot)
+        ? h(UnresolvedRefCard, {
+            refId: explicitRef,
+            targetPath: parsed.path,
+            roots,
+            onSelectRoot: (dir) => {
+              setSelectedRoot(dir);
+              setUnresolvedRef(false);
+            },
+          })
+        : state.kind === "needs-approval"
+          ? h(ApprovalCard, {
+              title: "Approve folder before reading",
+              message:
+                "Chat links never grant disk access automatically. Approve this folder once to view diff files inside it:",
+              root: state.approvalRoot,
+              detailLabel: "Target",
+              detail: state.approvalDetail,
+              actionLabel: "Approve folder & open",
+              onApprove: () => settingsStore.approveRoot(state.approvalRoot),
+            })
+          : state.kind === "error"
+            ? h("div", { className: "bwv-error", role: "alert" }, state.error)
+            : null;
+
+    return h(DiffWorkspace, {
+      headerControls: h("span", { className: "bwv-title bwv-grow" }, state.label || "Diff"),
+      shareableLink,
+      compareLabel: state.label,
+      files: state.files,
+      activeFile,
+      onSelectFile: setActiveFile,
+      loadingFiles: state.kind === "loading",
+      bodyOverride,
+      patchState,
+      defaultDiffStyle: settings.defaultDiffStyle,
+      onOpenFile: null,
+      conversation,
+      composerBridge,
+      host: ctx.host,
+    });
+  }
+
+  /** Handles live Git worktree comparisons using Daneel's pinned `comparison` lifecycle + patch cache. */
+  function GitDiffPanel({ target, parsed, conversation, git, open }) {
+    const { ctx, settingsStore, composerBridge, repoRegistry } = deps;
+    const settings = React.useSyncExternalStore(
+      settingsStore.subscribe,
+      settingsStore.snapshot,
+      settingsStore.snapshot,
+    );
+
+    const explicitRef = parsed.ref || "";
+    const requestedRepo = (explicitRef && repoRegistry.lookup(explicitRef)) || parsed.repo || "";
+    const filterKey = (parsed.files || []).join("\0");
+
+    const patchCacheRef = React.useRef(null);
+    if (!patchCacheRef.current) patchCacheRef.current = createPatchCache();
+
+    const [worktrees, setWorktrees] = React.useState([]);
+    const [discovering, setDiscovering] = React.useState(true);
+    const [selectedRepo, setSelectedRepo] = React.useState(requestedRepo);
+    const userPickedRepoRef = React.useRef(false);
+    const [unresolvedRef, setUnresolvedRef] = React.useState(false);
+    const [mode, setMode] = React.useState(parsed.mode || (parsed.base ? "branch" : "working"));
+    const [baseRef, setBaseRef] = React.useState(parsed.base || "");
+    const [headRef, setHeadRef] = React.useState(parsed.head || "HEAD");
+    const [refs, setRefs] = React.useState([]);
+    const [refreshTick, setRefreshTick] = React.useState(0);
+
+    const [listState, setListState] = React.useState({
+      kind: "loading",
+      files: [],
+      label: "",
+      comparison: null,
+      approvalRoot: "",
+      error: "",
+    });
+    const [activeFile, setActiveFile] = React.useState(parsed.file || "");
+    const [patchState, setPatchState] = React.useState({ kind: "idle", patch: "", error: "" });
+
+    // 1. Discover worktrees inside approved workspace folders once per channel / settings change.
     React.useEffect(() => {
-      if (isChatDiff || isDiffFile || !git || !selectedRepo || pendingApproval) return;
+      let cancelled = false;
+      setDiscovering(true);
+      (async () => {
+        const folders = await getWorkspaceFolders(ctx, conversation.channelId, settings.extraRoots);
+        const discovered = await discoverWorkspaceRoots({
+          host: ctx.host,
+          git,
+          folders,
+          approvedRoots: settings.approvedRoots,
+          extraRoots: settings.extraRoots,
+          initialRoot: requestedRepo,
+          requestedRef: explicitRef,
+          discoverWorktrees,
+          repoRegistry,
+        });
+        if (cancelled) return;
+
+        const mergedWts = discovered.worktrees.length > 0 ? discovered.worktrees : discovered.roots;
+        setWorktrees(mergedWts);
+        if (mergedWts.length > 0) {
+          repoRegistry.rememberMany(mergedWts.map((wt) => wt.dir));
+        }
+
+        if (explicitRef) {
+          const matched =
+            discovered.matchedRefDir ||
+            mergedWts.find((wt) => opaqueRepoId(wt.dir) === explicitRef)?.dir ||
+            "";
+          if (matched) {
+            setSelectedRepo(matched);
+            setUnresolvedRef(false);
+          } else if (!userPickedRepoRef.current) {
+            setUnresolvedRef(true);
+          }
+        } else {
+          setUnresolvedRef(false);
+          setSelectedRepo((prev) => prev || mergedWts[0]?.dir || "");
+        }
+        setDiscovering(false);
+      })().catch(() => {
+        if (!cancelled) setDiscovering(false);
+      });
+
+      return () => {
+        cancelled = true;
+      };
+    }, [
+      conversation.channelId,
+      explicitRef,
+      requestedRepo,
+      git,
+      settings.approvedRoots,
+      settings.extraRoots,
+      repoRegistry,
+    ]);
+
+    const needsApproval = listState.kind === "needs-approval";
+
+    // 2. Load git refs ONLY when mode actually displays ref pickers ("branch" or "range") and repo is approved.
+    React.useEffect(() => {
+      if (!git || !selectedRepo || (mode !== "branch" && mode !== "range")) {
+        setRefs([]);
+        return;
+      }
+      if (needsApproval) return;
       let cancelled = false;
       checkRootApproval({
         host: ctx.host,
@@ -183,7 +385,11 @@ export function createDiffPanel(React, deps) {
       })
         .then((res) => (res.approved ? listRefs(git, res.canonical) : []))
         .then((found) => {
-          if (!cancelled) setRefs(found);
+          if (cancelled) return;
+          setRefs(found);
+          if (mode === "range" && found.length > 0) {
+            setBaseRef((prev) => prev || found[0]);
+          }
         })
         .catch(() => {
           if (!cancelled) setRefs([]);
@@ -191,104 +397,99 @@ export function createDiffPanel(React, deps) {
       return () => {
         cancelled = true;
       };
-    }, [isChatDiff, isDiffFile, selectedRepo, pendingApproval, settings.approvedRoots, settings.extraRoots]);
+    }, [git, selectedRepo, mode, needsApproval, settings.approvedRoots, settings.extraRoots]);
 
-    // Load file list (either chat-diff, local .diff file, or live git worktree).
+    // 3. Load changed file list and pin the exact resolved `comparison` atomically.
     React.useEffect(() => {
+      if (discovering) return;
+      if (unresolvedRef && !selectedRepo) {
+        setListState({
+          kind: "unresolved-ref",
+          files: [],
+          label: "",
+          comparison: null,
+          approvalRoot: "",
+          error: "",
+        });
+        return;
+      }
+
       let cancelled = false;
-      setLoadingFiles(true);
-      setListError(null);
-      setPendingApproval(null);
-      setFileList({ files: [] });
+      patchCacheRef.current.clear();
+      setListState({
+        kind: "loading",
+        files: [],
+        label: "",
+        comparison: null,
+        approvalRoot: "",
+        error: "",
+      });
 
       (async () => {
-        if (isChatDiff) {
-          const entry = chatDiffStore.get(parsed.id);
-          if (!entry) {
-            throw new Error("This chat diff is no longer in memory. Click the diff button on the message again.");
-          }
-          const summary = summarizePatchFiles(entry.patch);
-          if (cancelled) return;
-          setFileList({ files: summary, label: entry.label || "Shared chat patch" });
-          setActiveFile((prev) =>
-            summary.some((f) => f.path === prev) ? prev : summary[0]?.path || "",
-          );
-          setLoadingFiles(false);
-          return;
-        }
-
-        if (isDiffFile) {
-          const channelId = context?.channelId || channelContext?.channelId;
-          const folders = await getWorkspaceFolders(ctx, channelId, settings.extraRoots);
-          const candidateRoots = folders.map((dir) => ({ dir, label: baseName(dir) }));
-          const diffFileRoot = (parsed.ref ? repoRegistry.lookup(parsed.ref) : undefined) || parsed.root || folders[0];
-          const res = await readApprovedLocalFile({
-            host: ctx.host,
-            git,
-            rawPath: parsed.path,
-            activeRoot: diffFileRoot,
-            roots: candidateRoots,
-            approvedRoots: settings.approvedRoots,
-            extraRoots: settings.extraRoots,
-          });
-          if (cancelled) return;
-          if (res.status === "needs-approval") {
-            setPendingApproval({ root: res.approvalRoot, detail: res.path });
-            setLoadingFiles(false);
-            return;
-          }
-          const text = new TextDecoder("utf-8", { fatal: false }).decode(res.bytes);
-          const summary = summarizePatchFiles(text);
-          setFileList({ files: summary, label: baseName(parsed.path) });
-          setActiveFile((prev) =>
-            summary.some((f) => f.path === prev) ? prev : summary[0]?.path || "",
-          );
-          setLoadingFiles(false);
-          return;
-        }
-
-        if (!git) {
-          throw new Error("Git process access requires Buzz desktop.");
-        }
+        if (!git) throw new Error("Git process access requires Buzz desktop.");
         if (!selectedRepo) {
-          setFileList({ files: [], label: "No workspace repository found" });
-          setLoadingFiles(false);
+          setListState({
+            kind: "ready",
+            files: [],
+            label: "No workspace repository found",
+            comparison: null,
+            approvalRoot: "",
+            error: "",
+          });
           return;
         }
-
-        const repoCheck = await checkRootApproval({
+        const approval = await checkRootApproval({
           host: ctx.host,
           candidateDir: selectedRepo,
           approvedRoots: settings.approvedRoots,
           extraRoots: settings.extraRoots,
         });
-        if (!repoCheck.approved) {
-          if (!cancelled) {
-            setPendingApproval({ root: repoCheck.canonical, detail: selectedRepo });
-            setLoadingFiles(false);
-          }
+        if (cancelled) return;
+        if (!approval.approved) {
+          setListState({
+            kind: "needs-approval",
+            files: [],
+            label: "",
+            comparison: null,
+            approvalRoot: approval.canonical,
+            error: "",
+          });
           return;
         }
 
-        const filterFiles = filterKey ? filterKey.split(",") : [];
-        const result = await listDiffFiles(git, repoCheck.canonical, {
+        repoRegistry.refFor(approval.canonical);
+        const result = await listDiffFiles(git, approval.canonical, {
           mode,
-          base: baseRef || undefined,
-          head: headRef || "HEAD",
-          filterFiles,
+          base: mode === "branch" || mode === "range" ? baseRef || undefined : undefined,
+          head: mode === "range" ? headRef || "HEAD" : undefined,
+          filterFiles: parsed.files || [],
         });
         if (cancelled) return;
-        setFileList(result);
-        setActiveFile((prev) => {
-          if (parsed?.file && result.files.some((f) => f.path === parsed.file)) return parsed.file;
-          if (prev && result.files.some((f) => f.path === prev)) return prev;
-          return result.files[0]?.path || "";
+        setListState({
+          kind: "ready",
+          files: result.files,
+          label: result.label,
+          comparison: result.comparison,
+          approvalRoot: "",
+          error: "",
         });
-        setLoadingFiles(false);
+        setActiveFile((prev) =>
+          result.files.some((f) => f.path === prev)
+            ? prev
+            : parsed.file && result.files.some((f) => f.path === parsed.file)
+              ? parsed.file
+              : result.files[0]?.path || "",
+        );
       })().catch((err) => {
         if (!cancelled) {
-          setListError(err instanceof Error ? err.message : String(err));
-          setLoadingFiles(false);
+          setListState({
+            kind: "error",
+            files: [],
+            label: "",
+            comparison: null,
+            approvalRoot: "",
+            error: err instanceof Error ? err.message : String(err),
+          });
         }
       });
 
@@ -296,490 +497,221 @@ export function createDiffPanel(React, deps) {
         cancelled = true;
       };
     }, [
-      isChatDiff,
-      isDiffFile,
-      parsed?.id,
-      parsed?.path,
-      parsed?.root,
-      parsed?.file,
+      discovering,
+      unresolvedRef,
       selectedRepo,
       mode,
       baseRef,
       headRef,
       filterKey,
       refreshTick,
-      context?.channelId,
-      channelContext?.channelId,
+      git,
       settings.approvedRoots,
       settings.extraRoots,
+      repoRegistry,
     ]);
 
-    const currentIndex = Math.max(
-      0,
-      files.findIndex((f) => f.path === activeFile),
-    );
-    const currentFile = files[currentIndex];
+    const currentFile = listState.files.find((f) => f.path === activeFile) || listState.files[0];
 
-    // Load active file's patch — strictly bound to the approved repo that produced `files`.
+    // 4. Load active file's patch from the pinned `comparison`, with bounded LRU caching.
     React.useEffect(() => {
-      if (!currentFile || pendingApproval || loadingFiles) {
-        setPatchText("");
-        setPatchBinary(false);
-        setPatchTruncated(false);
-        setPatchError(null);
+      if (listState.kind !== "ready" || !currentFile || !git || !listState.comparison) {
+        setPatchState({ kind: "idle", patch: "", error: "" });
         return;
       }
-      if (isChatDiff || isDiffFile) {
-        setPatchBinary(Boolean(currentFile.binary));
-        setPatchTruncated(false);
-        setPatchText(currentFile.patch || "");
-        setPatchError(null);
-        setPatchLoading(false);
+      const cacheKey = `${listState.comparison.dir}|${listState.comparison.refArgs.join("\0")}|${currentFile.path}`;
+      const cached = patchCacheRef.current.get(cacheKey);
+      if (cached) {
+        setPatchState(cached);
         return;
       }
-      if (!git || !comparison) return;
 
       let cancelled = false;
-      setPatchLoading(true);
-      setPatchError(null);
-      setPatchTruncated(false);
-      loadFilePatch(git, ctx.host, comparison, currentFile)
+      setPatchState({ kind: "loading", patch: "", error: "" });
+      loadFilePatch(git, ctx.host, listState.comparison, currentFile)
         .then((res) => {
           if (cancelled) return;
-          setPatchBinary(Boolean(res.binary));
-          setPatchTruncated(Boolean(res.truncated));
-          setPatchText(res.patch || "");
-          setPatchLoading(false);
+          const next = res.binary
+            ? { kind: "binary", patch: "", error: "" }
+            : res.truncated
+              ? { kind: "truncated", patch: res.patch || "", error: "" }
+              : { kind: "ready", patch: res.patch || "", error: "" };
+          patchCacheRef.current.set(cacheKey, next);
+          setPatchState(next);
         })
         .catch((err) => {
           if (!cancelled) {
-            setPatchError(err instanceof Error ? err.message : String(err));
-            setPatchText("");
-            setPatchLoading(false);
+            setPatchState({
+              kind: "error",
+              patch: "",
+              error: err instanceof Error ? err.message : String(err),
+            });
           }
         });
 
       return () => {
         cancelled = true;
       };
-    }, [currentFile, pendingApproval, loadingFiles, isChatDiff, isDiffFile, comparison]);
-
-    const totals = React.useMemo(() => {
-      let add = 0;
-      let del = 0;
-      for (const f of files) {
-        add += f.additions || 0;
-        del += f.deletions || 0;
-      }
-      return { add, del };
-    }, [files]);
-
-    const filteredFiles = React.useMemo(() => {
-      const q = treeQuery.trim().toLowerCase();
-      if (!q) return files;
-      return files.filter((f) => f.path.toLowerCase().includes(q));
-    }, [files, treeQuery]);
+    }, [listState, currentFile, git]);
 
     const shareableLink = React.useMemo(() => {
-      if (isChatDiff) return target;
-      if (isDiffFile) {
-        if (!parsed?.path || isAbsoluteLocalPath(parsed.path)) return "";
-        if (parsed.ref) return buildFileTarget({ path: parsed.path, ref: parsed.ref });
-        if (parsed.root) {
-          const ref = opaqueRepoId(parsed.root);
-          repoRegistry.remember(ref, parsed.root);
-          return buildFileTarget({ path: parsed.path, ref });
-        }
-        return buildFileTarget({ path: parsed.path });
-      }
-      if (!selectedRepo) return target;
-      const ref = opaqueRepoId(selectedRepo);
-      repoRegistry.remember(ref, selectedRepo);
+      const canonicalDir = listState.comparison?.dir || selectedRepo;
+      if (!canonicalDir) return target;
       return buildDiffTarget({
-        ref,
+        ref: opaqueRepoId(canonicalDir),
         mode,
         base: mode === "branch" || mode === "range" ? baseRef || undefined : undefined,
         head: mode === "range" ? headRef || undefined : undefined,
         file: currentFile?.path,
       });
-    }, [isChatDiff, isDiffFile, parsed?.path, parsed?.ref, parsed?.root, selectedRepo, mode, baseRef, headRef, currentFile?.path, target, repoRegistry]);
+    }, [listState.comparison?.dir, selectedRepo, mode, baseRef, headRef, currentFile?.path, target]);
 
-    const handleCopyLink = async () => {
-      if (!ctx.host?.writeClipboardText || !shareableLink) return;
-      await ctx.host.writeClipboardText(`[View diff](${shareableLink})`);
-      setCopiedLink(true);
-      setTimeout(() => setCopiedLink(false), 1800);
-    };
+    const handleOpenFile =
+      listState.comparison && open
+        ? (file) => {
+            const ref = repoRegistry.refFor(listState.comparison.dir);
+            open(buildFileTarget({ path: file.path, ref }));
+          }
+        : null;
 
-    const handleSelectLines = React.useCallback((sel) => {
-      setCommentCtx((prev) => ({
-        filePath: sel.filePath,
-        lineRange: sel.lineRange,
-        quote: sel.quote,
-        signal: prev.signal + 1,
-      }));
-    }, []);
+    const repoOptions = React.useMemo(() => {
+      if (!selectedRepo || worktrees.some((wt) => wt.dir === selectedRepo)) return worktrees;
+      return [{ dir: selectedRepo, label: baseName(selectedRepo), isMain: true }, ...worktrees];
+    }, [worktrees, selectedRepo]);
 
-    const renderFileTree = (className) =>
+    const headerControls = h(
+      React.Fragment,
+      null,
       h(
-        "aside",
-        { className, "aria-label": "Changed files" },
-        h(
-          "div",
-          { className: "bwv-tree-search" },
-          h("input", {
-            type: "search",
-            className: "bwv-input",
-            style: { width: "100%", boxSizing: "border-box" },
-            placeholder: `Filter ${files.length} files…`,
-            value: treeQuery,
-            onChange: (e) => setTreeQuery(e.target.value),
-          }),
-        ),
-        h(
-          "div",
-          { className: "bwv-tree-list" },
-          filteredFiles.map((file) =>
-            h(
-              "button",
-              {
-                key: file.path,
-                type: "button",
-                className: "bwv-tree-item",
-                "data-active": file.path === currentFile?.path ? "true" : "false",
-                onClick: () => {
-                  setActiveFile(file.path);
-                  setDrawerOpen(false);
-                },
-                title: file.path,
-              },
-              h(
-                "span",
-                { className: `bwv-status-badge bwv-status-${file.status}` },
-                file.untracked ? "?" : STATUS_LETTER[file.status] || "M",
-              ),
-              h("span", { className: "bwv-tree-path" }, file.path),
-              file.additions > 0
-                ? h("span", { className: "bwv-stat-add" }, `+${file.additions}`)
-                : null,
-              file.deletions > 0
-                ? h("span", { className: "bwv-stat-del" }, `-${file.deletions}`)
-                : null,
-            ),
-          ),
-        ),
-      );
-
-    return h(
-      "div",
-      { ref: panelRef, className: "bwv-panel" },
-      // Primary top bar: Worktree + Compare mode + Refresh
-      h(
-        "div",
-        { className: "bwv-header" },
-        !isChatDiff && !isDiffFile
-          ? h(
-              React.Fragment,
-              null,
-              h(
-                "select",
-                {
-                  className: "bwv-select bwv-grow",
-                  "aria-label": "Worktree",
-                  value: selectedRepo,
-                  onChange: (e) => {
-                    setSelectedRepo(e.target.value);
-                    setBaseRef("");
-                    setHeadRef("HEAD");
-                  },
-                },
-                worktrees.length === 0
-                  ? h("option", { value: "" }, "No git worktrees in channel")
-                  : worktrees.map((wt) =>
-                      h(
-                        "option",
-                        { key: wt.dir, value: wt.dir },
-                        `${wt.label}${wt.isMain ? "" : " [worktree]"}`,
-                      ),
-                    ),
-              ),
-              h(
-                "select",
-                {
-                  className: "bwv-select",
-                  "aria-label": "Comparison mode",
-                  value: mode,
-                  onChange: (e) => setMode(e.target.value),
-                },
-                h("option", { value: "working" }, "Working tree"),
-                h("option", { value: "staged" }, "Staged"),
-                h("option", { value: "unstaged" }, "Unstaged"),
-                h("option", { value: "branch" }, "Branch vs base"),
-                h("option", { value: "range" }, "Compare refs"),
-              ),
-              mode === "branch" || mode === "range"
-                ? h(
-                    "select",
-                    {
-                      className: "bwv-select",
-                      "aria-label": "Base ref",
-                      value: baseRef,
-                      onChange: (e) => setBaseRef(e.target.value),
-                    },
-                    h("option", { value: "" }, "Auto base"),
-                    refs.map((r) => h("option", { key: r, value: r }, r)),
-                  )
-                : null,
-              mode === "range"
-                ? h(
-                    "select",
-                    {
-                      className: "bwv-select",
-                      "aria-label": "Head ref",
-                      value: headRef,
-                      onChange: (e) => setHeadRef(e.target.value),
-                    },
-                    h("option", { value: "HEAD" }, "HEAD"),
-                    refs.map((r) => h("option", { key: r, value: r }, r)),
-                  )
-                : null,
-              h(
-                "button",
-                {
-                  type: "button",
-                  className: "bwv-btn",
-                  title: "Refresh diff",
-                  onClick: () => setRefreshTick((n) => n + 1),
-                },
-                "↻",
-              ),
-            )
-          : h("span", { className: "bwv-title bwv-grow" }, compareLabel || "Diff"),
-        shareableLink
-          ? h(
-              "button",
-              {
-                type: "button",
-                className: "bwv-btn",
-                onClick: () => void handleCopyLink(),
-                title: "Copy clickable Markdown diff link",
-              },
-              copiedLink ? "Copied" : "Copy link",
-            )
-          : null,
-      ),
-
-      // Secondary file picker bar (narrow-first sticky controls)
-      h(
-        "div",
-        { className: "bwv-subbar" },
-        h(
-          "div",
-          { className: "bwv-row bwv-grow" },
-          !dockRail && files.length > 0
-            ? h(
-                "button",
-                {
-                  type: "button",
-                  className: `bwv-btn ${drawerOpen ? "bwv-btn-active" : ""}`,
-                  onClick: () => setDrawerOpen((v) => !v),
-                },
-                `Files (${files.length})`,
-              )
-            : null,
-          files.length > 0
-            ? h(
-                "select",
-                {
-                  className: "bwv-select bwv-grow",
-                  "aria-label": "Changed file",
-                  value: currentFile?.path || "",
-                  onChange: (e) => setActiveFile(e.target.value),
-                },
-                files.map((f) =>
-                  h(
-                    "option",
-                    { key: f.path, value: f.path },
-                    `${f.path} (+${f.additions} -${f.deletions})`,
-                  ),
-                ),
-              )
-            : h("span", { className: "bwv-muted" }, loadingFiles ? "Scanning changes…" : "Clean — 0 changed files"),
-          files.length > 1
-            ? h(
-                React.Fragment,
-                null,
-                h(
-                  "button",
-                  {
-                    type: "button",
-                    className: "bwv-btn",
-                    disabled: currentIndex <= 0,
-                    onClick: () => setActiveFile(files[currentIndex - 1].path),
-                    "aria-label": "Previous file",
-                  },
-                  "‹",
-                ),
-                h(
-                  "button",
-                  {
-                    type: "button",
-                    className: "bwv-btn",
-                    disabled: currentIndex >= files.length - 1,
-                    onClick: () => setActiveFile(files[currentIndex + 1].path),
-                    "aria-label": "Next file",
-                  },
-                  "›",
-                ),
-              )
-            : null,
-        ),
-        h(
-          "div",
-          { className: "bwv-row" },
-          files.length > 0
-            ? h(
-                "span",
-                { className: "bwv-row" },
-                h("span", { className: "bwv-stat-add" }, `+${totals.add}`),
-                h("span", { className: "bwv-stat-del" }, `-${totals.del}`),
-              )
-            : null,
-          h(
-            "button",
-            {
-              type: "button",
-              className: `bwv-btn ${effectiveDiffStyle === "unified" ? "bwv-btn-active" : ""}`,
-              onClick: () => setStyleOverride("unified"),
-            },
-            "Unified",
-          ),
-          h(
-            "button",
-            {
-              type: "button",
-              className: `bwv-btn ${effectiveDiffStyle === "split" ? "bwv-btn-active" : ""}`,
-              onClick: () => setStyleOverride("split"),
-            },
-            "Split",
-          ),
-          !isChatDiff && !isDiffFile && comparison && currentFile && currentFile.status !== "deleted" && open
-            ? h(
-                "button",
-                {
-                  type: "button",
-                  className: "bwv-btn",
-                  onClick: () => {
-                    const ref = opaqueRepoId(comparison.dir);
-                    repoRegistry.remember(ref, comparison.dir);
-                    open(buildFileTarget({ path: currentFile.path, ref }));
-                  },
-                },
-                "Open file",
-              )
-            : null,
-        ),
-      ),
-
-      // Main body: optional docked left rail (wide) or collapsible overlay drawer (narrow) + Pierre diff
-      h(
-        "div",
-        { className: "bwv-body" },
-        dockRail && files.length > 0 ? renderFileTree("bwv-tree-rail") : null,
-        !dockRail && drawerOpen && files.length > 0 ? renderFileTree("bwv-tree-drawer") : null,
-        h(
-          "div",
-          {
-            className: "bwv-scroll bwv-scroll-flush",
-            onClick: () => {
-              if (drawerOpen) setDrawerOpen(false);
-            },
+        "select",
+        {
+          className: "bwv-select bwv-grow",
+          "aria-label": "Repository worktree",
+          value: selectedRepo,
+          onChange: (e) => {
+            userPickedRepoRef.current = true;
+            setSelectedRepo(e.target.value);
+            setUnresolvedRef(false);
           },
-          pendingApproval
-            ? h(
-                "div",
-                { className: "bwv-scroll" },
+        },
+        repoOptions.length === 0
+          ? h("option", { value: "" }, discovering ? "Discovering worktrees…" : "No git worktrees in channel")
+          : [
+              !selectedRepo ? h("option", { key: "__pick", value: "" }, "Select worktree…") : null,
+              ...repoOptions.map((wt) =>
                 h(
-                  "div",
-                  { className: "bwv-card" },
-                  h("div", { className: "bwv-title" }, "Approve repository before viewing diff"),
-                  h(
-                    "div",
-                    { className: "bwv-muted" },
-                    "Chat links never grant local repository access automatically. Approve this folder once to inspect its diffs:",
-                  ),
-                  h("div", { className: "bwv-chip", title: pendingApproval.root }, pendingApproval.root),
-                  h(
-                    "div",
-                    { className: "bwv-row", style: { marginTop: "6px" } },
-                    h(
-                      "button",
-                      {
-                        type: "button",
-                        className: "bwv-btn bwv-btn-primary",
-                        onClick: () =>
-                          settingsStore.update({
-                            approvedRoots: [...new Set([...(settings.approvedRoots || []), pendingApproval.root])],
-                          }),
-                      },
-                      "Approve folder & open diff",
-                    ),
-                  ),
+                  "option",
+                  { key: wt.dir, value: wt.dir },
+                  `${wt.label}${wt.isMain === false ? " [worktree]" : ""}`,
                 ),
-              )
-            : listError
-            ? h("div", { className: "bwv-error", role: "alert" }, listError)
-            : loadingFiles
-              ? h("div", { className: "bwv-empty" }, "Loading diff…")
-              : !currentFile
-                ? h(
-                    "div",
-                    { className: "bwv-empty" },
-                    worktrees.length === 0 && !isChatDiff && !isDiffFile
-                      ? "No git repositories found in this channel’s workspace Canvas. Add repo paths to the channel Canvas or under Settings → Plugins → Willem Viewer."
-                      : `No changed files in ${compareLabel || "this comparison"}.`,
-                  )
-                : patchBinary
-                  ? h("div", { className: "bwv-empty" }, `Binary file (${currentFile.path}): no text diff.`)
-                  : patchTruncated
-                    ? h(
-                        "div",
-                        { className: "bwv-scroll" },
-                        h(
-                          "div",
-                          { className: "bwv-muted", style: { marginBottom: "8px" } },
-                          `${currentFile.path} exceeded the diff size limit — showing truncated preview:`,
-                        ),
-                        h("pre", { className: "bwv-raw-diff" }, patchText),
-                      )
-                  : patchError
-                    ? h("div", { className: "bwv-error", role: "alert" }, patchError)
-                    : patchLoading
-                      ? h("div", { className: "bwv-empty" }, `Loading patch for ${currentFile.path}…`)
-                      : h(PierreDiffView, {
-                          patch: patchText,
-                          filePath: currentFile.path,
-                          diffStyle: effectiveDiffStyle,
-                          onSelectLines: handleSelectLines,
-                        }),
-        ),
+              ),
+            ],
       ),
-
-      // Docked comment strip
-      h(CommentStrip, {
-        kind: "diff",
-        title: compareLabel,
-        url: shareableLink,
-        filePath: commentCtx.filePath || currentFile?.path || "",
-        lineRange: commentCtx.lineRange,
-        initialQuote: commentCtx.quote,
-        openSignal: commentCtx.signal,
-        scope: activeScope,
-        channelId: context?.channelId || channelContext?.channelId,
-        threadRootId: context?.rootId || channelContext?.threadId,
-        composerBridge,
-        host: ctx.host,
-      }),
+      h(
+        "select",
+        {
+          className: "bwv-select",
+          "aria-label": "Comparison mode",
+          value: mode,
+          onChange: (e) => setMode(e.target.value),
+        },
+        h("option", { value: "working" }, "Working tree"),
+        h("option", { value: "staged" }, "Staged"),
+        h("option", { value: "unstaged" }, "Unstaged"),
+        h("option", { value: "branch" }, "Branch vs base"),
+        h("option", { value: "range" }, "Compare refs"),
+      ),
+      mode === "branch" || mode === "range"
+        ? h(
+            "select",
+            {
+              className: "bwv-select",
+              "aria-label": "Base ref",
+              value: baseRef,
+              onChange: (e) => setBaseRef(e.target.value),
+            },
+            mode === "branch" ? h("option", { value: "" }, "Auto base") : null,
+            refs.map((r) => h("option", { key: r, value: r }, r)),
+          )
+        : null,
+      mode === "range"
+        ? h(
+            "select",
+            {
+              className: "bwv-select",
+              "aria-label": "Head ref",
+              value: headRef,
+              onChange: (e) => setHeadRef(e.target.value),
+            },
+            h("option", { value: "HEAD" }, "HEAD"),
+            refs.map((r) => h("option", { key: r, value: r }, r)),
+          )
+        : null,
+      h(
+        "button",
+        {
+          type: "button",
+          className: "bwv-btn",
+          title: "Refresh diff",
+          onClick: () => setRefreshTick((n) => n + 1),
+        },
+        "↻",
+      ),
     );
+
+    const bodyOverride =
+      listState.kind === "unresolved-ref"
+        ? h(UnresolvedRefCard, {
+            refId: explicitRef,
+            targetPath: parsed.file || "",
+            roots: worktrees.map((wt) => ({ dir: wt.dir, label: wt.label })),
+            onSelectRoot: (dir) => {
+              userPickedRepoRef.current = true;
+              setSelectedRepo(dir);
+              setUnresolvedRef(false);
+            },
+          })
+        : listState.kind === "needs-approval"
+          ? h(ApprovalCard, {
+              title: "Approve folder before inspecting",
+              message:
+                "Chat links never grant disk or Git access automatically. Approve this folder once to view diffs inside it:",
+              root: listState.approvalRoot,
+              actionLabel: "Approve folder & open",
+              onApprove: () => settingsStore.approveRoot(listState.approvalRoot),
+            })
+          : listState.kind === "error"
+            ? h("div", { className: "bwv-error", role: "alert" }, listState.error)
+            : !discovering && listState.kind === "ready" && listState.files.length === 0 && !selectedRepo
+              ? h(
+                  "div",
+                  { className: "bwv-empty" },
+                  "No git repositories found in this channel’s workspace Canvas. Add repo paths to the channel Canvas or under Settings → Plugins → Willem Viewer.",
+                )
+              : null;
+
+    return h(DiffWorkspace, {
+      headerControls,
+      shareableLink,
+      compareLabel: listState.label,
+      files: listState.files,
+      activeFile,
+      onSelectFile: setActiveFile,
+      loadingFiles: discovering || listState.kind === "loading",
+      bodyOverride,
+      patchState,
+      defaultDiffStyle: settings.defaultDiffStyle,
+      onOpenFile: handleOpenFile,
+      conversation,
+      composerBridge,
+      host: ctx.host,
+    });
+  }
+
+  return function DiffPanel(props) {
+    if (props.parsed?.kind === "chat-diff" || props.parsed?.kind === "diff-file") {
+      return h(StaticDiffPanel, props);
+    }
+    return h(GitDiffPanel, props);
   };
 }

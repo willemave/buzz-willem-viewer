@@ -3,20 +3,31 @@ import {
   dirName,
   isAbsoluteLocalPath,
   isPathInsideRoot,
+  opaqueRepoId,
   resolveInsideRoot,
 } from "./targets.js";
 
-/** Canonicalizes a list of root paths using host.resolveDirectory({ create: false }). */
+/** Canonicalizes a list of root paths in parallel while preserving deduplicated order. */
 export async function canonicalizeRoots(host, roots) {
-  const out = [];
-  const seen = new Set();
+  const uniqueRaw = [];
+  const seenRaw = new Set();
   for (const raw of roots || []) {
     const trimmed = String(raw || "").trim();
-    if (!trimmed) continue;
-    let resolved = trimmed;
-    if (host?.resolveDirectory) {
-      resolved = await host.resolveDirectory(trimmed, { create: false }).catch(() => "");
-    }
+    if (!trimmed || seenRaw.has(trimmed)) continue;
+    seenRaw.add(trimmed);
+    uniqueRaw.push(trimmed);
+  }
+  if (uniqueRaw.length === 0) return [];
+
+  const resolvedList = host?.resolveDirectory
+    ? await Promise.all(
+        uniqueRaw.map((item) => host.resolveDirectory(item, { create: false }).catch(() => "")),
+      )
+    : uniqueRaw;
+
+  const out = [];
+  const seen = new Set();
+  for (const resolved of resolvedList) {
     if (!resolved || seen.has(resolved)) continue;
     seen.add(resolved);
     out.push(resolved);
@@ -27,12 +38,85 @@ export async function canonicalizeRoots(host, roots) {
 /** Checks whether candidateDir sits inside any user-approved root. */
 export async function checkRootApproval({ host, candidateDir, approvedRoots = [], extraRoots = [] }) {
   if (!candidateDir) return { approved: false, canonical: "" };
-  const canonical = host?.resolveDirectory
-    ? await host.resolveDirectory(candidateDir, { create: false })
-    : candidateDir;
-  const approved = await canonicalizeRoots(host, [...approvedRoots, ...extraRoots]);
+  const [canonical, approved] = await Promise.all([
+    host?.resolveDirectory ? host.resolveDirectory(candidateDir, { create: false }) : candidateDir,
+    canonicalizeRoots(host, [...approvedRoots, ...extraRoots]),
+  ]);
   const ok = approved.some((root) => isPathInsideRoot(canonical, root));
   return { approved: ok, canonical };
+}
+
+/**
+ * Resolves candidate workspace folders once in parallel, discovers git worktrees only inside
+ * already-approved folders, and optionally resolves an explicit opaque `wt_…` ref against them.
+ */
+export async function discoverWorkspaceRoots({
+  host,
+  git,
+  folders = [],
+  approvedRoots = [],
+  extraRoots = [],
+  initialRoot = "",
+  requestedRef = "",
+  discoverWorktrees,
+  repoRegistry,
+}) {
+  const rawFolders = initialRoot ? [initialRoot, ...folders] : [...folders];
+  const [canonicalFolders, canonicalApproved] = await Promise.all([
+    canonicalizeRoots(host, rawFolders),
+    canonicalizeRoots(host, [...approvedRoots, ...extraRoots]),
+  ]);
+
+  const candidates = [];
+  const seen = new Set();
+  const pushCandidate = (dir, label) => {
+    if (!dir || seen.has(dir)) return;
+    seen.add(dir);
+    candidates.push({ dir, label: label || baseName(dir) });
+  };
+
+  const approvedFolders = [];
+  for (const dir of canonicalFolders) {
+    pushCandidate(dir, baseName(dir));
+    if (canonicalApproved.some((root) => isPathInsideRoot(dir, root))) {
+      approvedFolders.push(dir);
+    }
+  }
+
+  let worktrees = [];
+  if (git && discoverWorktrees && approvedFolders.length > 0) {
+    worktrees = await discoverWorktrees(git, approvedFolders);
+    const canonicalWtDirs = await canonicalizeRoots(
+      host,
+      worktrees.map((wt) => wt.dir),
+    );
+    const labelByRaw = new Map(worktrees.map((wt) => [wt.dir, wt.label]));
+    for (let i = 0; i < canonicalWtDirs.length; i++) {
+      const dir = canonicalWtDirs[i];
+      pushCandidate(dir, labelByRaw.get(dir) || baseName(dir));
+    }
+  }
+
+  let matchedRefDir = "";
+  if (requestedRef) {
+    const fromRegistry = repoRegistry?.lookup(requestedRef);
+    if (fromRegistry) {
+      matchedRefDir = fromRegistry;
+    } else {
+      const matched = candidates.find((c) => opaqueRepoId(c.dir) === requestedRef);
+      if (matched) {
+        matchedRefDir = matched.dir;
+        repoRegistry?.remember(requestedRef, matched.dir);
+      }
+    }
+  }
+
+  return {
+    roots: candidates,
+    worktrees,
+    approvedRoots: canonicalApproved,
+    matchedRefDir,
+  };
 }
 
 /**

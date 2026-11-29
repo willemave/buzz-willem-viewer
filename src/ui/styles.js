@@ -148,11 +148,11 @@ export const VIEWER_CSS = `
 .bwv-tree-rail {
   width: 210px;
   flex-shrink: 0;
-  border-right: 1px solid var(--border-subtle, rgba(128,128,128,0.2));
+  border-right: 1px solid var(--border-standard, rgba(128,128,128,0.2));
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: var(--bg-secondary, rgba(128,128,128,0.04));
+  background: var(--surface-base, rgba(128,128,128,0.04));
 }
 
 .bwv-tree-drawer {
@@ -162,8 +162,8 @@ export const VIEWER_CSS = `
   bottom: 0;
   width: min(280px, 85%);
   z-index: 10;
-  border-right: 1px solid var(--border-subtle, rgba(128,128,128,0.28));
-  background: var(--bg-primary, #111317);
+  border-right: 1px solid var(--border-standard, rgba(128,128,128,0.28));
+  background: var(--surface-panel, var(--bg-panel, #111317));
   box-shadow: 4px 0 18px rgba(0,0,0,0.28);
   display: flex;
   flex-direction: column;
@@ -171,7 +171,7 @@ export const VIEWER_CSS = `
 
 .bwv-tree-search {
   padding: 6px;
-  border-bottom: 1px solid var(--border-subtle, rgba(128,128,128,0.18));
+  border-bottom: 1px solid var(--border-standard, rgba(128,128,128,0.18));
 }
 
 .bwv-tree-list {
@@ -231,6 +231,7 @@ export const VIEWER_CSS = `
 .bwv-status-added { color: #22c55e; background: rgba(34,197,94,0.14); }
 .bwv-status-deleted { color: #ef4444; background: rgba(239,68,68,0.14); }
 .bwv-status-renamed { color: #eab308; background: rgba(234,179,8,0.14); }
+.bwv-status-copied { color: #a855f7; background: rgba(168,85,247,0.14); }
 .bwv-status-modified { color: #60a5fa; background: rgba(96,165,250,0.14); }
 
 .bwv-pierre-host {
@@ -257,7 +258,11 @@ export const VIEWER_CSS = `
   border-collapse: collapse;
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 20px;
+}
+
+.bwv-code-row {
+  height: 20px;
 }
 
 .bwv-code-row[data-highlight="true"] {
@@ -265,21 +270,25 @@ export const VIEWER_CSS = `
 }
 
 .bwv-code-row:hover .bwv-line-num {
-  color: var(--accent, #60a5fa);
+  color: var(--affordance-prominent, #60a5fa);
 }
 
 .bwv-line-num {
-  width: 44px;
+  box-sizing: border-box;
+  width: 48px;
+  height: 20px;
   padding: 0 8px;
   text-align: right;
   user-select: none;
-  color: var(--text-muted, rgba(150,158,170,0.7));
+  color: var(--text-subtle, var(--text-metadata, rgba(150,158,170,0.75)));
   cursor: pointer;
   vertical-align: top;
-  border-right: 1px solid var(--border-subtle, rgba(128,128,128,0.14));
+  border-right: 1px solid var(--border-standard, rgba(128,128,128,0.14));
 }
 
 .bwv-line-code {
+  box-sizing: border-box;
+  height: 20px;
   padding: 0 10px;
   white-space: pre;
   vertical-align: top;
@@ -294,7 +303,7 @@ export const VIEWER_CSS = `
 .bwv-csv-table th,
 .bwv-csv-table td {
   padding: 5px 8px;
-  border: 1px solid var(--border-subtle, rgba(128,128,128,0.22));
+  border: 1px solid var(--border-standard, rgba(128,128,128,0.22));
   text-align: left;
   vertical-align: top;
 }
@@ -302,7 +311,7 @@ export const VIEWER_CSS = `
 .bwv-csv-table th {
   position: sticky;
   top: 0;
-  background: var(--bg-secondary, #181b20);
+  background: var(--surface-base, var(--bg-app, #181b20));
   font-weight: 600;
 }
 
@@ -352,10 +361,10 @@ export const VIEWER_CSS = `
   max-height: 140px;
   overflow: auto;
   padding: 8px 10px;
-  border-bottom: 1px solid var(--border-subtle, rgba(128,128,128,0.2));
+  border-bottom: 1px solid var(--border-standard, rgba(128,128,128,0.2));
   font-size: 12px;
   line-height: 1.45;
-  background: var(--bg-secondary, rgba(128,128,128,0.06));
+  background: var(--surface-base, rgba(128,128,128,0.06));
 }
 
 .bwv-pdf-text-hint {
@@ -383,8 +392,8 @@ export const VIEWER_CSS = `
 /* Docked comment strip — ALWAYS a normal flex sibling below Wry browser so hostOverlayOpen never hides Wry. */
 .bwv-comment-dock {
   flex-shrink: 0;
-  border-top: 1px solid var(--border-subtle, rgba(128,128,128,0.24));
-  background: var(--bg-secondary, rgba(128,128,128,0.06));
+  border-top: 1px solid var(--border-standard, rgba(128,128,128,0.24));
+  background: var(--surface-base, rgba(128,128,128,0.06));
   padding: 6px 10px;
 }
 
@@ -425,7 +434,7 @@ export const VIEWER_CSS = `
 
 .bwv-empty {
   padding: 20px 14px;
-  color: var(--text-muted, rgba(150,158,170,0.9));
+  color: var(--text-subtle, var(--text-metadata, rgba(150,158,170,0.9)));
   font-size: 13px;
 }
 
@@ -436,7 +445,7 @@ export const VIEWER_CSS = `
 }
 
 .bwv-card {
-  border: 1px solid var(--border-subtle, rgba(128,128,128,0.24));
+  border: 1px solid var(--border-standard, rgba(128,128,128,0.24));
   border-radius: 8px;
   padding: 12px;
   display: flex;
@@ -464,7 +473,7 @@ export const VIEWER_CSS = `
   line-height: 1.5;
   letter-spacing: 0.02em;
   background: rgba(128,128,128,0.16);
-  color: var(--text-muted, inherit);
+  color: var(--text-subtle, inherit);
   text-decoration: none;
 }
 
@@ -474,7 +483,7 @@ export const VIEWER_CSS = `
   gap: 3px;
   padding: 0 4px;
   border-radius: 4px;
-  border: 1px solid var(--border-subtle, rgba(128,128,128,0.26));
+  border: 1px solid var(--border-standard, rgba(128,128,128,0.26));
   background: rgba(128,128,128,0.09);
   color: inherit;
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
@@ -494,8 +503,8 @@ export const VIEWER_CSS = `
   margin-top: 4px;
   padding: 3px 9px;
   border-radius: 6px;
-  border: 1px solid var(--border-subtle, rgba(128,128,128,0.28));
-  background: var(--bg-secondary, rgba(128,128,128,0.08));
+  border: 1px solid var(--border-standard, rgba(128,128,128,0.28));
+  background: var(--surface-base, rgba(128,128,128,0.08));
   color: inherit;
   font-size: 12px;
   cursor: pointer;
@@ -520,6 +529,39 @@ export const VIEWER_CSS = `
 .bwv-json-str { color: #4ade80; }
 .bwv-json-num { color: #f59e0b; }
 .bwv-json-bool { color: #c084fc; }
+
+:root[data-color-mode="light"] .bwv-json-key { color: #1d4ed8; }
+:root[data-color-mode="light"] .bwv-json-str { color: #15803d; }
+:root[data-color-mode="light"] .bwv-json-num { color: #b45309; }
+:root[data-color-mode="light"] .bwv-json-bool { color: #7e22ce; }
+
+.bwv-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 560px;
+}
+
+.bwv-settings-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border-standard, rgba(128,128,128,0.16));
+  cursor: pointer;
+}
+
+.bwv-settings-col {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.bwv-settings-label {
+  font-weight: 500;
+  font-size: 13px;
+}
 `;
 
 export function injectViewerStyles() {

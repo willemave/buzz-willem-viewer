@@ -360,8 +360,12 @@ export function parseViewerTarget(raw, { allowWeb = true, allowLocal = true } = 
   if (!value) return null;
 
   if (value.startsWith(CHAT_DIFF_PREFIX)) {
-    const id = decodeURIComponent(value.slice(CHAT_DIFF_PREFIX.length));
-    return id ? { kind: "chat-diff", id, raw: value } : null;
+    try {
+      const id = decodeURIComponent(value.slice(CHAT_DIFF_PREFIX.length));
+      return id ? { kind: "chat-diff", id, raw: value } : null;
+    } catch {
+      return null;
+    }
   }
 
   if (value === DIFF_PREFIX || value.startsWith(`${DIFF_PREFIX}?`)) {
@@ -453,7 +457,7 @@ const INLINE_PATH_RE =
   /(?:^|[\s([{"'`])((?:(?:~\/|\/(?:Users|home|tmp|var|opt|etc)\/|\.\/|\.\.\/)[A-Za-z0-9._@/-]+|[A-Za-z0-9._-]+\/[A-Za-z0-9._@/-]+)\.[A-Za-z0-9]{1,12}(?::\d+(?:-\d+|:\d+)?)?(?:#L\d+(?:-L?\d+)?)?)/g;
 
 export function findInlinePathRanges(text) {
-  if (!text || text.length > 16_000) return [];
+  if (!text || text.length > 16_000 || !text.includes("/") || !text.includes(".")) return [];
   const ranges = [];
   INLINE_PATH_RE.lastIndex = 0;
   let match;
@@ -479,7 +483,7 @@ export function findInlinePathRanges(text) {
 
 /** Extracts ```diff / ```patch fenced code blocks from a chat message body. */
 export function extractChatDiffs(content) {
-  if (!content || typeof content !== "string") return [];
+  if (!content || typeof content !== "string" || !content.includes("```")) return [];
   const blocks = [];
   const fenceRe = /```(?:diff|patch)\r?\n([\s\S]*?)```/gi;
   let match;
@@ -490,6 +494,23 @@ export function extractChatDiffs(content) {
     blocks.push(patch);
   }
   return blocks;
+}
+
+/** Fast zero-allocation file count for chat patch accessories. */
+export function countPatchFiles(patchText) {
+  if (!patchText || typeof patchText !== "string") return 0;
+  let gitHeaders = 0;
+  let plusHeaders = 0;
+  let idx = 0;
+  const len = patchText.length;
+  while (idx < len) {
+    let end = patchText.indexOf("\n", idx);
+    if (end === -1) end = len;
+    if (patchText.startsWith("diff --git ", idx)) gitHeaders++;
+    else if (patchText.startsWith("+++ ", idx)) plusHeaders++;
+    idx = end + 1;
+  }
+  return gitHeaders > 0 ? gitHeaders : plusHeaders;
 }
 
 /** Extracts file names mentioned in a unified patch for counts & navigation. */
@@ -519,20 +540,24 @@ export function splitPatchByFile(patchText) {
   const lines = text.split("\n");
   const chunks = [];
   let current = [];
+  let hasHunk = false;
   for (const line of lines) {
     if (line.startsWith("diff --git ") && current.length > 0) {
       chunks.push(current.join("\n"));
       current = [line];
+      hasHunk = false;
     } else if (
       line.startsWith("--- ") &&
       current.length > 0 &&
       !current[0].startsWith("diff --git ") &&
-      current.some((l) => l.startsWith("@@ "))
+      hasHunk
     ) {
       chunks.push(current.join("\n"));
       current = [line];
+      hasHunk = false;
     } else {
       current.push(line);
+      if (line.startsWith("@@ ")) hasHunk = true;
     }
   }
   if (current.length > 0) chunks.push(current.join("\n"));
@@ -574,8 +599,8 @@ export function splitPatchByFile(patchText) {
       } else if (line.startsWith("@@ ")) {
         inHunk = true;
       } else if (inHunk) {
-        if (line.startsWith("+") && !line.startsWith("+++ ")) additions++;
-        else if (line.startsWith("-") && !line.startsWith("--- ")) deletions++;
+        if (line.startsWith("+")) additions++;
+        else if (line.startsWith("-")) deletions++;
       }
     }
 

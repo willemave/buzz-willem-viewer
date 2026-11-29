@@ -1,0 +1,175 @@
+export const CODE_ROW_HEIGHT_PX = 20;
+export const CODE_OVERSCAN_ROWS = 30;
+export const DEFAULT_VIEWPORT_HEIGHT_PX = 600;
+
+/**
+ * Pure virtual-window calculation for fixed-height code lines.
+ * Anchors the initial window around `anchorLine` before layout measurements arrive
+ * so far `#L` jumps never mount thousands of off-screen rows.
+ */
+export function computeCodeWindow({
+  totalLines,
+  scrollTop = 0,
+  viewportHeight = DEFAULT_VIEWPORT_HEIGHT_PX,
+  rowHeight = CODE_ROW_HEIGHT_PX,
+  overscan = CODE_OVERSCAN_ROWS,
+  anchorLine,
+  hasScrolled = false,
+}) {
+  if (totalLines <= 0) {
+    return { start: 0, end: 0, topHeight: 0, bottomHeight: 0, initialScrollTop: 0 };
+  }
+  const safeHeight = Math.max(rowHeight, viewportHeight || DEFAULT_VIEWPORT_HEIGHT_PX);
+  const initialScrollTop =
+    anchorLine && anchorLine > 0
+      ? Math.max(0, (Math.min(anchorLine, totalLines) - 1) * rowHeight - Math.floor(safeHeight / 2))
+      : 0;
+  const effectiveScrollTop = hasScrolled ? scrollTop : Math.max(scrollTop, initialScrollTop);
+  const visibleCount = Math.ceil(safeHeight / rowHeight);
+  const firstVisible = Math.floor(effectiveScrollTop / rowHeight);
+  const start = Math.max(0, firstVisible - overscan);
+  const end = Math.min(totalLines, firstVisible + visibleCount + overscan);
+  return {
+    start,
+    end,
+    topHeight: start * rowHeight,
+    bottomHeight: Math.max(0, (totalLines - end) * rowHeight),
+    initialScrollTop,
+  };
+}
+
+/** Virtualized code table with clickable line numbers and instant far #L jumps. */
+export function createCodeView(React) {
+  const h = React.createElement;
+
+  return function CodeView({ lines, tokens, anchorLine, anchorEndLine, onSelectLine }) {
+    const scrollRef = React.useRef(null);
+    const [viewportHeight, setViewportHeight] = React.useState(DEFAULT_VIEWPORT_HEIGHT_PX);
+    const [scrollState, setScrollState] = React.useState(() => ({
+      scrollTop:
+        anchorLine && anchorLine > 0
+          ? Math.max(
+              0,
+              (Math.min(anchorLine, Math.max(lines.length, 1)) - 1) * CODE_ROW_HEIGHT_PX -
+                Math.floor(DEFAULT_VIEWPORT_HEIGHT_PX / 2),
+            )
+          : 0,
+      hasScrolled: false,
+    }));
+
+    React.useEffect(() => {
+      const el = scrollRef.current;
+      if (!el) return;
+      const measure = () => {
+        if (el.clientHeight > 0) setViewportHeight(el.clientHeight);
+      };
+      measure();
+      if (typeof ResizeObserver === "undefined") return;
+      const ro = new ResizeObserver(measure);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }, []);
+
+    // Jump directly to anchorLine without mounting off-screen rows.
+    React.useEffect(() => {
+      const el = scrollRef.current;
+      if (!anchorLine || anchorLine <= 0 || lines.length === 0) {
+        setScrollState({ scrollTop: 0, hasScrolled: false });
+        if (el) el.scrollTop = 0;
+        return;
+      }
+      const height = el?.clientHeight || viewportHeight || DEFAULT_VIEWPORT_HEIGHT_PX;
+      const targetTop = Math.max(
+        0,
+        (Math.min(anchorLine, lines.length) - 1) * CODE_ROW_HEIGHT_PX - Math.floor(height / 2),
+      );
+      if (el) el.scrollTop = targetTop;
+      setScrollState({ scrollTop: targetTop, hasScrolled: true });
+    }, [anchorLine, lines.length]);
+
+    const win = computeCodeWindow({
+      totalLines: lines.length,
+      scrollTop: scrollState.scrollTop,
+      viewportHeight,
+      anchorLine,
+      hasScrolled: scrollState.hasScrolled,
+    });
+
+    const highlightStart = anchorLine || 0;
+    const highlightEnd = anchorEndLine || anchorLine || 0;
+
+    const rows = [];
+    if (win.topHeight > 0) {
+      rows.push(
+        h(
+          "tr",
+          { key: "bwv-top-spacer", "aria-hidden": "true" },
+          h("td", { colSpan: 2, style: { height: `${win.topHeight}px`, padding: 0, border: 0 } }),
+        ),
+      );
+    }
+
+    for (let idx = win.start; idx < win.end; idx++) {
+      const lineNo = idx + 1;
+      const lineText = lines[idx];
+      const highlighted = Boolean(highlightStart && lineNo >= highlightStart && lineNo <= highlightEnd);
+      const lineTokens = tokens?.[idx];
+      rows.push(
+        h(
+          "tr",
+          {
+            key: lineNo,
+            className: "bwv-code-row",
+            "data-bwv-line": lineNo,
+            "data-highlight": highlighted ? "true" : "false",
+          },
+          h(
+            "td",
+            {
+              className: "bwv-line-num",
+              title: `Click to comment on line ${lineNo}`,
+              onClick: () => onSelectLine?.(lineNo, lineText),
+            },
+            lineNo,
+          ),
+          h(
+            "td",
+            { className: "bwv-line-code" },
+            lineTokens
+              ? lineTokens.map((tok, ti) =>
+                  h("span", { key: ti, style: tok.color ? { color: tok.color } : undefined }, tok.content),
+                )
+              : lineText || " ",
+          ),
+        ),
+      );
+    }
+
+    if (win.bottomHeight > 0) {
+      rows.push(
+        h(
+          "tr",
+          { key: "bwv-bot-spacer", "aria-hidden": "true" },
+          h("td", { colSpan: 2, style: { height: `${win.bottomHeight}px`, padding: 0, border: 0 } }),
+        ),
+      );
+    }
+
+    return h(
+      "div",
+      {
+        ref: scrollRef,
+        className: "bwv-scroll bwv-scroll-flush",
+        onScroll: (e) => {
+          const nextTop = e.currentTarget.scrollTop;
+          setScrollState((prev) =>
+            Math.abs(prev.scrollTop - nextTop) >= CODE_ROW_HEIGHT_PX
+              ? { scrollTop: nextTop, hasScrolled: true }
+              : prev,
+          );
+        },
+      },
+      h("table", { className: "bwv-code-table" }, h("tbody", null, rows)),
+    );
+  };
+}

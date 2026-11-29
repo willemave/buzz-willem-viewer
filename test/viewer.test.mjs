@@ -11,6 +11,7 @@ import {
   buildDiffTarget,
   buildFileTarget,
   classifyPath,
+  countPatchFiles,
   extractChatDiffs,
   findInlinePathRanges,
   isBrowsableWebUrl,
@@ -30,9 +31,12 @@ import {
   parseCanvasFolders,
   validateGitRef,
 } from "../src/git.js";
-import { readApprovedLocalFile } from "../src/safe-fs.js";
-import { createComposerBridge, formatCommentBlock } from "../src/composer-bridge.js";
+import { discoverWorkspaceRoots, readApprovedLocalFile } from "../src/safe-fs.js";
+import { createComposerBridge, createRepoRegistry, formatCommentBlock } from "../src/composer-bridge.js";
 import { createSettingsStore } from "../src/settings.js";
+import { highlightCodeLines, resolveSupportedLang } from "../src/pierre.js";
+import { cleanupPdfWorker, createPdfPageTextController, loadPdfJs } from "../src/pdf-viewer.js";
+import { computeCodeWindow } from "../src/ui/CodeView.js";
 
 function createHostSpawn() {
   return async function hostSpawn(program, options = {}) {
@@ -590,16 +594,130 @@ test("built plugin.js: loads cleanly as ESM and registers all Buzz contributions
   assert.match(toolReply.markdown, /^\[View diff \(2 files\)\]\(viewer:\/\/diff\?ref=wt_[0-9a-f]{12}/);
   assert.ok(!toolReply.markdown.includes("/Users/willem"), "link must not leak absolute machine path");
   assert.equal(toolReply.ref, opaqueRepoId("/Users/willem/secret/repo"));
+  // Malformed percent encoding in chat-diff URLs must return null instead of throwing URIError.
+  assert.equal(parseViewerTarget("viewer://chat-diff/%E0%A4%A"), null);
+
+  // Fast file counter matches full patch summarization.
+  assert.equal(countPatchFiles("diff --git a/x b/x\n--- a/x\n+++ b/x\ndiff --git a/y b/y\n"), 2);
+  assert.equal(countPatchFiles("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"), 1);
+
   assert.equal(settingsCards.length, 1);
+  // Lazy PDF loader must not install globalThis.pdfjsWorker on plugin import.
+  assert.equal(globalThis.pdfjsWorker, undefined);
 });
 
-test("pdfjs-dist: parses a real PDF completely offline via globalThis.pdfjsWorker", async () => {
+test("preview: virtualized code window jumps to far #L anchor and stays bounded", () => {
+  const win = computeCodeWindow({
+    totalLines: 100_001,
+    viewportHeight: 600,
+    anchorLine: 90_000,
+    hasScrolled: false,
+  });
+  assert.ok(win.start <= 89_999 && win.end > 89_999, "anchor line 90,000 must be inside mounted window");
+  assert.ok(win.end - win.start <= 100, `expected <= 100 mounted rows, got ${win.end - win.start}`);
+  assert.ok(win.topHeight > 0 && win.bottomHeight > 0);
+
+  const tail = computeCodeWindow({
+    totalLines: 100_001,
+    scrollTop: 100_000 * 20,
+    viewportHeight: 600,
+    hasScrolled: true,
+  });
+  assert.equal(tail.end, 100_001);
+  assert.equal(tail.bottomHeight, 0);
+});
+
+test("preview: Shiki normalizes language aliases and returns highlighted tokens", async () => {
+  const samples = [
+    ["app.ts", "tsx", "export const count: number = 42;"],
+    ["app.js", "tsx", "function greet(name) { return `hi ${name}`; }"],
+    ["app.jsx", "tsx", "export const Card = () => <div className='x'>ok</div>;"],
+    ["style.scss", "css", "$fg: #111; .box { color: $fg; }"],
+    ["doc.xml", "html", "<root><item id='1'>ok</item></root>"],
+    ["page.html", "html", "<html><body><script>const n = 1;</script></body></html>"],
+  ];
+  for (const [file, expectedLang, code] of samples) {
+    assert.equal(resolveSupportedLang(file), expectedLang);
+    const tokens = await highlightCodeLines(code, file, "dark");
+    assert.ok(Array.isArray(tokens) && tokens.length === 1, `expected tokenized output for ${file}`);
+    assert.ok(tokens[0].some((tok) => Boolean(tok.color)), `expected colored tokens for ${file}`);
+  }
+});
+
+test("preview: PDF page-text controller caches across zoom and rejects stale page text on fast switch", async () => {
+  const ctrl = createPdfPageTextController();
+  const extractCalls = { 1: 0, 2: 0 };
+  let resolvePage1;
+  let resolvePage2;
+  const mockDoc = {
+    getPage: async (n) => ({
+      getTextContent: () => {
+        extractCalls[n]++;
+        return new Promise((resolve) => {
+          if (n === 1) resolvePage1 = () => resolve({ items: [{ str: "Page one text" }] });
+          if (n === 2) resolvePage2 = () => resolve({ items: [{ str: "Page two text" }] });
+        });
+      },
+    }),
+  };
+
+  // Start page 1 extraction, then switch to page 2 before page 1 resolves.
+  const p1Promise = ctrl.loadPageText(mockDoc, 1);
+  const p2Promise = ctrl.loadPageText(mockDoc, 2);
+  // Wait a microtask for mockDoc.getPage to register resolvers.
+  await Promise.resolve();
+  resolvePage2();
+  const p2 = await p2Promise;
+  assert.equal(p2.current, true);
+  assert.equal(p2.pageNum, 2);
+  assert.equal(p2.text, "Page two text");
+
+  // Late page 1 completion must NOT overwrite page 2.
+  resolvePage1();
+  const p1 = await p1Promise;
+  assert.equal(p1.current, false);
+  assert.equal(p1.pageNum, 1);
+
+  // Revisiting page 2 (or zooming) hits the cache without re-running getTextContent.
+  const p2Again = await ctrl.loadPageText(mockDoc, 2);
+  assert.equal(p2Again.current, true);
+  assert.equal(p2Again.text, "Page two text");
+  assert.equal(extractCalls[2], 1);
+});
+
+test("safe-fs: unresolved explicit wt_ ref does not silently fall back to another workspace root", async () => {
+  const repoA = "/tmp/workspace-alpha";
+  const repoB = "/tmp/workspace-beta";
+  const registry = createRepoRegistry(undefined);
+  const hostMock = { resolveDirectory: async (p) => p };
+
+  const unresolved = await discoverWorkspaceRoots({
+    host: hostMock,
+    folders: [repoA, repoB],
+    approvedRoots: [repoA, repoB],
+    requestedRef: "wt_000000000000",
+    repoRegistry: registry,
+  });
+  assert.equal(unresolved.roots.length, 2);
+  assert.equal(unresolved.matchedRefDir, "");
+
+  const knownRef = opaqueRepoId(repoB);
+  const resolved = await discoverWorkspaceRoots({
+    host: hostMock,
+    folders: [repoA, repoB],
+    approvedRoots: [repoA, repoB],
+    requestedRef: knownRef,
+    repoRegistry: registry,
+  });
+  assert.equal(resolved.matchedRefDir, repoB);
+  assert.equal(registry.lookup(knownRef), repoB);
+});
+
+test("pdfjs-dist: lazy-loads and parses a real PDF completely offline via globalThis.pdfjsWorker", async () => {
   if (typeof globalThis.DOMMatrix === "undefined") {
     globalThis.DOMMatrix = class DOMMatrix {};
   }
-  const pdfjs = await import("pdfjs-dist/build/pdf.min.mjs");
-  const worker = await import("pdfjs-dist/build/pdf.worker.min.mjs");
-  globalThis.pdfjsWorker = worker;
+  const pdfjs = await loadPdfJs();
   const minimalPdf = Buffer.from(
     "%PDF-1.4\n1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj\n3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>endobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer<< /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF\n",
   );
@@ -614,5 +732,6 @@ test("pdfjs-dist: parses a real PDF completely offline via globalThis.pdfjsWorke
     assert.deepEqual(page.view, [0, 0, 200, 200]);
   } finally {
     await doc.destroy();
+    cleanupPdfWorker();
   }
 });

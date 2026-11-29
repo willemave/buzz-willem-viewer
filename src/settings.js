@@ -11,12 +11,18 @@ export const DEFAULT_SETTINGS = Object.freeze({
 });
 
 function cleanRoots(value) {
-  return Array.isArray(value)
-    ? value
-        .map((item) => (typeof item === "string" ? item.trim() : ""))
-        .filter((item) => item.length > 0 && !item.includes("\0"))
-        .slice(0, 40)
-    : [];
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.includes("\0") || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= 40) break;
+  }
+  return out;
 }
 
 export function normalizeSettings(raw) {
@@ -86,6 +92,10 @@ export function createSettingsStore(storage = typeof localStorage !== "undefined
     },
     update(patch) {
       return save({ ...current, ...patch });
+    },
+    approveRoot(root) {
+      if (!root) return current;
+      return save({ ...current, approvedRoots: [...current.approvedRoots, root] });
     },
     reset() {
       return save(DEFAULT_SETTINGS);

@@ -1,5 +1,7 @@
 import { createChatDiffStore, createComposerBridge, createRepoRegistry } from "./composer-bridge.js";
 import { createGitRunner } from "./git.js";
+import { cleanupPdfWorker } from "./pdf-viewer.js";
+import { disposeHighlighter } from "./pierre.js";
 import { createSettingsStore } from "./settings.js";
 import {
   baseName,
@@ -8,13 +10,12 @@ import {
   buildChatDiffTarget,
   buildDiffTarget,
   buildFileTarget,
+  countPatchFiles,
   DIFF_PREFIX,
   extractChatDiffs,
   findInlinePathRanges,
   isBrowsableWebUrl,
-  opaqueRepoId,
   parseViewerTarget,
-  summarizePatchFiles,
 } from "./targets.js";
 import { createBrowserPanel } from "./ui/BrowserPanel.js";
 import { createCommentStrip } from "./ui/CommentStrip.js";
@@ -46,6 +47,22 @@ const BADGE_LABELS = Object.freeze({
   browser: "WEB",
 });
 
+function createRuntimeStore(initial) {
+  let state = initial;
+  const listeners = new Set();
+  return {
+    snapshot: () => state,
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    update(patch) {
+      state = { ...state, ...patch };
+      for (const fn of listeners) fn();
+    },
+  };
+}
+
 export const inject = ["react", "panels", "conversation"];
 
 export function apply(ctx) {
@@ -56,11 +73,14 @@ export function apply(ctx) {
   const chatDiffStore = createChatDiffStore();
   const repoRegistry = createRepoRegistry();
 
-  // Mutable capability holder populated via ctx.inject so optional services wire in any order.
-  const runtime = {
+  // Reactive capability store so panels re-render if optional host/browser services wire after mount.
+  const runtimeStore = createRuntimeStore({
     git: ctx.host?.spawn ? createGitRunner(ctx.host.spawn.bind(ctx.host)) : null,
-    BrowserView: ctx.browser?.View || null,
-  };
+    browser: {
+      available: Boolean(ctx.browser?.available),
+      View: ctx.browser?.View || null,
+    },
+  });
 
   const wireOptional = (services, fn) => {
     if (typeof ctx.inject === "function") {
@@ -72,21 +92,26 @@ export function apply(ctx) {
 
   wireOptional(["host"], (scope) => {
     if (scope.host?.spawn) {
-      runtime.git = createGitRunner(scope.host.spawn.bind(scope.host));
+      runtimeStore.update({ git: createGitRunner(scope.host.spawn.bind(scope.host)) });
     }
   });
 
-  ctx.effect(() => injectViewerStyles());
+  ctx.effect(() => {
+    const removeStyles = injectViewerStyles();
+    return () => {
+      removeStyles();
+      cleanupPdfWorker();
+      try {
+        disposeHighlighter?.();
+      } catch {
+        // Ignore highlighter disposal errors on unload.
+      }
+    };
+  });
 
   const CommentStrip = createCommentStrip(React);
   const deps = {
     ctx,
-    get git() {
-      return runtime.git;
-    },
-    get BrowserView() {
-      return runtime.BrowserView;
-    },
     CommentStrip,
     settingsStore,
     composerBridge,
@@ -98,18 +123,20 @@ export function apply(ctx) {
   const BrowserPanel = createBrowserPanel(React, deps);
 
   function ViewerRouter({ target, context, channelContext }) {
-    const settings = React.useSyncExternalStore(
+    const openLocalLinks = React.useSyncExternalStore(
       settingsStore.subscribe,
-      settingsStore.snapshot,
-      settingsStore.snapshot,
+      () => settingsStore.snapshot().openLocalLinksInViewer,
+      () => true,
     );
+    const runtime = React.useSyncExternalStore(
+      runtimeStore.subscribe,
+      runtimeStore.snapshot,
+      runtimeStore.snapshot,
+    );
+
     const parsed = React.useMemo(
-      () =>
-        parseViewerTarget(target, {
-          allowWeb: true,
-          allowLocal: settings.openLocalLinksInViewer,
-        }),
-      [target, settings.openLocalLinksInViewer],
+      () => parseViewerTarget(target, { allowWeb: true, allowLocal: openLocalLinks }),
+      [target, openLocalLinks],
     );
 
     const tabTitle = React.useMemo(() => {
@@ -124,18 +151,37 @@ export function apply(ctx) {
     // Let BrowserHostView own the live webpage tab title for browser tabs.
     ctx.panels.useTabTitle?.(tabTitle);
 
-    const activeScope = channelContext?.scope || ctx.relay?.snapshot?.()?.scope;
+    const scope = channelContext?.scope || ctx.relay?.snapshot?.()?.scope;
+    const channelId = context?.channelId || channelContext?.channelId;
+    const threadRootId = context?.rootId || channelContext?.threadId;
+    const conversation = React.useMemo(
+      () => ({ scope, channelId, threadRootId }),
+      [scope, channelId, threadRootId],
+    );
 
     if (!parsed) {
       return h("div", { className: "bwv-empty" }, `Unsupported viewer target: ${target}`);
     }
     if (parsed.kind === "diff" || parsed.kind === "chat-diff" || parsed.kind === "diff-file") {
-      return h(DiffPanel, { target, parsed, context, channelContext, activeScope, open: context?.open });
+      return h(DiffPanel, {
+        key: target,
+        target,
+        parsed,
+        conversation,
+        git: runtime.git,
+        open: context?.open,
+      });
     }
     if (parsed.kind === "file") {
-      return h(FilePanel, { target, parsed, context, channelContext, activeScope, open: context?.open });
+      return h(FilePanel, {
+        key: target,
+        parsed,
+        conversation,
+        git: runtime.git,
+        open: context?.open,
+      });
     }
-    return h(BrowserPanel, { target, parsed, context, channelContext, activeScope });
+    return h(BrowserPanel, { parsed, conversation, browser: runtime.browser });
   }
 
   function ChannelViewerLauncher({ toggle, open, pressed }) {
@@ -176,22 +222,21 @@ export function apply(ctx) {
     channelLauncher: ChannelViewerLauncher,
     matches: (url) => {
       const settings = settingsStore.snapshot();
-      const parsed = parseViewerTarget(url, {
-        allowWeb: false,
-        allowLocal: settings.openLocalLinksInViewer,
-      });
-      return Boolean(parsed);
+      return Boolean(parseViewerTarget(url, { allowWeb: false, allowLocal: settings.openLocalLinksInViewer }));
     },
     component: ViewerRouter,
   });
 
   // 2. Fallback browser panel (order 100 catch-all): wired via ctx.inject(["browser"]).
-  // Leave web link presentation to Buzz's bundled buzz.links renderer so authored link labels stay intact.
   wireOptional(["browser"], (scope) => {
-    // Capture View only once so React keeps a stable component identity and never remounts Wry.
-    if (!runtime.BrowserView && scope.browser?.View) {
-      runtime.BrowserView = scope.browser.View;
-    }
+    // Preserve first captured View reference so React never remounts Wry.
+    const prevBrowser = runtimeStore.snapshot().browser;
+    runtimeStore.update({
+      browser: {
+        available: Boolean(scope.browser?.available),
+        View: prevBrowser.View || scope.browser?.View || null,
+      },
+    });
 
     scope.panels.register({
       id: "browser",
@@ -220,7 +265,10 @@ export function apply(ctx) {
       );
     },
     component: ({ url }) => {
-      const parsed = parseViewerTarget(url, { allowWeb: false, allowLocal: true });
+      const parsed = React.useMemo(
+        () => parseViewerTarget(url, { allowWeb: false, allowLocal: true }),
+        [url],
+      );
       const badge =
         parsed?.kind === "file"
           ? BADGE_LABELS[parsed.fileKind] || "FILE"
@@ -279,28 +327,29 @@ export function apply(ctx) {
     title: "Open chat diff in viewer",
     placement: "message",
     component: ({ message, open }) => {
-      const settings = React.useSyncExternalStore(
+      // Subscribe only to the single boolean so unrelated settings updates never re-render chat rows.
+      const showButtons = React.useSyncExternalStore(
         settingsStore.subscribe,
-        settingsStore.snapshot,
-        settingsStore.snapshot,
+        () => settingsStore.snapshot().showChatPatchButtons,
+        () => true,
       );
 
+      const content = typeof message?.content === "string" ? message.content : "";
+      const hasTypedDiff = Boolean(message?.diff);
+
       const combinedPatch = React.useMemo(() => {
-        if (!message) return "";
-        // Buzz's typed ChannelMessage.diff stores metadata while message.content holds the patch text.
-        if (message.diff && typeof message.content === "string" && message.content.trim()) {
-          return message.content;
-        }
-        const blocks = extractChatDiffs(message.content);
+        if (!showButtons || !content) return "";
+        if (hasTypedDiff && content.trim()) return content;
+        const blocks = extractChatDiffs(content);
         return blocks.length > 0 ? blocks.join("\n") : "";
-      }, [message]);
+      }, [showButtons, content, hasTypedDiff]);
 
       const fileCount = React.useMemo(
-        () => (combinedPatch ? summarizePatchFiles(combinedPatch).length : 0),
+        () => (combinedPatch ? countPatchFiles(combinedPatch) : 0),
         [combinedPatch],
       );
 
-      if (!settings.showChatPatchButtons || !combinedPatch) return null;
+      if (!showButtons || !combinedPatch) return null;
 
       return h(
         "button",
@@ -388,8 +437,7 @@ export function apply(ctx) {
           const canonical = ctx.host?.resolveDirectory
             ? await ctx.host.resolveDirectory(repo, { create: false }).catch(() => repo)
             : repo;
-          const ref = opaqueRepoId(canonical);
-          repoRegistry.remember(ref, canonical);
+          const ref = repoRegistry.refFor(canonical);
           const mode = typeof args?.mode === "string" ? args.mode : "working";
           const files = Array.isArray(args?.files)
             ? args.files.filter((f) => typeof f === "string" && f.trim()).map((f) => f.trim())

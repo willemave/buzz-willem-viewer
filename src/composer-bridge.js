@@ -1,4 +1,18 @@
-import { stripUrlCredentials } from "./targets.js";
+import { opaqueRepoId, stripUrlCredentials } from "./targets.js";
+
+/** Writes text to clipboard via Buzz host bridge with browser clipboard fallback. */
+export async function writeClipboard(host, text) {
+  if (!text) return false;
+  if (host?.writeClipboardText) {
+    await host.writeClipboardText(text);
+    return true;
+  }
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return true;
+  }
+  return false;
+}
 
 /** Tracks mounted conversation composers strictly scoped by (scope, channelId, threadRootId). */
 export function createComposerBridge() {
@@ -17,7 +31,15 @@ export function createComposerBridge() {
   function register(scope, channelId, threadRootId, handle) {
     const key = keyFor(scope, channelId, threadRootId);
     handles.set(key, handle);
-    if (scope && channelId && threadRootId) knownThreads.add(key);
+    if (scope && channelId && threadRootId) {
+      if (knownThreads.has(key)) knownThreads.delete(key);
+      knownThreads.add(key);
+      while (knownThreads.size > 500) {
+        const oldest = knownThreads.values().next().value;
+        if (oldest !== undefined) knownThreads.delete(oldest);
+        else break;
+      }
+    }
     notify();
     return () => {
       if (handles.get(key) === handle) {
@@ -68,12 +90,7 @@ export function createComposerBridge() {
         return { ok: true, mode: "composer", destination: resolved.destination };
       }
     }
-    if (host?.writeClipboardText) {
-      await host.writeClipboardText(text);
-      return { ok: true, mode: "clipboard", destination: "clipboard" };
-    }
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
+    if (await writeClipboard(host, text)) {
       return { ok: true, mode: "clipboard", destination: "clipboard" };
     }
     return { ok: false, mode: "none", destination: "none" };
@@ -121,18 +138,47 @@ export function createRepoRegistry(storage = typeof localStorage !== "undefined"
     }
   };
 
-  return {
-    remember(id, canonicalDir) {
-      if (!id || !canonicalDir) return;
+  function remember(id, canonicalDir) {
+    if (!id || !canonicalDir) return;
+    if (map.get(id) !== canonicalDir) {
+      map.set(id, canonicalDir);
+      while (map.size > 100) {
+        const oldest = map.keys().next().value;
+        if (oldest !== undefined) map.delete(oldest);
+        else break;
+      }
+      persist();
+    }
+  }
+
+  function rememberMany(dirs) {
+    let changed = false;
+    for (const canonicalDir of dirs || []) {
+      if (!canonicalDir) continue;
+      const id = opaqueRepoId(canonicalDir);
       if (map.get(id) !== canonicalDir) {
         map.set(id, canonicalDir);
-        while (map.size > 100) {
-          const oldest = map.keys().next().value;
-          if (oldest !== undefined) map.delete(oldest);
-          else break;
-        }
-        persist();
+        changed = true;
       }
+    }
+    if (changed) {
+      while (map.size > 100) {
+        const oldest = map.keys().next().value;
+        if (oldest !== undefined) map.delete(oldest);
+        else break;
+      }
+      persist();
+    }
+  }
+
+  return {
+    remember,
+    rememberMany,
+    refFor(canonicalDir) {
+      if (!canonicalDir) return "";
+      const ref = opaqueRepoId(canonicalDir);
+      remember(ref, canonicalDir);
+      return ref;
     },
     lookup(id) {
       return id ? map.get(id) : undefined;
@@ -140,22 +186,39 @@ export function createRepoRegistry(storage = typeof localStorage !== "undefined"
   };
 }
 
-/** In-memory LRU store for chat-embedded diff sets opened from message accessories. */
-export function createChatDiffStore(maxEntries = 100) {
+/** In-memory byte-bounded LRU store for chat-embedded diff sets opened from message accessories. */
+export function createChatDiffStore(maxEntries = 50, maxTotalBytes = 10 * 1024 * 1024) {
   const entries = new Map();
+  let totalBytes = 0;
+
+  const entrySize = (entry) => (typeof entry?.patch === "string" ? entry.patch.length * 2 : 0);
+
+  function evictOldest() {
+    const oldest = entries.keys().next().value;
+    if (oldest === undefined) return false;
+    totalBytes -= entrySize(entries.get(oldest));
+    entries.delete(oldest);
+    return true;
+  }
 
   function put(id, entry) {
-    if (entries.has(id)) entries.delete(id);
+    if (entries.has(id)) {
+      totalBytes -= entrySize(entries.get(id));
+      entries.delete(id);
+    }
     entries.set(id, entry);
-    while (entries.size > maxEntries) {
-      const oldest = entries.keys().next().value;
-      if (oldest !== undefined) entries.delete(oldest);
-      else break;
+    totalBytes += entrySize(entry);
+    while (entries.size > maxEntries || (entries.size > 1 && totalBytes > maxTotalBytes)) {
+      if (!evictOldest()) break;
     }
   }
 
   function get(id) {
-    return entries.get(id);
+    if (!entries.has(id)) return undefined;
+    const entry = entries.get(id);
+    entries.delete(id);
+    entries.set(id, entry);
+    return entry;
   }
 
   return { put, get };

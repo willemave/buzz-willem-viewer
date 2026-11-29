@@ -14,8 +14,8 @@ export function createBrowserPanel(React, deps) {
   const h = React.createElement;
   const { CommentStrip } = deps;
 
-  return function BrowserPanel({ parsed, context, channelContext, activeScope }) {
-    const { ctx, composerBridge, BrowserView } = deps;
+  return function BrowserPanel({ parsed, conversation, browser }) {
+    const { ctx, composerBridge } = deps;
     const initialUrl = parsed.url || "";
     const [activeUrl, setActiveUrl] = React.useState(initialUrl);
     const [urlInput, setUrlInput] = React.useState(initialUrl);
@@ -27,7 +27,8 @@ export function createBrowserPanel(React, deps) {
       }
     }, [parsed.url]);
 
-    const browserAvailable = Boolean(ctx.browser?.available && BrowserView);
+    const BrowserView = browser?.View;
+    const browserAvailable = Boolean(browser?.available && BrowserView);
     const canBrowse = isBrowsableWebUrl(activeUrl);
     const externalHref = stripUrlCredentials(activeUrl);
 
@@ -74,10 +75,7 @@ export function createBrowserPanel(React, deps) {
           ? h(
               "div",
               { className: "bwv-browser-stage" },
-              h(BrowserView, {
-                url: activeUrl,
-                label: activeUrl,
-              }),
+              h(BrowserView, { url: activeUrl, label: activeUrl }),
             )
           : h(
               "div",
@@ -104,9 +102,9 @@ export function createBrowserPanel(React, deps) {
         kind: "browser",
         title: "",
         url: externalHref,
-        scope: activeScope,
-        channelId: context?.channelId || channelContext?.channelId,
-        threadRootId: context?.rootId || channelContext?.threadId,
+        scope: conversation.scope,
+        channelId: conversation.channelId,
+        threadRootId: conversation.threadRootId,
         composerBridge,
         host: ctx.host,
         extraActions: canBrowse

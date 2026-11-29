@@ -7,31 +7,22 @@ export function createSettingsCard(React, settingsStore) {
       settingsStore.snapshot,
       settingsStore.snapshot,
     );
-    const [rootsText, setRootsText] = React.useState(settings.extraRoots.join("\n"));
+    const joinedRoots = settings.extraRoots.join("\n");
+    const [rootsText, setRootsText] = React.useState(joinedRoots);
 
     React.useEffect(() => {
-      setRootsText(settings.extraRoots.join("\n"));
-    }, [settings.extraRoots.join("\n")]);
+      setRootsText(joinedRoots);
+    }, [joinedRoots]);
 
     const toggleRow = (key, label, hint) =>
       h(
         "label",
-        {
-          style: {
-            display: "flex",
-            alignItems: "flex-start",
-            justifyContent: "space-between",
-            gap: "12px",
-            padding: "8px 0",
-            borderBottom: "1px solid var(--border-subtle, rgba(128,128,128,0.16))",
-            cursor: "pointer",
-          },
-        },
+        { className: "bwv-settings-row" },
         h(
           "span",
-          { style: { display: "flex", flexDirection: "column", gap: "2px" } },
-          h("span", { style: { fontWeight: 500, fontSize: "13px" } }, label),
-          h("span", { style: { fontSize: "12px", opacity: 0.72 } }, hint),
+          { className: "bwv-settings-col" },
+          h("span", { className: "bwv-settings-label" }, label),
+          h("span", { className: "bwv-muted" }, hint),
         ),
         h("input", {
           type: "checkbox",
@@ -43,7 +34,7 @@ export function createSettingsCard(React, settingsStore) {
 
     return h(
       "div",
-      { style: { display: "flex", flexDirection: "column", gap: "10px", maxWidth: "560px" } },
+      { className: "bwv-settings" },
       toggleRow(
         "openWebLinksInViewer",
         "Open web links in side browser",
@@ -66,12 +57,12 @@ export function createSettingsCard(React, settingsStore) {
       ),
       h(
         "div",
-        { style: { display: "flex", alignItems: "center", justifyContent: "space-between", padding: "6px 0" } },
+        { className: "bwv-settings-row", style: { alignItems: "center", cursor: "default" } },
         h(
           "span",
-          { style: { display: "flex", flexDirection: "column", gap: "2px" } },
-          h("span", { style: { fontWeight: 500, fontSize: "13px" } }, "Default diff layout"),
-          h("span", { style: { fontSize: "12px", opacity: 0.72 } }, "Auto uses Unified below 760px and Split at 760px+."),
+          { className: "bwv-settings-col" },
+          h("span", { className: "bwv-settings-label" }, "Default diff layout"),
+          h("span", { className: "bwv-muted" }, "Auto uses Unified below 760px and Split at 760px+."),
         ),
         h(
           "select",
@@ -87,11 +78,11 @@ export function createSettingsCard(React, settingsStore) {
       ),
       h(
         "div",
-        { style: { display: "flex", flexDirection: "column", gap: "6px", paddingTop: "4px" } },
-        h("label", { style: { fontWeight: 500, fontSize: "13px" } }, "Extra workspace folders (one path per line)"),
+        { className: "bwv-settings-col", style: { gap: "6px", paddingTop: "4px" } },
+        h("label", { className: "bwv-settings-label" }, "Extra workspace folders (one path per line)"),
         h(
           "span",
-          { style: { fontSize: "12px", opacity: 0.72 } },
+          { className: "bwv-muted" },
           "Fallback local repo roots when a chat has no workspace Canvas (e.g. ~/.buzz/REPOS/my-app).",
         ),
         h("textarea", {
@@ -112,8 +103,8 @@ export function createSettingsCard(React, settingsStore) {
       settings.approvedRoots?.length > 0
         ? h(
             "div",
-            { style: { display: "flex", flexDirection: "column", gap: "4px", paddingTop: "4px" } },
-            h("span", { style: { fontWeight: 500, fontSize: "13px" } }, `Approved local folders (${settings.approvedRoots.length})`),
+            { className: "bwv-settings-col", style: { gap: "4px", paddingTop: "4px" } },
+            h("span", { className: "bwv-settings-label" }, `Approved local folders (${settings.approvedRoots.length})`),
             settings.approvedRoots.map((root) =>
               h(
                 "div",
@@ -137,14 +128,10 @@ export function createSettingsCard(React, settingsStore) {
         : null,
       h(
         "div",
-        { style: { display: "flex", gap: "8px", paddingTop: "4px" } },
+        { className: "bwv-row", style: { paddingTop: "4px" } },
         h(
           "button",
-          {
-            type: "button",
-            className: "bwv-btn",
-            onClick: () => settingsStore.reset(),
-          },
+          { type: "button", className: "bwv-btn", onClick: () => settingsStore.reset() },
           "Reset defaults",
         ),
       ),

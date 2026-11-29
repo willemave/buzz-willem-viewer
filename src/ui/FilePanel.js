@@ -1,7 +1,8 @@
+import { writeClipboard } from "../composer-bridge.js";
 import { discoverWorktrees, getWorkspaceFolders } from "../git.js";
 import { createPdfViewer } from "../pdf-viewer.js";
 import { highlightCodeLines, useColorMode } from "../pierre.js";
-import { canonicalizeRoots, readApprovedLocalFile } from "../safe-fs.js";
+import { discoverWorkspaceRoots, readApprovedLocalFile } from "../safe-fs.js";
 import {
   baseName,
   buildBrowserTarget,
@@ -15,45 +16,13 @@ import {
   opaqueRepoId,
   resolveInsideRoot,
 } from "../targets.js";
+import { createApprovalCards } from "./ApprovalCard.js";
+import { createCodeView } from "./CodeView.js";
+import { createCsvView, createJsonTree } from "./StructuredViews.js";
 
-function parseCsv(text, delimiter = ",") {
-  const rows = [];
-  let row = [];
-  let cell = "";
-  let inQuotes = false;
-
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (inQuotes) {
-      if (ch === '"' && text[i + 1] === '"') {
-        cell += '"';
-        i++;
-      } else if (ch === '"') {
-        inQuotes = false;
-      } else {
-        cell += ch;
-      }
-    } else if (ch === '"') {
-      inQuotes = true;
-    } else if (ch === delimiter) {
-      row.push(cell);
-      cell = "";
-    } else if (ch === "\n") {
-      row.push(cell);
-      rows.push(row);
-      row = [];
-      cell = "";
-      if (rows.length >= 500) break;
-    } else if (ch !== "\r") {
-      cell += ch;
-    }
-  }
-  if (cell.length > 0 || row.length > 0) {
-    row.push(cell);
-    rows.push(row);
-  }
-  return rows;
-}
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: false });
+const HTML_CSP_META =
+  '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:;">';
 
 function formatBytes(size) {
   if (size < 1024) return `${size} B`;
@@ -61,142 +30,83 @@ function formatBytes(size) {
   return `${(size / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function createJsonTree(React) {
-  const h = React.createElement;
-  function JsonNode({ name, value, depth }) {
-    const [open, setOpen] = React.useState(depth < 2);
-    const prefix = name !== undefined ? h("span", { className: "bwv-json-key" }, `${JSON.stringify(name)}: `) : null;
-
-    if (value === null || typeof value !== "object") {
-      const cls =
-        typeof value === "string"
-          ? "bwv-json-str"
-          : typeof value === "number"
-            ? "bwv-json-num"
-            : "bwv-json-bool";
-      return h("div", null, prefix, h("span", { className: cls }, JSON.stringify(value)));
-    }
-    const isArr = Array.isArray(value);
-    const entries = isArr ? value.map((v, i) => [String(i), v]) : Object.entries(value);
-    const openBrace = isArr ? "[" : "{";
-    const closeBrace = isArr ? "]" : "}";
-    return h(
-      "div",
-      null,
-      h(
-        "button",
-        {
-          type: "button",
-          className: "bwv-btn",
-          style: { height: "20px", padding: "0 5px", marginRight: "4px", fontSize: "11px" },
-          onClick: () => setOpen((v) => !v),
-        },
-        open ? "▾" : "▸",
-      ),
-      prefix,
-      h("span", { className: "bwv-muted" }, `${openBrace}${entries.length}${closeBrace}`),
-      open
-        ? h(
-            "div",
-            { className: "bwv-json-node" },
-            entries.slice(0, 200).map(([k, v]) =>
-              h(JsonNode, { key: k, name: isArr ? undefined : k, value: v, depth: depth + 1 }),
-            ),
-            entries.length > 200
-              ? h("div", { className: "bwv-muted" }, `… ${entries.length - 200} more items`)
-              : null,
-          )
-        : null,
-    );
-  }
-  return JsonNode;
-}
-
 export function createFilePanel(React, deps) {
   const h = React.createElement;
   const PdfViewer = createPdfViewer(React);
-  const { CommentStrip } = deps;
+  const CodeView = createCodeView(React);
   const JsonNode = createJsonTree(React);
+  const CsvView = createCsvView(React);
+  const { ApprovalCard, UnresolvedRefCard } = createApprovalCards(React);
+  const { CommentStrip } = deps;
 
-  return function FilePanel({ parsed, context, channelContext, activeScope, open }) {
-    const { ctx, git, settingsStore, composerBridge, repoRegistry } = deps;
+  return function FilePanel({ parsed, conversation, git, open }) {
+    const { ctx, settingsStore, composerBridge, repoRegistry } = deps;
     const settings = React.useSyncExternalStore(
       settingsStore.subscribe,
       settingsStore.snapshot,
       settingsStore.snapshot,
     );
     const themeType = useColorMode(React);
-    const initialRoot = (parsed.ref && repoRegistry.lookup(parsed.ref)) || parsed.root || "";
+    const fileKind = parsed.fileKind || classifyPath(parsed.path);
+    const isAbs = isAbsoluteLocalPath(parsed.path);
+    const explicitRef = parsed.ref || "";
+    const initialRoot = (explicitRef && repoRegistry.lookup(explicitRef)) || parsed.root || "";
 
-    const panelRef = React.useRef(null);
     const [roots, setRoots] = React.useState([]);
-    const [rootsLoaded, setRootsLoaded] = React.useState(false);
+    const [rootsLoaded, setRootsLoaded] = React.useState(isAbs);
     const [selectedRoot, setSelectedRoot] = React.useState(initialRoot);
+    const userPickedRootRef = React.useRef(false);
+    const [unresolvedRef, setUnresolvedRef] = React.useState(false);
     const [resolvedPath, setResolvedPath] = React.useState("");
     const [pendingApproval, setPendingApproval] = React.useState(null);
     const [bytes, setBytes] = React.useState(null);
     const [blobUrl, setBlobUrl] = React.useState("");
     const [tokens, setTokens] = React.useState(null);
     const [rawMode, setRawMode] = React.useState(false);
-    const [csvFilter, setCsvFilter] = React.useState("");
     const [loading, setLoading] = React.useState(true);
     const [error, setError] = React.useState(null);
-    const [commentCtx, setCommentCtx] = React.useState({
+    const [commentCtx, setCommentCtx] = React.useState(() => ({
       lineRange: parsed.line ? (parsed.endLine ? `L${parsed.line}-L${parsed.endLine}` : `L${parsed.line}`) : "",
       quote: "",
       signal: 0,
-    });
+    }));
 
-    const fileKind = parsed.fileKind || classifyPath(parsed.path);
-    const isAbs = isAbsoluteLocalPath(parsed.path);
-
-    // Discover candidate roots for relative paths.
+    // Discover candidate roots for relative paths (skip worktree waterfall for absolute paths).
     React.useEffect(() => {
+      if (isAbs) {
+        setRootsLoaded(true);
+        return;
+      }
       let cancelled = false;
       setRootsLoaded(false);
       (async () => {
-        const channelId = context?.channelId || channelContext?.channelId;
-        const folders = await getWorkspaceFolders(ctx, channelId, settings.extraRoots);
-        const candidates = [];
-        const seen = new Set();
-        const add = async (dir, label) => {
-          if (!dir) return;
-          let canonical = dir;
-          if (ctx.host?.resolveDirectory) {
-            try {
-              canonical = await ctx.host.resolveDirectory(dir, { create: false });
-            } catch {
-              return;
-            }
-          }
-          if (seen.has(canonical)) return;
-          seen.add(canonical);
-          candidates.push({ dir: canonical, label: label || baseName(canonical) });
-        };
-
-        if (initialRoot) await add(initialRoot, baseName(initialRoot));
-        const approved = await canonicalizeRoots(ctx.host, [
-          ...(settings.approvedRoots || []),
-          ...(settings.extraRoots || []),
-        ]);
-        const approvedFolders = [];
-        for (const f of folders) {
-          await add(f, baseName(f));
-          const canonical = ctx.host?.resolveDirectory
-            ? await ctx.host.resolveDirectory(f, { create: false }).catch(() => "")
-            : f;
-          if (canonical && approved.some((root) => isPathInsideRoot(canonical, root))) {
-            approvedFolders.push(canonical);
-          }
-        }
-        if (git && approvedFolders.length > 0) {
-          const wts = await discoverWorktrees(git, approvedFolders);
-          for (const wt of wts) await add(wt.dir, wt.label);
-        }
+        const folders = await getWorkspaceFolders(ctx, conversation.channelId, settings.extraRoots);
+        const result = await discoverWorkspaceRoots({
+          host: ctx.host,
+          git,
+          folders,
+          approvedRoots: settings.approvedRoots,
+          extraRoots: settings.extraRoots,
+          initialRoot,
+          requestedRef: explicitRef,
+          discoverWorktrees,
+          repoRegistry,
+        });
         if (cancelled) return;
-        setRoots(candidates);
-        if (!isAbs && candidates.length > 0 && !selectedRoot) {
-          setSelectedRoot(candidates[0].dir);
+        setRoots(result.roots);
+        if (explicitRef) {
+          if (result.matchedRefDir) {
+            setSelectedRoot(result.matchedRefDir);
+            setUnresolvedRef(false);
+          } else if (!initialRoot && !userPickedRootRef.current) {
+            setSelectedRoot("");
+            setUnresolvedRef(true);
+          }
+        } else {
+          setUnresolvedRef(false);
+          if (result.roots.length > 0) {
+            setSelectedRoot((prev) => prev || result.roots[0].dir);
+          }
         }
         setRootsLoaded(true);
       })().catch(() => {
@@ -206,11 +116,33 @@ export function createFilePanel(React, deps) {
       return () => {
         cancelled = true;
       };
-    }, [context?.channelId, channelContext?.channelId, parsed.root, settings.approvedRoots, settings.extraRoots, isAbs]);
+    }, [
+      isAbs,
+      conversation.channelId,
+      explicitRef,
+      initialRoot,
+      git,
+      settings.approvedRoots,
+      settings.extraRoots,
+    ]);
+
+    // Remember canonical root in registry only after selection (never inside useMemo).
+    React.useEffect(() => {
+      if (!isAbs && selectedRoot && resolvedPath) {
+        repoRegistry.refFor(selectedRoot);
+      }
+    }, [isAbs, selectedRoot, resolvedPath, repoRegistry]);
 
     // Read file bytes via the single safe-fs boundary (containment + approval + non-symlink check).
     React.useEffect(() => {
       if (!rootsLoaded) return;
+      if (!isAbs && unresolvedRef && !selectedRoot) {
+        setLoading(false);
+        setPendingApproval(null);
+        setError(null);
+        setBytes(null);
+        return;
+      }
 
       let cancelled = false;
       setLoading(true);
@@ -248,7 +180,17 @@ export function createFilePanel(React, deps) {
       return () => {
         cancelled = true;
       };
-    }, [parsed.path, selectedRoot, roots, rootsLoaded, settings.approvedRoots, settings.extraRoots]);
+    }, [
+      parsed.path,
+      isAbs,
+      unresolvedRef,
+      selectedRoot,
+      roots,
+      rootsLoaded,
+      git,
+      settings.approvedRoots,
+      settings.extraRoots,
+    ]);
 
     // Manage Blob URL lifecycle for image/video/audio previews.
     React.useEffect(() => {
@@ -263,17 +205,40 @@ export function createFilePanel(React, deps) {
 
     const text = React.useMemo(() => {
       if (!bytes) return "";
-      if (fileKind === "pdf" || fileKind === "image" || fileKind === "video" || fileKind === "audio" || fileKind === "unknown") {
+      if (
+        fileKind === "pdf" ||
+        fileKind === "image" ||
+        fileKind === "video" ||
+        fileKind === "audio" ||
+        fileKind === "unknown"
+      ) {
         return "";
       }
-      return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+      return UTF8_DECODER.decode(bytes);
     }, [bytes, fileKind]);
 
     const lines = React.useMemo(() => (text ? text.replace(/\r\n/g, "\n").split("\n") : []), [text]);
 
+    const parsedJson = React.useMemo(() => {
+      if (!text || fileKind !== "json" || rawMode) return { ok: false, data: null };
+      try {
+        return { ok: true, data: JSON.parse(text) };
+      } catch {
+        return { ok: false, data: null };
+      }
+    }, [text, fileKind, rawMode]);
+
+    const sanitizedHtml = React.useMemo(() => {
+      if (!text || fileKind !== "html" || rawMode) return "";
+      const stripped = text.replace(/<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, "");
+      return `${HTML_CSP_META}\n${stripped}`;
+    }, [text, fileKind, rawMode]);
+
     // Syntax-highlight code files using Pierre's shared Shiki-JS engine.
     React.useEffect(() => {
-      if (!text || (fileKind !== "code" && !rawMode)) {
+      const needsCodeHighlight =
+        Boolean(text) && (fileKind === "code" || rawMode || (fileKind === "json" && !parsedJson.ok));
+      if (!needsCodeHighlight) {
         setTokens(null);
         return;
       }
@@ -284,123 +249,75 @@ export function createFilePanel(React, deps) {
       return () => {
         cancelled = true;
       };
-    }, [text, fileKind, rawMode, parsed.path, themeType]);
-
-    // Scroll to #L anchor line on load within this panel container.
-    React.useEffect(() => {
-      if (!parsed.line || loading || !panelRef.current) return;
-      const row = panelRef.current.querySelector(`[data-bwv-line="${parsed.line}"]`);
-      row?.scrollIntoView?.({ block: "center" });
-    }, [parsed.line, loading, tokens]);
+    }, [text, fileKind, rawMode, parsedJson.ok, parsed.path, themeType]);
 
     const openDocumentLink = React.useCallback(
       (href) => {
         if (!open || !href) return false;
-        if (isBrowsableWebUrl(href)) return open(buildBrowserTarget(href));
-        if (isAbsoluteLocalPath(href)) return open(buildFileTarget({ path: href }));
+        const trimmed = String(href).trim();
+        if (!trimmed || trimmed.startsWith("#")) return false;
+        if (isBrowsableWebUrl(trimmed)) return open(buildBrowserTarget(trimmed));
+        if (isAbsoluteLocalPath(trimmed)) return open(buildFileTarget({ path: trimmed }));
         const baseDir = dirName(resolvedPath || parsed.path);
         const root = selectedRoot || baseDir;
-        const safePath = baseDir ? resolveInsideRoot(root, `${baseDir}/${href}`) : resolveInsideRoot(root, href);
+        const safePath = baseDir ? resolveInsideRoot(root, `${baseDir}/${trimmed}`) : resolveInsideRoot(root, trimmed);
         if (!safePath) return false;
-        const ref = selectedRoot ? opaqueRepoId(selectedRoot) : undefined;
-        if (ref && selectedRoot) repoRegistry.remember(ref, selectedRoot);
-        return open(buildFileTarget({ path: safePath, ref }));
+        if (selectedRoot && isPathInsideRoot(safePath, selectedRoot)) {
+          const prefix = selectedRoot.endsWith("/") ? selectedRoot : `${selectedRoot}/`;
+          const relPath = safePath.startsWith(prefix) ? safePath.slice(prefix.length) : safePath;
+          const ref = repoRegistry.refFor(selectedRoot);
+          return open(buildFileTarget({ path: relPath, ref }));
+        }
+        return open(buildFileTarget({ path: safePath }));
       },
       [open, resolvedPath, parsed.path, selectedRoot, repoRegistry],
     );
 
+    const handleSelectCodeLine = React.useCallback((lineNo, lineText) => {
+      setCommentCtx((prev) => ({
+        lineRange: `L${lineNo}`,
+        quote: lineText,
+        signal: prev.signal + 1,
+      }));
+    }, []);
+
+    const handleSelectPdfQuote = React.useCallback(({ lineRange, quote }) => {
+      setCommentCtx((prev) => ({ lineRange, quote, signal: prev.signal + 1 }));
+    }, []);
+
     const renderCodeView = () =>
-      h(
-        "div",
-        { className: "bwv-scroll bwv-scroll-flush" },
-        h(
-          "table",
-          { className: "bwv-code-table" },
-          h(
-            "tbody",
-            null,
-            lines.map((lineText, idx) => {
-              const lineNo = idx + 1;
-              const start = parsed.line;
-              const end = parsed.endLine || parsed.line;
-              const highlighted = Boolean(start && lineNo >= start && lineNo <= end);
-              const lineTokens = tokens?.[idx];
-              return h(
-                "tr",
-                {
-                  key: lineNo,
-                  className: "bwv-code-row",
-                  "data-bwv-line": lineNo,
-                  "data-highlight": highlighted ? "true" : "false",
-                },
-                h(
-                  "td",
-                  {
-                    className: "bwv-line-num",
-                    title: `Click to comment on line ${lineNo}`,
-                    onClick: () =>
-                      setCommentCtx((prev) => ({
-                        lineRange: `L${lineNo}`,
-                        quote: lineText,
-                        signal: prev.signal + 1,
-                      })),
-                  },
-                  lineNo,
-                ),
-                h(
-                  "td",
-                  { className: "bwv-line-code" },
-                  lineTokens
-                    ? lineTokens.map((tok, ti) =>
-                        h("span", { key: ti, style: tok.color ? { color: tok.color } : undefined }, tok.content),
-                      )
-                    : lineText || " ",
-                ),
-              );
-            }),
-          ),
-        ),
-      );
+      h(CodeView, {
+        lines,
+        tokens,
+        anchorLine: parsed.line,
+        anchorEndLine: parsed.endLine,
+        onSelectLine: handleSelectCodeLine,
+      });
 
     const renderContent = () => {
       if (loading) return h("div", { className: "bwv-empty" }, `Reading ${baseName(parsed.path)}…`);
+      if (!isAbs && unresolvedRef && !selectedRoot) {
+        return h(UnresolvedRefCard, {
+          refId: explicitRef,
+          targetPath: parsed.path,
+          roots,
+          onSelectRoot: (dir) => {
+            userPickedRootRef.current = true;
+            setSelectedRoot(dir);
+            setUnresolvedRef(false);
+          },
+        });
+      }
       if (pendingApproval) {
-        return h(
-          "div",
-          { className: "bwv-scroll" },
-          h(
-            "div",
-            { className: "bwv-card" },
-            h("div", { className: "bwv-title" }, "Approve folder before reading"),
-            h(
-              "div",
-              { className: "bwv-muted" },
-              "Chat links never grant disk access automatically. Approve this folder once to view files inside it:",
-            ),
-            h("div", { className: "bwv-chip", title: pendingApproval.root }, pendingApproval.root),
-            h(
-              "div",
-              { className: "bwv-muted", style: { wordBreak: "break-all" } },
-              `Requested file: ${pendingApproval.path}`,
-            ),
-            h(
-              "div",
-              { className: "bwv-row", style: { marginTop: "6px" } },
-              h(
-                "button",
-                {
-                  type: "button",
-                  className: "bwv-btn bwv-btn-primary",
-                  onClick: () =>
-                    settingsStore.update({
-                      approvedRoots: [...new Set([...(settings.approvedRoots || []), pendingApproval.root])],
-                    }),
-                },
-                "Approve folder & open",
-              ),
-            ),
-          ),
-        );
+        return h(ApprovalCard, {
+          title: "Approve folder before reading",
+          message: "Chat links never grant disk access automatically. Approve this folder once to view files inside it:",
+          root: pendingApproval.root,
+          detailLabel: "Requested file",
+          detail: pendingApproval.path,
+          actionLabel: "Approve folder & open",
+          onApprove: () => settingsStore.approveRoot(pendingApproval.root),
+        });
       }
       if (error) return h("div", { className: "bwv-error", role: "alert" }, error);
       if (!bytes) return h("div", { className: "bwv-empty" }, "Empty file.");
@@ -413,11 +330,7 @@ export function createFilePanel(React, deps) {
           "div",
           { className: "bwv-scroll" },
           HostMarkdown
-            ? h(HostMarkdown, {
-                content: text,
-                scale: "document",
-                openLink: openDocumentLink,
-              })
+            ? h(HostMarkdown, { content: text, scale: "document", openLink: openDocumentLink })
             : h("pre", { className: "bwv-raw-diff" }, text),
         );
       }
@@ -426,111 +339,43 @@ export function createFilePanel(React, deps) {
         return h(PdfViewer, {
           bytes,
           fileName: baseName(parsed.path),
-          onSelectQuote: ({ lineRange, quote }) =>
-            setCommentCtx((prev) => ({ lineRange, quote, signal: prev.signal + 1 })),
+          onSelectQuote: handleSelectPdfQuote,
         });
       }
 
       if (fileKind === "html") {
-        // Static sandboxed preview: strip meta-refresh redirects and prepend CSP unconditionally.
-        const cspMeta =
-          '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:;">';
-        const sanitized = text.replace(/<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi, "");
         return h("iframe", {
           className: "bwv-iframe",
           sandbox: "",
-          srcDoc: `${cspMeta}\n${sanitized}`,
+          srcDoc: sanitizedHtml,
           title: baseName(parsed.path),
         });
       }
 
       if (fileKind === "json") {
-        try {
-          const data = JSON.parse(text);
-          return h(
-            "div",
-            { className: "bwv-scroll bwv-json-tree" },
-            h(JsonNode, { value: data, depth: 0 }),
-          );
-        } catch {
-          return renderCodeView();
-        }
+        return parsedJson.ok
+          ? h("div", { className: "bwv-scroll bwv-json-tree" }, h(JsonNode, { value: parsedJson.data, depth: 0 }))
+          : renderCodeView();
       }
 
       if (fileKind === "csv") {
-        const delim = parsed.path.toLowerCase().endsWith(".tsv") ? "\t" : ",";
-        const rows = parseCsv(text, delim);
-        const header = rows[0] || [];
-        const q = csvFilter.trim().toLowerCase();
-        const bodyRows = q
-          ? rows.slice(1).filter((r) => r.some((cell) => cell.toLowerCase().includes(q)))
-          : rows.slice(1);
-        return h(
-          "div",
-          { style: { display: "flex", flexDirection: "column", flex: 1, minHeight: 0, width: "100%" } },
-          h(
-            "div",
-            { className: "bwv-subbar" },
-            h("input", {
-              type: "search",
-              className: "bwv-input bwv-grow",
-              placeholder: `Filter ${Math.max(0, rows.length - 1)} rows…`,
-              value: csvFilter,
-              onChange: (e) => setCsvFilter(e.target.value),
-            }),
-          ),
-          h(
-            "div",
-            { className: "bwv-scroll bwv-scroll-flush" },
-            h(
-              "table",
-              { className: "bwv-csv-table" },
-              h(
-                "thead",
-                null,
-                h("tr", null, header.map((col, ci) => h("th", { key: ci }, col))),
-              ),
-              h(
-                "tbody",
-                null,
-                bodyRows.slice(0, 300).map((r, ri) =>
-                  h("tr", { key: ri }, r.map((cell, ci) => h("td", { key: ci }, cell))),
-                ),
-              ),
-            ),
-          ),
-        );
+        const delimiter = parsed.path.toLowerCase().endsWith(".tsv") ? "\t" : ",";
+        return h(CsvView, { text, delimiter });
       }
 
       if (fileKind === "image") {
-        return h(
-          "div",
-          { className: "bwv-media-stage" },
-          h("img", { src: blobUrl, alt: baseName(parsed.path) }),
-        );
+        return h("div", { className: "bwv-media-stage" }, h("img", { src: blobUrl, alt: baseName(parsed.path) }));
       }
-
       if (fileKind === "video") {
-        return h(
-          "div",
-          { className: "bwv-media-stage" },
-          h("video", { src: blobUrl, controls: true }),
-        );
+        return h("div", { className: "bwv-media-stage" }, h("video", { src: blobUrl, controls: true }));
       }
-
       if (fileKind === "audio") {
-        return h(
-          "div",
-          { className: "bwv-media-stage" },
-          h("audio", { src: blobUrl, controls: true }),
-        );
+        return h("div", { className: "bwv-media-stage" }, h("audio", { src: blobUrl, controls: true }));
       }
-
       if (fileKind === "code") {
         return renderCodeView();
       }
 
-      // Unknown binary / office format -> clean metadata card.
       return h(
         "div",
         { className: "bwv-scroll" },
@@ -549,7 +394,7 @@ export function createFilePanel(React, deps) {
               {
                 type: "button",
                 className: "bwv-btn",
-                onClick: () => ctx.host?.writeClipboardText?.(resolvedPath || parsed.path),
+                onClick: () => void writeClipboard(ctx.host, resolvedPath || parsed.path),
               },
               "Copy path",
             ),
@@ -564,18 +409,17 @@ export function createFilePanel(React, deps) {
     const commentTargetUrl = React.useMemo(() => {
       if (isAbs) return "";
       const ref = selectedRoot ? opaqueRepoId(selectedRoot) : undefined;
-      if (ref && selectedRoot) repoRegistry.remember(ref, selectedRoot);
       return buildFileTarget({
         path: parsed.path,
         ref,
         line: parsed.line,
         endLine: parsed.endLine,
       });
-    }, [isAbs, selectedRoot, parsed.path, parsed.line, parsed.endLine, repoRegistry]);
+    }, [isAbs, selectedRoot, parsed.path, parsed.line, parsed.endLine]);
 
     return h(
       "div",
-      { ref: panelRef, className: "bwv-panel" },
+      { className: "bwv-panel" },
       h(
         "div",
         { className: "bwv-header" },
@@ -587,8 +431,13 @@ export function createFilePanel(React, deps) {
                 className: "bwv-select",
                 "aria-label": "Workspace root",
                 value: selectedRoot,
-                onChange: (e) => setSelectedRoot(e.target.value),
+                onChange: (e) => {
+                  userPickedRootRef.current = true;
+                  setSelectedRoot(e.target.value);
+                  setUnresolvedRef(false);
+                },
               },
+              !selectedRoot ? h("option", { value: "" }, "Select checkout…") : null,
               roots.map((r) => h("option", { key: r.dir, value: r.dir }, r.label)),
             )
           : null,
@@ -609,7 +458,7 @@ export function createFilePanel(React, deps) {
           {
             type: "button",
             className: "bwv-btn",
-            onClick: () => ctx.host?.writeClipboardText?.(resolvedPath || parsed.path),
+            onClick: () => void writeClipboard(ctx.host, resolvedPath || parsed.path),
           },
           "Copy path",
         ),
@@ -623,9 +472,9 @@ export function createFilePanel(React, deps) {
         lineRange: commentCtx.lineRange,
         initialQuote: commentCtx.quote,
         openSignal: commentCtx.signal,
-        scope: activeScope,
-        channelId: context?.channelId || channelContext?.channelId,
-        threadRootId: context?.rootId || channelContext?.threadId,
+        scope: conversation.scope,
+        channelId: conversation.channelId,
+        threadRootId: conversation.threadRootId,
         composerBridge,
         host: ctx.host,
       }),

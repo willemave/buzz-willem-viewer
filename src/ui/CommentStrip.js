@@ -1,4 +1,4 @@
-import { formatCommentBlock } from "../composer-bridge.js";
+import { formatCommentBlock, writeClipboard } from "../composer-bridge.js";
 
 /** Docked bottom comment strip — normal flex sibling below Wry, Diff, or File views. */
 export function createCommentStrip(React) {
@@ -18,7 +18,6 @@ export function createCommentStrip(React) {
     composerBridge,
     host,
     extraActions = null,
-    onCaptureSelection = null,
   }) {
     const [expanded, setExpanded] = React.useState(false);
     const [urlDraft, setUrlDraft] = React.useState(url);
@@ -26,22 +25,35 @@ export function createCommentStrip(React) {
     const [noteDraft, setNoteDraft] = React.useState("");
     const [feedback, setFeedback] = React.useState("");
     const noteRef = React.useRef(null);
-    const timerRef = React.useRef(null);
+    const feedbackTimerRef = React.useRef(null);
+    const focusTimerRef = React.useRef(null);
 
     const flashFeedback = React.useCallback((msg, ms = 3000) => {
-      if (timerRef.current) clearTimeout(timerRef.current);
+      if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
       setFeedback(msg);
       if (ms > 0) {
-        timerRef.current = setTimeout(() => {
-          timerRef.current = null;
+        feedbackTimerRef.current = setTimeout(() => {
+          feedbackTimerRef.current = null;
           setFeedback("");
         }, ms);
       }
     }, []);
 
-    React.useEffect(() => () => {
-      if (timerRef.current) clearTimeout(timerRef.current);
+    const scheduleFocus = React.useCallback(() => {
+      if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+      focusTimerRef.current = setTimeout(() => {
+        focusTimerRef.current = null;
+        noteRef.current?.focus();
+      }, 20);
     }, []);
+
+    React.useEffect(
+      () => () => {
+        if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
+        if (focusTimerRef.current) clearTimeout(focusTimerRef.current);
+      },
+      [],
+    );
 
     React.useEffect(() => {
       setUrlDraft(url);
@@ -52,9 +64,9 @@ export function createCommentStrip(React) {
         setQuoteDraft(initialQuote || "");
         setExpanded(true);
         setFeedback("");
-        setTimeout(() => noteRef.current?.focus(), 20);
+        scheduleFocus();
       }
-    }, [openSignal, initialQuote]);
+    }, [openSignal, initialQuote, scheduleFocus]);
 
     const destKind = React.useSyncExternalStore(
       composerBridge.subscribe,
@@ -63,8 +75,8 @@ export function createCommentStrip(React) {
     );
     const hasLiveComposer = destKind === "thread" || destKind === "channel";
 
-    const submit = async () => {
-      const text = formatCommentBlock({
+    const buildDraftText = () =>
+      formatCommentBlock({
         kind,
         title,
         url: urlDraft,
@@ -73,6 +85,9 @@ export function createCommentStrip(React) {
         quote: quoteDraft,
         note: noteDraft,
       });
+
+    const submit = async () => {
+      const text = buildDraftText();
       if (!text.trim()) return;
       const result = await composerBridge.deliver({
         scope,
@@ -99,31 +114,12 @@ export function createCommentStrip(React) {
     };
 
     const copyOnly = async () => {
-      const text = formatCommentBlock({
-        kind,
-        title,
-        url: urlDraft,
-        filePath,
-        lineRange,
-        quote: quoteDraft,
-        note: noteDraft,
-      });
+      const text = buildDraftText();
       if (!text.trim()) return;
-      if (host?.writeClipboardText) {
-        await host.writeClipboardText(text);
+      if (await writeClipboard(host, text)) {
         flashFeedback("Copied comment block.", 2400);
-      }
-    };
-
-    const handleCapture = async () => {
-      if (!onCaptureSelection) return;
-      try {
-        const captured = await onCaptureSelection();
-        if (captured?.url) setUrlDraft(captured.url);
-        if (captured?.quote) setQuoteDraft(captured.quote);
-        setExpanded(true);
-      } catch (err) {
-        setFeedback(err instanceof Error ? err.message : "Could not capture selection.");
+      } else {
+        flashFeedback("Clipboard unavailable.", 2400);
       }
     };
 
@@ -144,18 +140,11 @@ export function createCommentStrip(React) {
                 className: "bwv-btn",
                 onClick: () => {
                   setExpanded(true);
-                  setTimeout(() => noteRef.current?.focus(), 20);
+                  scheduleFocus();
                 },
               },
               kind === "browser" ? "Comment on page" : "Comment into chat",
             ),
-            onCaptureSelection
-              ? h(
-                  "button",
-                  { type: "button", className: "bwv-btn", onClick: handleCapture },
-                  "Capture selection",
-                )
-              : null,
             feedback ? h("span", { className: "bwv-muted" }, feedback) : null,
           ),
           extraActions ? h("div", { className: "bwv-row" }, extraActions) : null,
@@ -190,13 +179,6 @@ export function createCommentStrip(React) {
                 : "→ clipboard fallback",
           ),
           h("span", { className: "bwv-grow" }),
-          onCaptureSelection
-            ? h(
-                "button",
-                { type: "button", className: "bwv-btn", onClick: handleCapture },
-                "Capture selection",
-              )
-            : null,
           h(
             "button",
             {
