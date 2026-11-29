@@ -230,6 +230,17 @@ export const VIEWER_CSS = `
   background: rgba(128,128,128,0.13);
 }
 
+.bwv-btn-icon[data-active="true"] {
+  color: var(--text-standard, inherit);
+  background: rgba(128,128,128,0.18);
+}
+
+.bwv-launcher {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
 .bwv-btn-success {
   color: var(--icon-status-complete, #22c55e) !important;
 }

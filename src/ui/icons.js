@@ -1,16 +1,16 @@
-/** Minimal 14px stroke SVG icons matching Buzz's chrome without external icon bundles. */
+/** Minimal stroke SVG icons matching Buzz's chrome without external icon bundles. */
 export function createIcons(React) {
   const h = React.createElement;
-  const svg = (paths) =>
+  const svg = (paths, { size = 14, viewBox = "0 0 16 16", strokeWidth = 1.5 } = {}) =>
     h(
       "svg",
       {
-        width: 14,
-        height: 14,
-        viewBox: "0 0 16 16",
+        width: size,
+        height: size,
+        viewBox,
         fill: "none",
         stroke: "currentColor",
-        strokeWidth: 1.5,
+        strokeWidth,
         strokeLinecap: "round",
         strokeLinejoin: "round",
         "aria-hidden": "true",
@@ -50,5 +50,25 @@ export function createIcons(React) {
       ]),
     chevronDown: () => svg([h("path", { key: "a", d: "M4.5 6.2 8 9.8l3.5-3.6" })]),
     chevronRight: () => svg([h("path", { key: "a", d: "M6.2 4.5 9.8 8l-3.6 3.5" })]),
+    diff: () =>
+      svg(
+        [
+          h("path", { key: "a", d: "M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" }),
+          h("path", { key: "b", d: "M14 2v4a2 2 0 0 0 2 2h4" }),
+          h("path", { key: "c", d: "M9 12h6" }),
+          h("path", { key: "d", d: "M12 9v6" }),
+          h("path", { key: "e", d: "M9 18h6" }),
+        ],
+        { size: 16, viewBox: "0 0 24 24", strokeWidth: 1.8 },
+      ),
+    globe: () =>
+      svg(
+        [
+          h("circle", { key: "a", cx: 12, cy: 12, r: 10 }),
+          h("path", { key: "b", d: "M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" }),
+          h("path", { key: "c", d: "M2 12h20" }),
+        ],
+        { size: 16, viewBox: "0 0 24 24", strokeWidth: 1.8 },
+      ),
   };
 }

@@ -34,6 +34,7 @@ import { createCommentStrip } from "./ui/CommentStrip.js";
 import { clearAllCommentStores } from "./ui/comments.js";
 import { createDiffPanel } from "./ui/DiffPanel.js";
 import { createFilePanel } from "./ui/FilePanel.js";
+import { createIcons } from "./ui/icons.js";
 import { createSettingsCard } from "./ui/SettingsCard.js";
 import { injectViewerStyles } from "./ui/styles.js";
 
@@ -202,6 +203,7 @@ export function apply(ctx) {
   });
 
   const CommentStrip = createCommentStrip(React);
+  const icons = createIcons(React);
   const deps = {
     ctx,
     CommentStrip,
@@ -293,26 +295,30 @@ export function apply(ctx) {
   function ChannelViewerLauncher({ toggle, open, pressed }) {
     return h(
       "div",
-      { className: "bwv-row" },
+      { className: "bwv-launcher" },
       h(
         "button",
         {
           type: "button",
-          className: `bwv-btn ${pressed ? "bwv-btn-active" : ""}`,
+          className: "bwv-btn bwv-btn-icon",
+          "data-active": pressed ? "true" : "false",
+          "aria-pressed": Boolean(pressed),
+          "aria-label": "Open diff viewer",
           title: "Open worktree diff viewer in side panel",
           onClick: () => toggle(buildDiffTarget({ mode: "working" })),
         },
-        "Diffs",
+        icons.diff(),
       ),
       h(
         "button",
         {
           type: "button",
-          className: "bwv-btn",
+          className: "bwv-btn bwv-btn-icon",
+          "aria-label": "Open browser",
           title: "Open side-panel browser",
           onClick: () => open(buildBrowserTarget("")),
         },
-        "Browser",
+        icons.globe(),
       ),
     );
   }
