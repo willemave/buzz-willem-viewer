@@ -43,6 +43,7 @@ export function createDiffWorkspace(React, deps) {
     registerSectionRef,
   }) {
     const sectionRef = React.useRef(null);
+    const [showTruncatedPreview, setShowTruncatedPreview] = React.useState(false);
 
     const setRefs = React.useCallback(
       (node) => {
@@ -113,15 +114,44 @@ export function createDiffWorkspace(React, deps) {
         );
       }
       if (patchState.kind === "truncated") {
+        const limitLabel = patchState.full ? "16 MB" : "1 MB";
         return h(
           "div",
           { className: "bwv-diff-file-body" },
           h(
             "div",
-            { className: "bwv-diff-file-empty" },
-            `${file.path} exceeded the diff size limit — showing truncated preview:`,
+            { className: "bwv-diff-file-empty bwv-row" },
+            h(
+              "span",
+              { className: "bwv-grow" },
+              patchState.full
+                ? `Diff exceeds ${limitLabel} — too large to render in full.`
+                : `Large diff (> ${limitLabel}) — skipped to keep scrolling smooth.`,
+            ),
+            !patchState.full && onRequestPatch
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "bwv-btn",
+                    onClick: () => onRequestPatch(file, { force: true, priority: true, full: true }),
+                  },
+                  "Load full diff",
+                )
+              : null,
+            patchState.patch
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "bwv-btn bwv-btn-ghost",
+                    onClick: () => setShowTruncatedPreview((v) => !v),
+                  },
+                  showTruncatedPreview ? "Hide preview" : "Show preview",
+                )
+              : null,
           ),
-          h("pre", { className: "bwv-raw-diff" }, patchState.patch),
+          showTruncatedPreview && patchState.patch ? h("pre", { className: "bwv-raw-diff" }, patchState.patch) : null,
         );
       }
       return h(PierreDiffView, {

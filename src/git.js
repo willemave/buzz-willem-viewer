@@ -8,7 +8,9 @@ import {
   resolveInsideRoot,
 } from "./targets.js";
 
-export const MAX_PATCH_BYTES = 250_000;
+export const MAX_PATCH_BYTES = 1_000_000;
+export const MAX_FULL_PATCH_BYTES = 16 * 1024 * 1024;
+export const TRUNCATED_PREVIEW_BYTES = 64 * 1024;
 export const MAX_LIST_BYTES = 8 * 1024 * 1024;
 export const DEFAULT_TIMEOUT_MS = 20_000;
 
@@ -34,7 +36,7 @@ const STATUS_MAP = {
 export function createGitRunner(spawn) {
   return async function git(
     args,
-    { limit = 2 * 1024 * 1024, timeoutMs = DEFAULT_TIMEOUT_MS, acceptExitCodes = [0] } = {},
+    { limit = 2 * 1024 * 1024, timeoutMs = DEFAULT_TIMEOUT_MS, acceptExitCodes = [0], allowTruncate = false } = {},
   ) {
     const out = [];
     const err = [];
@@ -56,9 +58,16 @@ export function createGitRunner(spawn) {
         LC_ALL: "C",
       },
       onStdout(data) {
-        size += data.length;
-        if (size > limit) stop("big");
-        else out.push(data);
+        if (stopped) return;
+        const remaining = limit - size;
+        if (data.length > remaining) {
+          if (allowTruncate && remaining > 0) out.push(data.slice(0, remaining));
+          size = limit + 1;
+          stop("big");
+        } else {
+          size += data.length;
+          out.push(data);
+        }
       },
       onStderr(data) {
         if (err.length < 32) err.push(data);
@@ -76,13 +85,17 @@ export function createGitRunner(spawn) {
       clearTimeout(timer);
     }
 
-    if (stopped === "big") throw new Error("Output exceeded viewer size limit.");
+    if (stopped === "big") {
+      if (allowTruncate) return { stdout: out.join(""), truncated: true };
+      throw new Error("Output exceeded viewer size limit.");
+    }
     if (stopped === "slow") throw new Error("git command timed out.");
     if (!acceptExitCodes.includes(code)) {
       const msg = err.join("").trim().split("\n")[0];
       throw new Error(msg || `git exited with code ${code}`);
     }
-    return out.join("");
+    const stdout = out.join("");
+    return allowTruncate ? { stdout, truncated: false } : stdout;
   };
 }
 
@@ -422,15 +435,15 @@ export async function listDiffFiles(git, dir, options = {}) {
 }
 
 /** Builds a synthetic unified patch for an untracked file from its UTF-8 content. */
-export function buildUntrackedPatch(filePath, bytes) {
+export function buildUntrackedPatch(filePath, bytes, maxBytes = MAX_PATCH_BYTES) {
   // Detect binary via NUL byte in first 8 KiB.
   const sampleLen = Math.min(bytes.length, 8192);
   for (let i = 0; i < sampleLen; i++) {
     if (bytes[i] === 0) return null;
   }
   const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
-  if (text.length > MAX_PATCH_BYTES) {
-    return { truncated: true, text: text.slice(0, MAX_PATCH_BYTES) };
+  if (text.length > maxBytes) {
+    return { truncated: true, text: text.slice(0, TRUNCATED_PREVIEW_BYTES) };
   }
   const rawLines = text.replace(/\r\n/g, "\n").split("\n");
   if (rawLines.length > 0 && rawLines.at(-1) === "") rawLines.pop();
@@ -448,8 +461,9 @@ export function buildUntrackedPatch(filePath, bytes) {
 }
 
 /** Loads a single file's unified patch for the given worktree & comparison mode. */
-export async function loadFilePatch(git, host, { dir, refArgs }, file) {
+export async function loadFilePatch(git, host, { dir, refArgs }, file, { full = false } = {}) {
   if (file.binary) return { binary: true, truncated: false, patch: "" };
+  const limitBytes = full ? MAX_FULL_PATCH_BYTES : MAX_PATCH_BYTES;
 
   if (file.untracked) {
     if (host?.readFile) {
@@ -467,9 +481,11 @@ export async function loadFilePatch(git, host, { dir, refArgs }, file) {
       const finalPath = `${canonicalParent}/${baseName(safeJoined)}`;
       await assertRegularFile(git, finalPath);
       const bytes = await host.readFile(finalPath, { cwd: canonicalParent });
-      const built = buildUntrackedPatch(file.path, bytes);
+      const built = buildUntrackedPatch(file.path, bytes, limitBytes);
       if (!built) return { binary: true, truncated: false, patch: "" };
-      if (built.truncated) return { binary: false, truncated: true, patch: built.text };
+      if (built.truncated) {
+        return { binary: false, truncated: true, patch: built.text, limitBytes, full };
+      }
       return { binary: false, truncated: false, patch: built.patch };
     }
     return { binary: false, truncated: false, patch: "" };
@@ -491,10 +507,20 @@ export async function loadFilePatch(git, host, { dir, refArgs }, file) {
     .filter(Boolean)
     .map((p) => `:(top,literal)${p}`);
 
-  const patch = await git([...at, ...flags, ...refArgs, "--", ...paths], {
-    limit: MAX_PATCH_BYTES,
+  const result = await git([...at, ...flags, ...refArgs, "--", ...paths], {
+    limit: limitBytes,
+    allowTruncate: true,
   });
-  return { binary: false, truncated: false, patch };
+  if (result.truncated) {
+    return {
+      binary: false,
+      truncated: true,
+      patch: result.stdout.slice(0, TRUNCATED_PREVIEW_BYTES),
+      limitBytes,
+      full,
+    };
+  }
+  return { binary: false, truncated: false, patch: result.stdout };
 }
 
 /** Reads workspace folders from the active channel's Canvas plus user-configured extra roots. */

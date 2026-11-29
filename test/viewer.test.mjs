@@ -469,6 +469,20 @@ test("git: discovers linked worktrees and computes staged, unstaged, untracked, 
     const listedPatch = await loadFilePatch(git, null, branch.comparison, branch.files[0]);
     assert.match(listedPatch.patch, /\+export const a = 2;/);
 
+    // Large diffs (>1 MB) return a clean truncated state instead of throwing, and `{ full: true }` loads them in full.
+    const bigLine = "x".repeat(200) + "\n";
+    writeFileSync(join(wtDir, "big.js"), bigLine.repeat(6000));
+    runGit(wtDir, ["add", "big.js"]);
+    const bigList = await listDiffFiles(git, wtDir, { mode: "staged" });
+    const bigFile = bigList.files.find((f) => f.path === "big.js");
+    const defaultBig = await loadFilePatch(git, null, bigList.comparison, bigFile);
+    assert.equal(defaultBig.truncated, true);
+    assert.equal(defaultBig.full, false);
+    assert.ok(defaultBig.patch.length > 0 && defaultBig.patch.length <= 64 * 1024);
+    const fullBig = await loadFilePatch(git, null, bigList.comparison, bigFile, { full: true });
+    assert.equal(fullBig.truncated, false);
+    assert.ok(fullBig.patch.length > 1_000_000);
+
     // Verify synthetic untracked patch & binary detection.
     const hostMock = {
       resolveDirectory: async (p) => realpathSync(p),

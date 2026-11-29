@@ -646,15 +646,21 @@ export function createDiffPanel(React, deps) {
         const jobCacheKey = jobCacheable
           ? `${job.comparison.dir}|${job.comparison.refArgs[0]}|${job.file.path}`
           : "";
-        loadFilePatch(activeGit, activeHost, job.comparison, job.file)
+        loadFilePatch(activeGit, activeHost, job.comparison, job.file, { full: Boolean(job.full) })
           .then((res) => {
             if (!mountedRef.current || comparisonRef.current !== job.comparison) return;
             const nextState = res.binary
               ? { kind: "binary", patch: "", error: "" }
               : res.truncated
-                ? { kind: "truncated", patch: res.patch || "", error: "" }
+                ? {
+                    kind: "truncated",
+                    patch: res.patch || "",
+                    limitBytes: res.limitBytes,
+                    full: Boolean(res.full),
+                    error: "",
+                  }
                 : { kind: "ready", patch: res.patch || "", error: "" };
-            if (jobCacheable) {
+            if (jobCacheable && !res.truncated) {
               patchCacheRef.current.put(jobCacheKey, nextState);
             }
             inFlightPathsRef.current.delete(job.file.path);
@@ -712,7 +718,7 @@ export function createDiffPanel(React, deps) {
     }, []);
 
     const requestPatch = React.useCallback(
-      (file, { force = false, priority = false } = {}) => {
+      (file, { force = false, priority = false, full = false } = {}) => {
         const comparison = comparisonRef.current;
         if (!comparison || !runtimeRef.current.git || !file?.path || file.binary) return;
 
@@ -723,6 +729,7 @@ export function createDiffPanel(React, deps) {
             );
             if (idx > 0) {
               const [job] = patchQueueRef.current.splice(idx, 1);
+              if (full) job.full = true;
               patchQueueRef.current.unshift(job);
             }
           }
@@ -753,7 +760,7 @@ export function createDiffPanel(React, deps) {
           return next;
         });
 
-        const job = { file, comparison };
+        const job = { file, comparison, full: Boolean(full) };
         if (priority) patchQueueRef.current.unshift(job);
         else patchQueueRef.current.push(job);
         pumpPatchQueue();
