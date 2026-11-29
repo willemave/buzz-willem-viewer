@@ -1,5 +1,6 @@
 let pdfjsPromise = null;
-let installedWorker = null;
+let loadGeneration = 0;
+let savedGlobalWorker = null; // { had: boolean, value: any } captured BEFORE importing pdf.worker
 
 function ensureUint8ToHex() {
   if (typeof Uint8Array !== "undefined" && typeof Uint8Array.prototype.toHex !== "function") {
@@ -17,31 +18,63 @@ function ensureUint8ToHex() {
   }
 }
 
+function restoreGlobalPdfWorker(snapshot = savedGlobalWorker) {
+  if (!snapshot || typeof globalThis === "undefined") return;
+  if (snapshot.had) {
+    globalThis.pdfjsWorker = snapshot.value;
+  } else {
+    delete globalThis.pdfjsWorker;
+  }
+  if (snapshot === savedGlobalWorker) {
+    savedGlobalWorker = null;
+  }
+}
+
 /** Lazy-loads pdfjs-dist + its in-bundle worker only when a PDF actually opens. */
 export async function loadPdfJs() {
   ensureUint8ToHex();
   if (!pdfjsPromise) {
+    const gen = ++loadGeneration;
+    if (!savedGlobalWorker && typeof globalThis !== "undefined") {
+      savedGlobalWorker = {
+        had: Object.prototype.hasOwnProperty.call(globalThis, "pdfjsWorker"),
+        value: globalThis.pdfjsWorker,
+      };
+    }
+    const snapshot = savedGlobalWorker;
     pdfjsPromise = Promise.all([
       import("pdfjs-dist/build/pdf.min.mjs"),
       import("pdfjs-dist/build/pdf.worker.min.mjs"),
-    ]).then(([pdfjsLib, pdfjsWorker]) => {
-      if (typeof globalThis !== "undefined" && !globalThis.pdfjsWorker) {
-        globalThis.pdfjsWorker = pdfjsWorker;
-        installedWorker = pdfjsWorker;
-      }
-      return pdfjsLib;
-    });
+    ])
+      .then(([pdfjsLib, pdfjsWorker]) => {
+        if (gen !== loadGeneration) {
+          // Plugin unloaded while import was in flight — restore original global state.
+          restoreGlobalPdfWorker(snapshot);
+          throw new Error("PDF viewer unloaded.");
+        }
+        if (typeof globalThis !== "undefined" && !globalThis.pdfjsWorker) {
+          globalThis.pdfjsWorker = pdfjsWorker;
+        }
+        return pdfjsLib;
+      })
+      .catch((err) => {
+        if (gen === loadGeneration) {
+          pdfjsPromise = null;
+          restoreGlobalPdfWorker(snapshot);
+        } else {
+          restoreGlobalPdfWorker(snapshot);
+        }
+        throw err;
+      });
   }
   return pdfjsPromise;
 }
 
-/** Cleans up plugin-installed PDF worker reference on plugin unload. */
+/** Restores original globalThis.pdfjsWorker on plugin unload, including for pending loads. */
 export function cleanupPdfWorker() {
-  if (installedWorker && typeof globalThis !== "undefined" && globalThis.pdfjsWorker === installedWorker) {
-    delete globalThis.pdfjsWorker;
-  }
-  installedWorker = null;
+  loadGeneration++;
   pdfjsPromise = null;
+  restoreGlobalPdfWorker();
 }
 
 /**
@@ -117,6 +150,7 @@ export function createPdfViewer(React) {
 
   return function PdfViewer({ bytes, fileName, onSelectQuote }) {
     const canvasRef = React.useRef(null);
+    const activePageRef = React.useRef({ pageNum: 0, page: null });
     const textCtrlRef = React.useRef(null);
     if (!textCtrlRef.current) textCtrlRef.current = createPdfPageTextController();
 
@@ -173,6 +207,8 @@ export function createPdfViewer(React) {
       return () => {
         cancelled = true;
         textCtrlRef.current.setDocument(null);
+        activePageRef.current.page?.cleanup?.();
+        activePageRef.current = { pageNum: 0, page: null };
         task?.destroy?.();
         loadedDoc?.destroy?.();
         if (canvasRef.current) {
@@ -182,19 +218,31 @@ export function createPdfViewer(React) {
       };
     }, [bytes]);
 
+    // Clean up decoded page resources only when leaving a page (not on zoom of the same page).
+    React.useEffect(() => {
+      return () => {
+        if (activePageRef.current.pageNum === pageNum) {
+          activePageRef.current.page?.cleanup?.();
+          activePageRef.current = { pageNum: 0, page: null };
+        }
+      };
+    }, [doc, pageNum]);
+
     // Canvas rendering depends on (doc, pageNum, scale).
     React.useEffect(() => {
       if (!doc || !canvasRef.current) return;
       let cancelled = false;
       let renderTask = null;
-      let activePageObj = null;
       setError(null);
 
       doc
         .getPage(pageNum)
         .then(async (page) => {
           if (cancelled || !canvasRef.current) return;
-          activePageObj = page;
+          if (activePageRef.current.page && activePageRef.current.page !== page) {
+            activePageRef.current.page.cleanup?.();
+          }
+          activePageRef.current = { pageNum, page };
           const dpr = typeof window !== "undefined" ? Math.min(window.devicePixelRatio || 1, 2) : 1;
           const viewport = page.getViewport({ scale });
           const canvas = canvasRef.current;
@@ -222,24 +270,21 @@ export function createPdfViewer(React) {
       return () => {
         cancelled = true;
         renderTask?.cancel?.();
-        activePageObj?.cleanup?.();
       };
     }, [doc, pageNum, scale]);
 
-    // Text extraction depends ONLY on (doc, pageNum) — never re-runs on zoom, and clears immediately on page switch.
+    // Text extraction depends ONLY on (doc, pageNum) and always goes through loadPageText so seq stays accurate.
     React.useEffect(() => {
       if (!doc) {
         setTextState({ pageNum: 0, text: "", ready: false });
         return;
       }
+      let cancelled = false;
       const ctrl = textCtrlRef.current;
       const cached = ctrl.getCachedText(pageNum);
-      if (cached !== null) {
-        setTextState({ pageNum, text: cached, ready: true });
-        return;
+      if (cached === null) {
+        setTextState({ pageNum, text: "", ready: false });
       }
-      let cancelled = false;
-      setTextState({ pageNum, text: "", ready: false });
       ctrl.loadPageText(doc, pageNum).then((result) => {
         if (!cancelled && result.current) {
           setTextState({ pageNum: result.pageNum, text: result.text, ready: true });
@@ -250,7 +295,8 @@ export function createPdfViewer(React) {
       };
     }, [doc, pageNum]);
 
-    const currentPageText = textState.ready && textState.pageNum === pageNum ? textState.text : "";
+    const textReadyForPage = textState.ready && textState.pageNum === pageNum;
+    const currentPageText = textReadyForPage ? textState.text : "";
 
     if (loading) {
       return h("div", { className: "bwv-empty" }, `Loading ${fileName || "PDF"}…`);
@@ -339,7 +385,7 @@ export function createPdfViewer(React) {
                     });
                   },
                 },
-                textState.ready ? "Quote page" : "Loading text…",
+                textReadyForPage ? "Quote page" : "Loading text…",
               )
             : null,
         ),

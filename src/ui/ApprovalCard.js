@@ -3,6 +3,17 @@ export function createApprovalCards(React) {
   const h = React.createElement;
 
   function ApprovalCard({ title, message, root, detailLabel, detail, actionLabel, onApprove }) {
+    const [approveError, setApproveError] = React.useState("");
+
+    const handleClick = () => {
+      const res = onApprove?.();
+      if (res && res.ok === false && res.error) {
+        setApproveError(res.error);
+      } else {
+        setApproveError("");
+      }
+    };
+
     return h(
       "div",
       { className: "bwv-scroll" },
@@ -19,12 +30,13 @@ export function createApprovalCards(React) {
               `${detailLabel}: ${detail}`,
             )
           : null,
+        approveError ? h("div", { className: "bwv-error", role: "alert", style: { padding: 0 } }, approveError) : null,
         h(
           "div",
           { className: "bwv-row", style: { marginTop: "6px" } },
           h(
             "button",
-            { type: "button", className: "bwv-btn bwv-btn-primary", onClick: onApprove },
+            { type: "button", className: "bwv-btn bwv-btn-primary", onClick: handleClick },
             actionLabel,
           ),
         ),

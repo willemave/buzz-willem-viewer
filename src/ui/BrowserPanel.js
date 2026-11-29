@@ -14,8 +14,8 @@ export function createBrowserPanel(React, deps) {
   const h = React.createElement;
   const { CommentStrip } = deps;
 
-  return function BrowserPanel({ parsed, conversation, browser }) {
-    const { ctx, composerBridge } = deps;
+  return function BrowserPanel({ parsed, conversation, browser, host }) {
+    const { composerBridge } = deps;
     const initialUrl = parsed.url || "";
     const [activeUrl, setActiveUrl] = React.useState(initialUrl);
     const [urlInput, setUrlInput] = React.useState(initialUrl);
@@ -106,7 +106,7 @@ export function createBrowserPanel(React, deps) {
         channelId: conversation.channelId,
         threadRootId: conversation.threadRootId,
         composerBridge,
-        host: ctx.host,
+        host,
         extraActions: canBrowse
           ? h(
               "a",

@@ -27,6 +27,7 @@ export function createCommentStrip(React) {
     const noteRef = React.useRef(null);
     const feedbackTimerRef = React.useRef(null);
     const focusTimerRef = React.useRef(null);
+    const lastOpenSignalRef = React.useRef(0);
 
     const flashFeedback = React.useCallback((msg, ms = 3000) => {
       if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
@@ -60,7 +61,12 @@ export function createCommentStrip(React) {
     }, [url]);
 
     React.useEffect(() => {
-      if (openSignal > 0) {
+      setQuoteDraft(initialQuote || "");
+    }, [initialQuote]);
+
+    React.useEffect(() => {
+      if (openSignal > lastOpenSignalRef.current) {
+        lastOpenSignalRef.current = openSignal;
         setQuoteDraft(initialQuote || "");
         setExpanded(true);
         setFeedback("");

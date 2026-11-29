@@ -1,4 +1,6 @@
 export const SETTINGS_KEY = "buzz-willem-viewer.settings.v1";
+export const MAX_EXTRA_ROOTS = 40;
+export const MAX_APPROVED_ROOTS = 200;
 
 export const DEFAULT_SETTINGS = Object.freeze({
   openWebLinksInViewer: true,
@@ -10,7 +12,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   approvedRoots: [],
 });
 
-function cleanRoots(value) {
+function cleanRoots(value, maxCount) {
   if (!Array.isArray(value)) return [];
   const out = [];
   const seen = new Set();
@@ -20,7 +22,7 @@ function cleanRoots(value) {
     if (!trimmed || trimmed.includes("\0") || seen.has(trimmed)) continue;
     seen.add(trimmed);
     out.push(trimmed);
-    if (out.length >= 40) break;
+    if (out.length >= maxCount) break;
   }
   return out;
 }
@@ -31,8 +33,8 @@ export function normalizeSettings(raw) {
     input.defaultDiffStyle === "unified" || input.defaultDiffStyle === "split"
       ? input.defaultDiffStyle
       : "auto";
-  const extraRoots = cleanRoots(input.extraRoots);
-  const approvedRoots = cleanRoots(input.approvedRoots);
+  const extraRoots = cleanRoots(input.extraRoots, MAX_EXTRA_ROOTS);
+  const approvedRoots = cleanRoots(input.approvedRoots, MAX_APPROVED_ROOTS);
   return {
     openWebLinksInViewer:
       typeof input.openWebLinksInViewer === "boolean"
@@ -94,8 +96,20 @@ export function createSettingsStore(storage = typeof localStorage !== "undefined
       return save({ ...current, ...patch });
     },
     approveRoot(root) {
-      if (!root) return current;
-      return save({ ...current, approvedRoots: [...current.approvedRoots, root] });
+      const trimmed = typeof root === "string" ? root.trim() : "";
+      if (!trimmed || trimmed.includes("\0")) {
+        return { ok: false, error: "Invalid folder path." };
+      }
+      if (current.approvedRoots.includes(trimmed)) {
+        return { ok: true, settings: current };
+      }
+      if (current.approvedRoots.length >= MAX_APPROVED_ROOTS) {
+        return {
+          ok: false,
+          error: `Approved folder limit (${MAX_APPROVED_ROOTS}) reached. Revoke unused folders under Settings → Plugins → Willem Viewer before adding another.`,
+        };
+      }
+      return { ok: true, settings: save({ ...current, approvedRoots: [...current.approvedRoots, trimmed] }) };
     },
     reset() {
       return save(DEFAULT_SETTINGS);

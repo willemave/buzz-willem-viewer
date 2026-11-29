@@ -73,8 +73,9 @@ export function apply(ctx) {
   const chatDiffStore = createChatDiffStore();
   const repoRegistry = createRepoRegistry();
 
-  // Reactive capability store so panels re-render if optional host/browser services wire after mount.
+  // Reactive capability store so panels immediately adopt replaced or retired host/browser providers.
   const runtimeStore = createRuntimeStore({
+    host: ctx.host || null,
     git: ctx.host?.spawn ? createGitRunner(ctx.host.spawn.bind(ctx.host)) : null,
     browser: {
       available: Boolean(ctx.browser?.available),
@@ -91,9 +92,14 @@ export function apply(ctx) {
   };
 
   wireOptional(["host"], (scope) => {
-    if (scope.host?.spawn) {
-      runtimeStore.update({ git: createGitRunner(scope.host.spawn.bind(scope.host)) });
-    }
+    const nextHost = scope.host || null;
+    const nextGit = nextHost?.spawn ? createGitRunner(nextHost.spawn.bind(nextHost)) : null;
+    runtimeStore.update({ host: nextHost, git: nextGit });
+    scope.effect?.(() => () => {
+      if (runtimeStore.snapshot().host === nextHost) {
+        runtimeStore.update({ host: null, git: null });
+      }
+    });
   });
 
   ctx.effect(() => {
@@ -168,6 +174,7 @@ export function apply(ctx) {
         target,
         parsed,
         conversation,
+        host: runtime.host,
         git: runtime.git,
         open: context?.open,
       });
@@ -177,11 +184,12 @@ export function apply(ctx) {
         key: target,
         parsed,
         conversation,
+        host: runtime.host,
         git: runtime.git,
         open: context?.open,
       });
     }
-    return h(BrowserPanel, { parsed, conversation, browser: runtime.browser });
+    return h(BrowserPanel, { parsed, conversation, browser: runtime.browser, host: runtime.host });
   }
 
   function ChannelViewerLauncher({ toggle, open, pressed }) {
@@ -229,13 +237,15 @@ export function apply(ctx) {
 
   // 2. Fallback browser panel (order 100 catch-all): wired via ctx.inject(["browser"]).
   wireOptional(["browser"], (scope) => {
-    // Preserve first captured View reference so React never remounts Wry.
-    const prevBrowser = runtimeStore.snapshot().browser;
-    runtimeStore.update({
-      browser: {
-        available: Boolean(scope.browser?.available),
-        View: prevBrowser.View || scope.browser?.View || null,
-      },
+    const nextBrowser = {
+      available: Boolean(scope.browser?.available),
+      View: scope.browser?.View || null,
+    };
+    runtimeStore.update({ browser: nextBrowser });
+    scope.effect?.(() => () => {
+      if (runtimeStore.snapshot().browser === nextBrowser) {
+        runtimeStore.update({ browser: { available: false, View: null } });
+      }
     });
 
     scope.panels.register({
@@ -434,8 +444,9 @@ export function apply(ctx) {
         call: async (_client, _context, args) => {
           const repo = typeof args?.repo === "string" ? args.repo.trim() : "";
           if (!repo) throw new Error("repo is required");
-          const canonical = ctx.host?.resolveDirectory
-            ? await ctx.host.resolveDirectory(repo, { create: false }).catch(() => repo)
+          const activeHost = runtimeStore.snapshot().host;
+          const canonical = activeHost?.resolveDirectory
+            ? await activeHost.resolveDirectory(repo, { create: false }).catch(() => repo)
             : repo;
           const ref = repoRegistry.refFor(canonical);
           const mode = typeof args?.mode === "string" ? args.mode : "working";

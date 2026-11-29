@@ -48,7 +48,8 @@ export async function checkRootApproval({ host, candidateDir, approvedRoots = []
 
 /**
  * Resolves candidate workspace folders once in parallel, discovers git worktrees only inside
- * already-approved folders, and optionally resolves an explicit opaque `wt_…` ref against them.
+ * already-approved folders, canonicalizes worktree dirs + upgrades candidate labels, and
+ * optionally resolves an explicit opaque `wt_…` ref against them.
  */
 export async function discoverWorkspaceRoots({
   host,
@@ -67,35 +68,44 @@ export async function discoverWorkspaceRoots({
     canonicalizeRoots(host, [...approvedRoots, ...extraRoots]),
   ]);
 
-  const candidates = [];
-  const seen = new Set();
-  const pushCandidate = (dir, label) => {
-    if (!dir || seen.has(dir)) return;
-    seen.add(dir);
-    candidates.push({ dir, label: label || baseName(dir) });
-  };
-
+  const byDir = new Map();
   const approvedFolders = [];
+
   for (const dir of canonicalFolders) {
-    pushCandidate(dir, baseName(dir));
+    if (!byDir.has(dir)) {
+      byDir.set(dir, { dir, name: baseName(dir), branch: "", label: baseName(dir), isMain: true });
+    }
     if (canonicalApproved.some((root) => isPathInsideRoot(dir, root))) {
       approvedFolders.push(dir);
     }
   }
 
-  let worktrees = [];
+  const worktrees = [];
   if (git && discoverWorktrees && approvedFolders.length > 0) {
-    worktrees = await discoverWorktrees(git, approvedFolders);
-    const canonicalWtDirs = await canonicalizeRoots(
-      host,
-      worktrees.map((wt) => wt.dir),
-    );
-    const labelByRaw = new Map(worktrees.map((wt) => [wt.dir, wt.label]));
-    for (let i = 0; i < canonicalWtDirs.length; i++) {
-      const dir = canonicalWtDirs[i];
-      pushCandidate(dir, labelByRaw.get(dir) || baseName(dir));
+    const rawWts = await discoverWorktrees(git, approvedFolders);
+    const canonicalWtDirs = host?.resolveDirectory
+      ? await Promise.all(
+          rawWts.map((wt) => host.resolveDirectory(wt.dir, { create: false }).catch(() => wt.dir)),
+        )
+      : rawWts.map((wt) => wt.dir);
+    const seenWt = new Set();
+    for (let i = 0; i < rawWts.length; i++) {
+      const dir = canonicalWtDirs[i] || rawWts[i].dir;
+      if (!dir || seenWt.has(dir)) continue;
+      seenWt.add(dir);
+      const entry = {
+        ...rawWts[i],
+        dir,
+        name: rawWts[i].name || baseName(dir),
+        label: rawWts[i].label || baseName(dir),
+      };
+      worktrees.push(entry);
+      // Upgrade existing folder entry with worktree branch label & metadata, or append if new.
+      byDir.set(dir, entry);
     }
   }
+
+  const candidates = [...byDir.values()];
 
   let matchedRefDir = "";
   if (requestedRef) {

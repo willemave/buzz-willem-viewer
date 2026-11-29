@@ -44,6 +44,7 @@ export function createCodeView(React) {
 
   return function CodeView({ lines, tokens, anchorLine, anchorEndLine, onSelectLine }) {
     const scrollRef = React.useRef(null);
+    const pendingAnchorRef = React.useRef(null);
     const [viewportHeight, setViewportHeight] = React.useState(DEFAULT_VIEWPORT_HEIGHT_PX);
     const [scrollState, setScrollState] = React.useState(() => ({
       scrollTop:
@@ -57,35 +58,62 @@ export function createCodeView(React) {
       hasScrolled: false,
     }));
 
+    const applyAnchorScroll = React.useCallback((el, line, total) => {
+      if (!el || !line || line <= 0 || total <= 0) return false;
+      if (el.clientHeight <= 0) {
+        pendingAnchorRef.current = { line, total };
+        return false;
+      }
+      const targetTop = Math.max(
+        0,
+        (Math.min(line, total) - 1) * CODE_ROW_HEIGHT_PX - Math.floor(el.clientHeight / 2),
+      );
+      el.scrollTop = targetTop;
+      pendingAnchorRef.current = null;
+      setScrollState({ scrollTop: el.scrollTop, hasScrolled: true });
+      return true;
+    }, []);
+
     React.useEffect(() => {
       const el = scrollRef.current;
       if (!el) return;
       const measure = () => {
-        if (el.clientHeight > 0) setViewportHeight(el.clientHeight);
+        if (el.clientHeight > 0) {
+          setViewportHeight(el.clientHeight);
+          if (pendingAnchorRef.current) {
+            const { line, total } = pendingAnchorRef.current;
+            applyAnchorScroll(el, line, total);
+          }
+        }
       };
       measure();
       if (typeof ResizeObserver === "undefined") return;
       const ro = new ResizeObserver(measure);
       ro.observe(el);
       return () => ro.disconnect();
-    }, []);
+    }, [applyAnchorScroll]);
 
-    // Jump directly to anchorLine without mounting off-screen rows.
+    // Jump directly to anchorLine without mounting off-screen rows (re-runs when file lines change).
     React.useEffect(() => {
       const el = scrollRef.current;
       if (!anchorLine || anchorLine <= 0 || lines.length === 0) {
+        pendingAnchorRef.current = null;
         setScrollState({ scrollTop: 0, hasScrolled: false });
         if (el) el.scrollTop = 0;
         return;
       }
-      const height = el?.clientHeight || viewportHeight || DEFAULT_VIEWPORT_HEIGHT_PX;
-      const targetTop = Math.max(
-        0,
-        (Math.min(anchorLine, lines.length) - 1) * CODE_ROW_HEIGHT_PX - Math.floor(height / 2),
-      );
-      if (el) el.scrollTop = targetTop;
-      setScrollState({ scrollTop: targetTop, hasScrolled: true });
-    }, [anchorLine, lines.length]);
+      if (!el || el.clientHeight <= 0) {
+        pendingAnchorRef.current = { line: anchorLine, total: lines.length };
+        const fallbackTop = Math.max(
+          0,
+          (Math.min(anchorLine, lines.length) - 1) * CODE_ROW_HEIGHT_PX -
+            Math.floor((viewportHeight || DEFAULT_VIEWPORT_HEIGHT_PX) / 2),
+        );
+        setScrollState({ scrollTop: fallbackTop, hasScrolled: false });
+        return;
+      }
+      applyAnchorScroll(el, anchorLine, lines.length);
+    }, [anchorLine, lines, applyAnchorScroll]);
 
     const win = computeCodeWindow({
       totalLines: lines.length,
@@ -161,6 +189,7 @@ export function createCodeView(React) {
         ref: scrollRef,
         className: "bwv-scroll bwv-scroll-flush",
         onScroll: (e) => {
+          pendingAnchorRef.current = null;
           const nextTop = e.currentTarget.scrollTop;
           setScrollState((prev) =>
             Math.abs(prev.scrollTop - nextTop) >= CODE_ROW_HEIGHT_PX

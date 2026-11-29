@@ -3,22 +3,67 @@ import { opaqueRepoId, stripUrlCredentials } from "./targets.js";
 /** Writes text to clipboard via Buzz host bridge with browser clipboard fallback. */
 export async function writeClipboard(host, text) {
   if (!text) return false;
-  if (host?.writeClipboardText) {
-    await host.writeClipboardText(text);
-    return true;
-  }
-  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(text);
-    return true;
+  try {
+    if (host?.writeClipboardText) {
+      await host.writeClipboardText(text);
+      return true;
+    }
+    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Clipboard unavailable or denied.
   }
   return false;
+}
+
+/** Shared entry-count and byte-budget LRU Map used by chat diffs and immutable patch caches. */
+export function createByteLruCache({ maxEntries = 50, maxTotalBytes = 10 * 1024 * 1024, sizeOf }) {
+  const entries = new Map();
+  let totalBytes = 0;
+
+  const measure = sizeOf || ((entry) => (typeof entry?.patch === "string" ? entry.patch.length * 2 : 0));
+
+  function evictOldest() {
+    const oldest = entries.keys().next().value;
+    if (oldest === undefined) return false;
+    totalBytes -= measure(entries.get(oldest));
+    entries.delete(oldest);
+    return true;
+  }
+
+  return {
+    get(id) {
+      if (!entries.has(id)) return undefined;
+      const entry = entries.get(id);
+      entries.delete(id);
+      entries.set(id, entry);
+      return entry;
+    },
+    put(id, entry) {
+      if (entries.has(id)) {
+        totalBytes -= measure(entries.get(id));
+        entries.delete(id);
+      }
+      entries.set(id, entry);
+      totalBytes += measure(entry);
+      while (entries.size > maxEntries || (entries.size > 1 && totalBytes > maxTotalBytes)) {
+        if (!evictOldest()) break;
+      }
+    },
+    clear() {
+      entries.clear();
+      totalBytes = 0;
+    },
+  };
 }
 
 /** Tracks mounted conversation composers strictly scoped by (scope, channelId, threadRootId). */
 export function createComposerBridge() {
   const handles = new Map();
-  // Remembers every thread key that has mounted so closing the only thread composer
-  // never redirects its comments to the parent channel composer.
+  // Never evict knownThreads during a session so closing a thread can never
+  // fall back into the parent channel composer after many other threads mount.
   const knownThreads = new Set();
   const listeners = new Set();
 
@@ -31,15 +76,7 @@ export function createComposerBridge() {
   function register(scope, channelId, threadRootId, handle) {
     const key = keyFor(scope, channelId, threadRootId);
     handles.set(key, handle);
-    if (scope && channelId && threadRootId) {
-      if (knownThreads.has(key)) knownThreads.delete(key);
-      knownThreads.add(key);
-      while (knownThreads.size > 500) {
-        const oldest = knownThreads.values().next().value;
-        if (oldest !== undefined) knownThreads.delete(oldest);
-        else break;
-      }
-    }
+    if (scope && channelId && threadRootId) knownThreads.add(key);
     notify();
     return () => {
       if (handles.get(key) === handle) {
@@ -59,9 +96,7 @@ export function createComposerBridge() {
       const exactKey = keyFor(scope, channelId, threadRootId);
       const exact = handles.get(exactKey);
       if (exact && !exact.disabled) return { handle: exact, destination: "thread" };
-      // If this thread was ever mounted as a real thread, never fall back to the channel composer.
       if (knownThreads.has(exactKey)) return undefined;
-      // Top-level links in continuous personal chats carry rootId = row.id without a thread composer.
       const prefix = `${scope}::${channelId}::`;
       for (const [key, candidate] of handles.entries()) {
         if (!candidate.disabled && key.startsWith(prefix) && key !== prefix) {
@@ -188,40 +223,7 @@ export function createRepoRegistry(storage = typeof localStorage !== "undefined"
 
 /** In-memory byte-bounded LRU store for chat-embedded diff sets opened from message accessories. */
 export function createChatDiffStore(maxEntries = 50, maxTotalBytes = 10 * 1024 * 1024) {
-  const entries = new Map();
-  let totalBytes = 0;
-
-  const entrySize = (entry) => (typeof entry?.patch === "string" ? entry.patch.length * 2 : 0);
-
-  function evictOldest() {
-    const oldest = entries.keys().next().value;
-    if (oldest === undefined) return false;
-    totalBytes -= entrySize(entries.get(oldest));
-    entries.delete(oldest);
-    return true;
-  }
-
-  function put(id, entry) {
-    if (entries.has(id)) {
-      totalBytes -= entrySize(entries.get(id));
-      entries.delete(id);
-    }
-    entries.set(id, entry);
-    totalBytes += entrySize(entry);
-    while (entries.size > maxEntries || (entries.size > 1 && totalBytes > maxTotalBytes)) {
-      if (!evictOldest()) break;
-    }
-  }
-
-  function get(id) {
-    if (!entries.has(id)) return undefined;
-    const entry = entries.get(id);
-    entries.delete(id);
-    entries.set(id, entry);
-    return entry;
-  }
-
-  return { put, get };
+  return createByteLruCache({ maxEntries, maxTotalBytes });
 }
 
 /** Formats a viewer comment (browser, diff line, or file excerpt) into a clean chat block. */

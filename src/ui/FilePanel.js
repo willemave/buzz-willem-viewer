@@ -2,7 +2,7 @@ import { writeClipboard } from "../composer-bridge.js";
 import { discoverWorktrees, getWorkspaceFolders } from "../git.js";
 import { createPdfViewer } from "../pdf-viewer.js";
 import { highlightCodeLines, useColorMode } from "../pierre.js";
-import { discoverWorkspaceRoots, readApprovedLocalFile } from "../safe-fs.js";
+import { canonicalizeRoots, discoverWorkspaceRoots, readApprovedLocalFile } from "../safe-fs.js";
 import {
   baseName,
   buildBrowserTarget,
@@ -39,7 +39,7 @@ export function createFilePanel(React, deps) {
   const { ApprovalCard, UnresolvedRefCard } = createApprovalCards(React);
   const { CommentStrip } = deps;
 
-  return function FilePanel({ parsed, conversation, git, open }) {
+  return function FilePanel({ parsed, conversation, host, git, open }) {
     const { ctx, settingsStore, composerBridge, repoRegistry } = deps;
     const settings = React.useSyncExternalStore(
       settingsStore.subscribe,
@@ -50,10 +50,16 @@ export function createFilePanel(React, deps) {
     const fileKind = parsed.fileKind || classifyPath(parsed.path);
     const isAbs = isAbsoluteLocalPath(parsed.path);
     const explicitRef = parsed.ref || "";
-    const initialRoot = (explicitRef && repoRegistry.lookup(explicitRef)) || parsed.root || "";
+
+    // Snapshot initial registry lookup once so remembering a newly matched ref doesn't re-run discovery.
+    const initialRootRef = React.useRef(null);
+    if (initialRootRef.current === null) {
+      initialRootRef.current = (explicitRef && repoRegistry.lookup(explicitRef)) || parsed.root || "";
+    }
+    const initialRoot = initialRootRef.current;
 
     const [roots, setRoots] = React.useState([]);
-    const [rootsLoaded, setRootsLoaded] = React.useState(isAbs);
+    const [rootsLoaded, setRootsLoaded] = React.useState(false);
     const [selectedRoot, setSelectedRoot] = React.useState(initialRoot);
     const userPickedRootRef = React.useRef(false);
     const [unresolvedRef, setUnresolvedRef] = React.useState(false);
@@ -71,18 +77,24 @@ export function createFilePanel(React, deps) {
       signal: 0,
     }));
 
-    // Discover candidate roots for relative paths (skip worktree waterfall for absolute paths).
+    // Discover workspace roots:
+    // - For absolute paths: canonicalize configured workspace folders once (no git worktree waterfall)
+    //   so approval prompts once for the configured workspace instead of once per subdirectory.
+    // - For relative paths: also discover worktrees inside approved folders and resolve explicit wt_ refs.
     React.useEffect(() => {
-      if (isAbs) {
-        setRootsLoaded(true);
-        return;
-      }
       let cancelled = false;
       setRootsLoaded(false);
       (async () => {
         const folders = await getWorkspaceFolders(ctx, conversation.channelId, settings.extraRoots);
+        if (isAbs) {
+          const canonical = await canonicalizeRoots(host, folders);
+          if (cancelled) return;
+          setRoots(canonical.map((dir) => ({ dir, label: baseName(dir) })));
+          setRootsLoaded(true);
+          return;
+        }
         const result = await discoverWorkspaceRoots({
-          host: ctx.host,
+          host,
           git,
           folders,
           approvedRoots: settings.approvedRoots,
@@ -121,6 +133,7 @@ export function createFilePanel(React, deps) {
       conversation.channelId,
       explicitRef,
       initialRoot,
+      host,
       git,
       settings.approvedRoots,
       settings.extraRoots,
@@ -151,7 +164,7 @@ export function createFilePanel(React, deps) {
       setBytes(null);
 
       readApprovedLocalFile({
-        host: ctx.host,
+        host,
         git,
         rawPath: parsed.path,
         activeRoot: selectedRoot,
@@ -187,6 +200,7 @@ export function createFilePanel(React, deps) {
       selectedRoot,
       roots,
       rootsLoaded,
+      host,
       git,
       settings.approvedRoots,
       settings.extraRoots,
@@ -394,7 +408,7 @@ export function createFilePanel(React, deps) {
               {
                 type: "button",
                 className: "bwv-btn",
-                onClick: () => void writeClipboard(ctx.host, resolvedPath || parsed.path),
+                onClick: () => void writeClipboard(host, resolvedPath || parsed.path),
               },
               "Copy path",
             ),
@@ -458,7 +472,7 @@ export function createFilePanel(React, deps) {
           {
             type: "button",
             className: "bwv-btn",
-            onClick: () => void writeClipboard(ctx.host, resolvedPath || parsed.path),
+            onClick: () => void writeClipboard(host, resolvedPath || parsed.path),
           },
           "Copy path",
         ),
@@ -476,7 +490,7 @@ export function createFilePanel(React, deps) {
         channelId: conversation.channelId,
         threadRootId: conversation.threadRootId,
         composerBridge,
-        host: ctx.host,
+        host,
       }),
     );
   };

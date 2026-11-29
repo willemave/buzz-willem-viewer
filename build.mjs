@@ -81,7 +81,7 @@ const trimShikiPlugin = {
     );
     build.onLoad({ filter: /^virtual:unused-highlighter$/, namespace: "viewer-virtual" }, () => ({
       contents:
-        "export const LiveTokenizer = undefined; export const codeToTokens = undefined; export const isSupportedLanguage = undefined; export function createHighlightsBackend() { throw new Error('highlights backend disabled'); }",
+        "export const LiveTokenizer = undefined; export const codeToTokens = undefined; export const isSupportedLanguage = undefined; export class HighlightsHighlighter { constructor() { throw new Error('highlights backend disabled'); } }",
     }));
   },
 };

@@ -33,10 +33,11 @@ import {
 } from "../src/git.js";
 import { discoverWorkspaceRoots, readApprovedLocalFile } from "../src/safe-fs.js";
 import { createComposerBridge, createRepoRegistry, formatCommentBlock } from "../src/composer-bridge.js";
-import { createSettingsStore } from "../src/settings.js";
+import { createSettingsStore, MAX_APPROVED_ROOTS } from "../src/settings.js";
 import { highlightCodeLines, resolveSupportedLang } from "../src/pierre.js";
 import { cleanupPdfWorker, createPdfPageTextController, loadPdfJs } from "../src/pdf-viewer.js";
 import { computeCodeWindow } from "../src/ui/CodeView.js";
+import { isImmutableComparison, resolveWorktreeSelector } from "../src/ui/DiffPanel.js";
 
 function createHostSpawn() {
   return async function hostSpawn(program, options = {}) {
@@ -442,8 +443,17 @@ test("composer-bridge: strictly enforces session scope and thread isolation, str
   assert.equal(exact.destination, "thread");
   assert.equal(calls[0][0], "thread-1");
 
-  // Closing the ONLY thread composer MUST NOT fall back into the channel composer.
+  // Closing the ONLY thread composer MUST NOT fall back into the channel composer,
+  // even after 505 additional threads mount and close in the same session.
   offThread1();
+  for (let i = 0; i < 505; i++) {
+    const offOther = bridge.register("scope-a", "chan-1", `other-thread-${i}`, {
+      disabled: false,
+      insertText: () => true,
+      focus: () => {},
+    });
+    offOther();
+  }
   const closedOnlyThread = await bridge.deliver({
     scope: "scope-a",
     channelId: "chan-1",
@@ -713,10 +723,39 @@ test("safe-fs: unresolved explicit wt_ ref does not silently fall back to anothe
   assert.equal(registry.lookup(knownRef), repoB);
 });
 
-test("pdfjs-dist: lazy-loads and parses a real PDF completely offline via globalThis.pdfjsWorker", async () => {
+test("diff-panel: caches only immutable commit ranges and resolves ?repo=branch selectors", () => {
+  const shaA = "a".repeat(40);
+  const shaB = "b".repeat(40);
+  assert.equal(isImmutableComparison({ dir: "/repo", refArgs: [`${shaA}...${shaB}`] }), true);
+  assert.equal(isImmutableComparison({ dir: "/repo", refArgs: [`${shaA}..${shaB}`] }), true);
+  assert.equal(isImmutableComparison({ dir: "/repo", refArgs: [shaA] }), false);
+  assert.equal(isImmutableComparison({ dir: "/repo", refArgs: ["--cached"] }), false);
+  assert.equal(isImmutableComparison({ dir: "/repo", refArgs: [] }), false);
+
+  const wts = [
+    { dir: "/repos/app", name: "app", branch: "main", label: "app (main)" },
+    { dir: "/repos/app-topic", name: "app-topic", branch: "topic", label: "app-topic (topic)" },
+  ];
+  assert.equal(resolveWorktreeSelector("topic", wts), "/repos/app-topic");
+  assert.equal(resolveWorktreeSelector("app", wts), "/repos/app");
+  assert.equal(resolveWorktreeSelector("/repos/app-topic", wts), "/repos/app-topic");
+  assert.equal(resolveWorktreeSelector("missing", wts), "");
+
+  // Approval store surfaces a visible error instead of silently discarding past MAX_APPROVED_ROOTS.
+  const store = createSettingsStore(undefined);
+  for (let i = 0; i < MAX_APPROVED_ROOTS; i++) {
+    assert.equal(store.approveRoot(`/tmp/root-${i}`).ok, true);
+  }
+  const overflow = store.approveRoot("/tmp/root-overflow");
+  assert.equal(overflow.ok, false);
+  assert.match(overflow.error, /Approved folder limit/);
+});
+
+test("pdfjs-dist: lazy-loads, parses offline, and restores globalThis.pdfjsWorker on unload", async () => {
   if (typeof globalThis.DOMMatrix === "undefined") {
     globalThis.DOMMatrix = class DOMMatrix {};
   }
+  assert.equal(Object.prototype.hasOwnProperty.call(globalThis, "pdfjsWorker"), false);
   const pdfjs = await loadPdfJs();
   const minimalPdf = Buffer.from(
     "%PDF-1.4\n1 0 obj<< /Type /Catalog /Pages 2 0 R >>endobj\n2 0 obj<< /Type /Pages /Kids [3 0 R] /Count 1 >>endobj\n3 0 obj<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>endobj\nxref\n0 4\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \ntrailer<< /Size 4 /Root 1 0 R >>\nstartxref\n190\n%%EOF\n",
@@ -734,4 +773,5 @@ test("pdfjs-dist: lazy-loads and parses a real PDF completely offline via global
     await doc.destroy();
     cleanupPdfWorker();
   }
+  assert.equal(Object.prototype.hasOwnProperty.call(globalThis, "pdfjsWorker"), false);
 });
