@@ -79,6 +79,35 @@ export function createGitRunner(spawn) {
   };
 }
 
+const MAX_SEARCH_REPOS = 24;
+
+/**
+ * Finds a repository-relative path, such as a bare `CommentStrip.js` from chat,
+ * in the given repositories. Returns the first repository (in order) holding a
+ * tracked or untracked file whose path is, or ends with, `relPath`.
+ */
+export async function findFileInRepos(git, dirs, relPath) {
+  const wanted = String(relPath || "").replace(/^\.\//, "");
+  if (!git || !wanted || /[*?[\]\\]/.test(wanted) || wanted.startsWith("../")) return null;
+  const candidates = [...new Set(dirs.filter(Boolean))].slice(0, MAX_SEARCH_REPOS);
+  const results = await Promise.all(
+    candidates.map((dir) =>
+      git(["-C", dir, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", `:(glob)**/${wanted}`], {
+        limit: 256 * 1024,
+        timeoutMs: 4000,
+      })
+        .then((out) => out.split("\0").filter(Boolean))
+        .catch(() => []),
+    ),
+  );
+  for (let index = 0; index < candidates.length; index++) {
+    // Prefer the shortest match: `CommentStrip.js` over `vendor/x/CommentStrip.js`.
+    const [path] = results[index].sort((a, b) => a.length - b.length);
+    if (path) return { dir: candidates[index], path };
+  }
+  return null;
+}
+
 /** Converts `~/foo` to `foo` relative to `~` for `git -C`. */
 export function gitDirArg(folder) {
   const m = /^~(?:[\\/](.*))?$/.exec(String(folder || "").trim());

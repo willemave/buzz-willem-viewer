@@ -100,6 +100,12 @@ export function createSettingsStore(storage = typeof localStorage !== "undefined
     update(patch) {
       return save({ ...current, ...patch });
     },
+    /** Approves a folder the person opened a link into; false when it can't be added. */
+    autoApprove(root) {
+      const trimmed = typeof root === "string" ? root.trim() : "";
+      if (!trimmed || current.approvedRoots.includes(trimmed)) return false;
+      return this.approveRoot(trimmed).ok === true;
+    },
     approveRoot(root) {
       const trimmed = typeof root === "string" ? root.trim() : "";
       if (!trimmed || trimmed.includes("\0")) {

@@ -185,11 +185,13 @@ test("targets: resolves inline backtick targets without false positives on MIME 
     buildBrowserTarget("https://diffs.com/"),
   );
 
-  // Reject hashes, MIME types, owner/repo, branch names, slash commands, routes, regexes, media embeds, and multiline text.
+  // Reject hashes, MIME types, prefixed branch names (feat/…), slash commands, routes, regexes, media embeds, and multiline text.
   assert.equal(resolveBacktickTarget("ad9980c"), null);
   assert.equal(resolveBacktickTarget("application/json"), null);
-  assert.equal(resolveBacktickTarget("willemave/buzz-willem-viewer"), null);
-  assert.equal(resolveBacktickTarget("art/inline-and-json-viewer"), null);
+  // owner/repo opens GitHub; branch prefixes and folders stay plain code.
+  assert.equal(resolveBacktickTarget("willemave/buzz-willem-viewer")?.target, buildBrowserTarget("https://github.com/willemave/buzz-willem-viewer"));
+  assert.equal(resolveBacktickTarget("feat/foo"), null);
+  assert.equal(resolveBacktickTarget("src/ui"), null);
   assert.equal(resolveBacktickTarget("/help"), null);
   assert.equal(resolveBacktickTarget("/api/v1/users"), null);
   assert.equal(resolveBacktickTarget("/^[a-z]+$/i"), null);

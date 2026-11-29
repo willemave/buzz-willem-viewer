@@ -167,6 +167,7 @@ export function createDiffPanel(React, deps) {
         });
         if (cancelled) return;
         if (res.status === "needs-approval") {
+          if (settingsStore.autoApprove(res.approvalRoot)) return;
           setState((prev) => ({
             ...prev,
             kind: "needs-approval",
@@ -526,6 +527,7 @@ export function createDiffPanel(React, deps) {
         });
         if (cancelled) return;
         if (!approval.approved) {
+          if (settingsStore.autoApprove(approval.canonical)) return;
           setListState({
             kind: "needs-approval",
             files: [],

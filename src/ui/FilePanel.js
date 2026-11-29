@@ -1,5 +1,5 @@
 import { formatCommentBlock, openInSystemApp, writeClipboard } from "../composer-bridge.js";
-import { discoverWorktrees, getWorkspaceFolders } from "../git.js";
+import { discoverWorktrees, findFileInRepos, getWorkspaceFolders } from "../git.js";
 import { createPdfViewer } from "../pdf-viewer.js";
 import { highlightCodeLines, useColorMode } from "../pierre.js";
 import { canonicalizeRoots, discoverWorkspaceRoots, readApprovedLocalFile } from "../safe-fs.js";
@@ -280,18 +280,36 @@ export function createFilePanel(React, deps) {
       setPendingApproval(null);
       setBytes(null);
 
-      readApprovedLocalFile({
-        host,
-        git,
-        rawPath: parsed.path,
-        activeRoot: selectedRoot,
-        roots,
-        approvedRoots: settings.approvedRoots,
-        extraRoots: settings.extraRoots,
-      })
+      const read = (rawPath, activeRoot, readRoots) =>
+        readApprovedLocalFile({
+          host,
+          git,
+          rawPath,
+          activeRoot,
+          roots: readRoots,
+          approvedRoots: settings.approvedRoots,
+          extraRoots: settings.extraRoots,
+        });
+      read(parsed.path, selectedRoot, roots)
+        .catch(async (err) => {
+          // A relative path from chat, such as a bare `CommentStrip.js`, may live in
+          // another repository the viewer knows; search them before giving up.
+          if (isAbs) throw err;
+          const found = await findFileInRepos(git, [
+            selectedRoot,
+            ...roots.map((r) => r.dir),
+            ...repoRegistry.dirs(),
+            ...settings.extraRoots,
+            ...settings.approvedRoots,
+          ], parsed.path);
+          if (!found || cancelled) throw err;
+          return read(found.path, found.dir, [{ dir: found.dir }]);
+        })
         .then((res) => {
           if (cancelled) return;
           if (res.status === "needs-approval") {
+            // Opening a link approves its folder; the settings change reloads the file.
+            if (settingsStore.autoApprove(res.approvalRoot)) return;
             setPendingApproval({ root: res.approvalRoot, path: res.path });
             setLoading(false);
             return;

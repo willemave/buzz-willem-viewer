@@ -701,6 +701,29 @@ const OS_ABS_PATH_PREFIX_RE = /^\/(?:Users|home|tmp|var|opt|etc|Volumes|private)
  * Resolves the text inside an inline `code` span into a clickable viewer target
  * (web URL, viewer:// link, or local/relative file path). Returns null for ordinary code tokens.
  */
+// `owner/repo` in backticks links to GitHub, except where the first segment is a
+// common folder, branch prefix or MIME type, which read as paths or branch names.
+const GITHUB_REPO_RE = /^([A-Za-z0-9][A-Za-z0-9-]{0,38})\/([A-Za-z0-9._-]{1,100})$/;
+const NOT_GITHUB_OWNERS = new Set([
+  "src", "lib", "libs", "test", "tests", "spec", "docs", "doc", "app", "apps", "packages", "pkg", "cmd",
+  "bin", "dist", "build", "out", "scripts", "public", "static", "assets", "config", "configs", "components",
+  "ui", "api", "internal", "examples", "example", "vendor", "tmp", "temp", "data", "fixtures", "node_modules",
+  "origin", "upstream", "refs", "heads", "feat", "feature", "features", "fix", "bugfix", "hotfix", "release",
+  "chore", "wip", "main", "master", "dev", "application", "text", "image", "audio", "video", "font",
+  "multipart", "model", "message", "and", "or",
+]);
+
+/** The GitHub URL for a backticked `owner/repo`, or null. */
+export function githubRepoUrl(candidate) {
+  const match = GITHUB_REPO_RE.exec(candidate);
+  if (!match) return null;
+  const [, owner, repo] = match;
+  if (NOT_GITHUB_OWNERS.has(owner.toLowerCase()) || repo === "." || repo === "..") return null;
+  // A repo segment with a known file extension reads as a path (`docs/README.md`).
+  if (classifyPath(repo) !== "unknown") return null;
+  return `https://github.com/${owner}/${repo.replace(/\.git$/, "")}`;
+}
+
 export function resolveBacktickTarget(rawText, { allowLocal = true } = {}) {
   if (typeof rawText !== "string") return null;
   if (rawText.includes("\n") || rawText.includes("\r")) return null;
@@ -730,8 +753,10 @@ export function resolveBacktickTarget(rawText, { allowLocal = true } = {}) {
       !/^(?:~\/|\.\/|\.\.\/|file:\/\/|viewer:\/\/)/i.test(candidate)
     ) {
       // Require a known file extension or explicit prefix for bare relative backticks
-      // so MIME types (`application/json`), branch names (`feat/foo`), and `owner/repo` stay plain code.
-      return null;
+      // so MIME types (`application/json`) and branch names (`feat/foo`) stay plain code;
+      // `owner/repo` opens its GitHub page.
+      const github = githubRepoUrl(candidate);
+      return github ? { kind: "browser", target: buildBrowserTarget(github), title: github } : null;
     }
   }
   return {

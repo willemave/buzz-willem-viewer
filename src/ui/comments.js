@@ -343,6 +343,7 @@ export function createCommentKit(React) {
       const box = surface.getBoundingClientRect();
       setPill({
         anchor,
+        range: range.cloneRange(),
         top: last.top - box.top + last.height / 2 - 13,
         left: Math.min(last.right - box.left + PILL_GAP_PX, box.width - 120),
       });
@@ -353,8 +354,21 @@ export function createCommentKit(React) {
       const el = scroller();
       if (!el || !pill) return undefined;
       let frame = 0;
+      // Reposition from the saved range only; the anchor text was read at selection time.
+      const reposition = () => {
+        frame = 0;
+        const rects = pill.range.getClientRects();
+        const last = rects[rects.length - 1];
+        const box = surfaceRef.current?.getBoundingClientRect();
+        if (!last || !box) return setPill(null);
+        setPill((current) =>
+          current === pill
+            ? { ...pill, top: last.top - box.top + last.height / 2 - 13, left: Math.min(last.right - box.left + PILL_GAP_PX, box.width - 120) }
+            : current,
+        );
+      };
       const follow = () => {
-        if (!frame) frame = requestAnimationFrame(() => { frame = 0; readSelection(); });
+        if (!frame) frame = requestAnimationFrame(reposition);
       };
       el.addEventListener("scroll", follow, { passive: true });
       return () => {

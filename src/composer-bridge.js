@@ -265,6 +265,10 @@ export function createRepoRegistry(storage = typeof localStorage !== "undefined"
     lookup(id) {
       return id ? map.get(id) : undefined;
     },
+    /** Every repository folder the viewer has opened, newest first. */
+    dirs() {
+      return [...new Set(map.values())].reverse();
+    },
   };
 }
 
