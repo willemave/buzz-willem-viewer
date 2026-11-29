@@ -1,13 +1,7 @@
-import { assertRegularFile } from "./safe-fs.js";
-import {
-  baseName,
-  dirName,
-  isPathInsideRoot,
-  normalizePosixPath,
-  rememberLocalBranch,
-  resolveInsideRoot,
-} from "./targets.js";
+import { assertRegularFile, resolveSafeFilePath } from "./safe-fs.js";
+import { baseName, isPathInsideRoot, normalizePosixPath, rememberLocalBranch } from "./targets.js";
 
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: false });
 export const MAX_PATCH_BYTES = 1_000_000;
 export const MAX_FULL_PATCH_BYTES = 16 * 1024 * 1024;
 export const TRUNCATED_PREVIEW_BYTES = 64 * 1024;
@@ -32,12 +26,21 @@ const STATUS_MAP = {
   U: "modified",
 };
 
-/** Safe git runner wrapping ctx.host.spawn("git", ...) with output & timeout caps. */
+/** Safe git runner wrapping ctx.host.spawn("git", ...) with output, timeout, and AbortSignal caps. */
 export function createGitRunner(spawn) {
   return async function git(
     args,
-    { limit = 2 * 1024 * 1024, timeoutMs = DEFAULT_TIMEOUT_MS, acceptExitCodes = [0], allowTruncate = false } = {},
+    {
+      limit = 2 * 1024 * 1024,
+      timeoutMs = DEFAULT_TIMEOUT_MS,
+      acceptExitCodes = [0],
+      allowTruncate = false,
+      signal,
+    } = {},
   ) {
+    if (signal?.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
     const out = [];
     const err = [];
     let size = 0;
@@ -49,30 +52,40 @@ export function createGitRunner(spawn) {
       if (childRef) childRef.kill().catch(() => {});
     };
 
-    const child = await spawn("git", {
-      args: [...SAFE_GIT_FLAGS, ...args],
-      cwd: "~",
-      env: {
-        GIT_OPTIONAL_LOCKS: "0",
-        GIT_TERMINAL_PROMPT: "0",
-        LC_ALL: "C",
-      },
-      onStdout(data) {
-        if (stopped) return;
-        const remaining = limit - size;
-        if (data.length > remaining) {
-          if (allowTruncate && remaining > 0) out.push(data.slice(0, remaining));
-          size = limit + 1;
-          stop("big");
-        } else {
-          size += data.length;
-          out.push(data);
-        }
-      },
-      onStderr(data) {
-        if (err.length < 32) err.push(data);
-      },
-    });
+    const onAbort = () => stop("abort");
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+
+    let child;
+    try {
+      child = await spawn("git", {
+        args: [...SAFE_GIT_FLAGS, ...args],
+        cwd: "~",
+        env: {
+          GIT_OPTIONAL_LOCKS: "0",
+          GIT_TERMINAL_PROMPT: "0",
+          LC_ALL: "C",
+        },
+        onStdout(data) {
+          if (stopped) return;
+          const remaining = limit - size;
+          if (data.length > remaining) {
+            if (allowTruncate && remaining > 0) out.push(data.slice(0, remaining));
+            size = limit + 1;
+            stop("big");
+          } else {
+            size += data.length;
+            out.push(data);
+          }
+        },
+        onStderr(data) {
+          if (err.length < 32) err.push(data);
+        },
+      });
+    } catch (spawnErr) {
+      signal?.removeEventListener?.("abort", onAbort);
+      if (stopped === "abort") throw new DOMException("Aborted", "AbortError");
+      throw spawnErr;
+    }
     childRef = child;
     if (stopped) child.kill().catch(() => {});
 
@@ -83,8 +96,10 @@ export function createGitRunner(spawn) {
       code = await child.exited;
     } finally {
       clearTimeout(timer);
+      signal?.removeEventListener?.("abort", onAbort);
     }
 
+    if (stopped === "abort") throw new DOMException("Aborted", "AbortError");
     if (stopped === "big") {
       if (allowTruncate) return { stdout: out.join(""), truncated: true };
       throw new Error("Output exceeded viewer size limit.");
@@ -97,6 +112,20 @@ export function createGitRunner(spawn) {
     const stdout = out.join("");
     return allowTruncate ? { stdout, truncated: false } : stdout;
   };
+}
+
+/** Runs an async mapper across items with bounded concurrency while preserving output order. */
+async function mapBounded(items, concurrency, fn) {
+  const results = new Array(items.length);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor++;
+      results[idx] = await fn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+  return results;
 }
 
 const MAX_SEARCH_REPOS = 24;
@@ -112,15 +141,13 @@ export async function findFileInRepos(git, dirs, relPath, { maxRepos = MAX_SEARC
     return null;
   }
   const candidates = [...new Set(dirs.filter(Boolean))].slice(0, maxRepos);
-  const results = await Promise.all(
-    candidates.map((dir) =>
-      git(["-C", gitDirArg(dir), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", `:(glob)**/${wanted}`], {
-        limit: 256 * 1024,
-        timeoutMs: 4000,
-      })
-        .then((out) => out.split("\0").filter(Boolean))
-        .catch(() => []),
-    ),
+  const results = await mapBounded(candidates, 6, (dir) =>
+    git(["-C", gitDirArg(dir), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", `:(glob)**/${wanted}`], {
+      limit: 256 * 1024,
+      timeoutMs: 4000,
+    })
+      .then((out) => out.split("\0").filter(Boolean))
+      .catch(() => []),
   );
   for (let index = 0; index < candidates.length; index++) {
     // Prefer the shortest match: `CommentStrip.js` over `vendor/x/CommentStrip.js`.
@@ -228,16 +255,13 @@ export function parseWorktreePorcelainZ(output) {
   return list;
 }
 
-/** Discovers all git worktrees reachable from the given workspace folders. */
+/** Discovers all git worktrees reachable from the given workspace folders (bounded parallel). */
 export async function discoverWorktrees(git, folders) {
-  const seenDirs = new Set();
-  const worktrees = [];
-
-  for (const folder of folders) {
-    if (!folder) continue;
+  const cleanFolders = [...new Set((folders || []).filter(Boolean))];
+  const batches = await mapBounded(cleanFolders, 4, async (folder) => {
     try {
       const top = (await git(["-C", gitDirArg(folder), "rev-parse", "--show-toplevel"])).trim();
-      if (!top) continue;
+      if (!top) return [];
       let entries = [];
       try {
         const raw = await git(["-C", top, "worktree", "list", "--porcelain", "-z"]);
@@ -258,14 +282,20 @@ export async function discoverWorktrees(git, folders) {
         ];
       }
       const repoName = baseName(entries[0]?.dir || top);
-      for (const entry of entries) {
-        if (entry.branch) rememberLocalBranch(entry.branch);
-        if (seenDirs.has(entry.dir)) continue;
-        seenDirs.add(entry.dir);
-        worktrees.push({ ...entry, repoName });
-      }
+      return entries.map((entry) => ({ ...entry, repoName }));
     } catch {
-      // Folder is not a git repo or is unreadable; skip cleanly.
+      return [];
+    }
+  });
+
+  const seenDirs = new Set();
+  const worktrees = [];
+  for (const entries of batches) {
+    for (const entry of entries) {
+      if (entry.branch) rememberLocalBranch(entry.branch);
+      if (seenDirs.has(entry.dir)) continue;
+      seenDirs.add(entry.dir);
+      worktrees.push(entry);
     }
   }
   return worktrees;
@@ -403,31 +433,30 @@ export async function listDiffFiles(git, dir, options = {}) {
   const pathspec =
     filterFiles.length > 0 ? ["--", ...filterFiles.map((f) => `:(top,literal)${f}`)] : [];
 
-  const raw = await git([...at, ...baseArgs, "--raw", "--numstat", ...pathspec], {
-    limit: MAX_LIST_BYTES * 2,
-  });
+  const [raw, untrackedRaw] = await Promise.all([
+    git([...at, ...baseArgs, "--raw", "--numstat", ...pathspec], {
+      limit: MAX_LIST_BYTES * 2,
+    }),
+    spec.includeUntracked
+      ? git([...at, "ls-files", "--others", "--exclude-standard", "-z", ...pathspec], {
+          limit: MAX_LIST_BYTES,
+        }).catch(() => "")
+      : Promise.resolve(""),
+  ]);
   const files = parseGitChangedFiles(raw);
 
-  if (spec.includeUntracked) {
-    try {
-      const untrackedRaw = await git(
-        [...at, "ls-files", "--others", "--exclude-standard", "-z", ...pathspec],
-        { limit: MAX_LIST_BYTES },
-      );
-      const existing = new Set(files.map((f) => f.path));
-      for (const path of untrackedRaw.split("\0").filter(Boolean)) {
-        if (existing.has(path)) continue;
-        files.push({
-          path,
-          status: "added",
-          additions: 0,
-          deletions: 0,
-          binary: false,
-          untracked: true,
-        });
-      }
-    } catch {
-      // Untracked scan failed; return tracked diff files cleanly.
+  if (untrackedRaw) {
+    const existing = new Set(files.map((f) => f.path));
+    for (const path of untrackedRaw.split("\0").filter(Boolean)) {
+      if (existing.has(path)) continue;
+      files.push({
+        path,
+        status: "added",
+        additions: 0,
+        deletions: 0,
+        binary: false,
+        untracked: true,
+      });
     }
   }
 
@@ -441,7 +470,7 @@ export function buildUntrackedPatch(filePath, bytes, maxBytes = MAX_PATCH_BYTES)
   for (let i = 0; i < sampleLen; i++) {
     if (bytes[i] === 0) return null;
   }
-  const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+  const text = UTF8_DECODER.decode(bytes);
   if (text.length > maxBytes) {
     return { truncated: true, text: text.slice(0, TRUNCATED_PREVIEW_BYTES) };
   }
@@ -461,25 +490,16 @@ export function buildUntrackedPatch(filePath, bytes, maxBytes = MAX_PATCH_BYTES)
 }
 
 /** Loads a single file's unified patch for the given worktree & comparison mode. */
-export async function loadFilePatch(git, host, { dir, refArgs }, file, { full = false } = {}) {
+export async function loadFilePatch(git, host, { dir, refArgs }, file, { full = false, signal } = {}) {
   if (file.binary) return { binary: true, truncated: false, patch: "" };
   const limitBytes = full ? MAX_FULL_PATCH_BYTES : MAX_PATCH_BYTES;
 
   if (file.untracked) {
     if (host?.readFile) {
-      const canonicalRoot = host.resolveDirectory
-        ? await host.resolveDirectory(dir, { create: false })
-        : dir;
-      const safeJoined = resolveInsideRoot(canonicalRoot, file.path);
-      if (!safeJoined) throw new Error(`Blocked untracked path outside repository: ${file.path}`);
-      const canonicalParent = host.resolveDirectory
-        ? await host.resolveDirectory(dirName(safeJoined), { create: false })
-        : dirName(safeJoined);
-      if (!isPathInsideRoot(canonicalParent, canonicalRoot)) {
-        throw new Error(`Blocked symlink directory in untracked path: ${file.path}`);
-      }
-      const finalPath = `${canonicalParent}/${baseName(safeJoined)}`;
+      const { canonicalParent, finalPath } = await resolveSafeFilePath(host, dir, file.path);
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
       await assertRegularFile(git, finalPath);
+      if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
       const bytes = await host.readFile(finalPath, { cwd: canonicalParent });
       const built = buildUntrackedPatch(file.path, bytes, limitBytes);
       if (!built) return { binary: true, truncated: false, patch: "" };
@@ -510,6 +530,7 @@ export async function loadFilePatch(git, host, { dir, refArgs }, file, { full = 
   const result = await git([...at, ...flags, ...refArgs, "--", ...paths], {
     limit: limitBytes,
     allowTruncate: true,
+    signal,
   });
   if (result.truncated) {
     return {

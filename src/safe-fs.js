@@ -7,6 +7,72 @@ import {
   resolveInsideRoot,
 } from "./targets.js";
 
+const MAX_DIR_CACHE_ENTRIES = 512;
+const dirCacheByHost = new WeakMap();
+
+function joinChild(parent, leaf) {
+  return parent === "/" ? `/${leaf}` : `${parent}/${leaf}`;
+}
+
+const DIR_CACHE_TTL_MS = 10_000;
+
+async function resolveDirDirect(host, rawDir) {
+  const key = String(rawDir || "").trim();
+  if (!key) return "";
+  if (!host?.resolveDirectory) return key;
+  const resolved = await host.resolveDirectory(key, { create: false });
+  return resolved || "";
+}
+
+/** Caches host.resolveDirectory lookups briefly per host instance for root/worktree discovery. */
+export async function resolveDirCached(host, rawDir, { allowMissing = false } = {}) {
+  const key = String(rawDir || "").trim();
+  if (!key) return "";
+  if (!host?.resolveDirectory) return key;
+
+  let cache = dirCacheByHost.get(host);
+  if (!cache) {
+    cache = new Map();
+    dirCacheByHost.set(host, cache);
+  }
+  const hit = cache.get(key);
+  if (hit && Date.now() - hit.at < DIR_CACHE_TTL_MS) return hit.value;
+
+  try {
+    const resolved = await host.resolveDirectory(key, { create: false });
+    if (resolved) {
+      cache.set(key, { value: resolved, at: Date.now() });
+      if (cache.size > MAX_DIR_CACHE_ENTRIES) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+      }
+      return resolved;
+    }
+    return "";
+  } catch (err) {
+    if (allowMissing) return "";
+    throw err;
+  }
+}
+
+/** Resolves a relative file path inside `rootDir` and rejects path-traversal and parent-symlink escapes. */
+export async function resolveSafeFilePath(host, rootDir, relPath) {
+  const canonicalRoot = await resolveDirDirect(host, rootDir);
+  const safeJoined = resolveInsideRoot(canonicalRoot, relPath);
+  if (!safeJoined) {
+    throw new Error(`Blocked path outside workspace root: ${relPath}`);
+  }
+  const canonicalParent = await resolveDirDirect(host, dirName(safeJoined));
+  if (!canonicalParent || !isPathInsideRoot(canonicalParent, canonicalRoot)) {
+    throw new Error(`Blocked symlink directory outside approved root: ${relPath}`);
+  }
+  return {
+    canonicalRoot,
+    canonicalParent,
+    finalPath: joinChild(canonicalParent, baseName(safeJoined)),
+  };
+}
+
 /** Canonicalizes a list of root paths in parallel while preserving deduplicated order. */
 export async function canonicalizeRoots(host, roots) {
   const uniqueRaw = [];
@@ -19,11 +85,9 @@ export async function canonicalizeRoots(host, roots) {
   }
   if (uniqueRaw.length === 0) return [];
 
-  const resolvedList = host?.resolveDirectory
-    ? await Promise.all(
-        uniqueRaw.map((item) => host.resolveDirectory(item, { create: false }).catch(() => "")),
-      )
-    : uniqueRaw;
+  const resolvedList = await Promise.all(
+    uniqueRaw.map((item) => resolveDirCached(host, item, { allowMissing: true })),
+  );
 
   const out = [];
   const seen = new Set();
@@ -39,7 +103,7 @@ export async function canonicalizeRoots(host, roots) {
 export async function checkRootApproval({ host, candidateDir, approvedRoots = [], extraRoots = [] }) {
   if (!candidateDir) return { approved: false, canonical: "" };
   const [canonical, approved] = await Promise.all([
-    host?.resolveDirectory ? host.resolveDirectory(candidateDir, { create: false }) : candidateDir,
+    resolveDirCached(host, candidateDir),
     canonicalizeRoots(host, [...approvedRoots, ...extraRoots]),
   ]);
   const ok = approved.some((root) => isPathInsideRoot(canonical, root));
@@ -83,11 +147,9 @@ export async function discoverWorkspaceRoots({
   const worktrees = [];
   if (git && discoverWorktrees && approvedFolders.length > 0) {
     const rawWts = await discoverWorktrees(git, approvedFolders);
-    const canonicalWtDirs = host?.resolveDirectory
-      ? await Promise.all(
-          rawWts.map((wt) => host.resolveDirectory(wt.dir, { create: false }).catch(() => wt.dir)),
-        )
-      : rawWts.map((wt) => wt.dir);
+    const canonicalWtDirs = await Promise.all(
+      rawWts.map((wt) => resolveDirCached(host, wt.dir, { allowMissing: true }).then((d) => d || wt.dir)),
+    );
     const seenWt = new Set();
     for (let i = 0; i < rawWts.length; i++) {
       const dir = canonicalWtDirs[i] || rawWts[i].dir;
@@ -167,7 +229,7 @@ export async function assertRegularFile(git, finalPath, { rejectExecutable = fal
 
 /**
  * Single canonical local file reader shared by FilePanel, DiffPanel (.diff/.patch), and untracked diffs.
- * Enforces: root containment -> explicit folder approval -> non-symlink regular-file check -> host.readFile.
+ * Enforces: root containment -> folder approval -> non-symlink regular-file check -> host.readFile.
  */
 export async function readApprovedLocalFile({
   host,
@@ -193,26 +255,13 @@ export async function readApprovedLocalFile({
         "No workspace folder configured for this chat. Add a repository folder to the channel Canvas or under Settings → Plugins → Willem Viewer.",
       );
     }
-    const canonicalRoot = host.resolveDirectory
-      ? await host.resolveDirectory(baseRoot, { create: false })
-      : baseRoot;
-    const safeJoined = resolveInsideRoot(canonicalRoot, rawPath);
-    if (!safeJoined) {
-      throw new Error(`Blocked path outside workspace root: ${rawPath}`);
-    }
-    canonicalParent = host.resolveDirectory
-      ? await host.resolveDirectory(dirName(safeJoined), { create: false })
-      : dirName(safeJoined);
-    if (!isPathInsideRoot(canonicalParent, canonicalRoot)) {
-      throw new Error(`Blocked symlink directory outside approved root: ${rawPath}`);
-    }
-    finalPath = `${canonicalParent}/${baseName(safeJoined)}`;
-    approvalRoot = canonicalRoot;
+    const resolved = await resolveSafeFilePath(host, baseRoot, rawPath);
+    canonicalParent = resolved.canonicalParent;
+    finalPath = resolved.finalPath;
+    approvalRoot = resolved.canonicalRoot;
   } else {
-    canonicalParent = host.resolveDirectory
-      ? await host.resolveDirectory(dirName(rawPath), { create: false })
-      : dirName(rawPath);
-    finalPath = `${canonicalParent}/${baseName(rawPath)}`;
+    canonicalParent = await resolveDirDirect(host, dirName(rawPath));
+    finalPath = joinChild(canonicalParent, baseName(rawPath));
     const matchingRoot = roots.find((r) => isPathInsideRoot(canonicalParent, r.dir));
     approvalRoot = matchingRoot ? matchingRoot.dir : canonicalParent;
   }

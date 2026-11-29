@@ -16,20 +16,35 @@ const trimShikiPlugin = {
       contents: "export default {};",
     }));
 
-    // Deduplicate @shikijs/langs/javascript (pulled in by html.mjs) by reusing the bundled tsx grammar.
-    build.onResolve({ filter: /(?:^@shikijs\/langs\/javascript$|\/javascript\.mjs$)/ }, (args) => {
-      if (args.resolveDir.includes("@shikijs") || args.path.includes("@shikijs/langs")) {
-        return { path: "virtual:js-from-tsx", namespace: "viewer-virtual" };
-      }
-      return undefined;
+    // Deduplicate javascript/typescript/jsx grammars (pulled in by html.mjs and graphql.mjs) via the bundled tsx grammar.
+    const tsxAliasSpecs = {
+      javascript: { name: "javascript", scopeName: "source.js" },
+      typescript: { name: "typescript", scopeName: "source.ts" },
+      jsx: { name: "jsx", scopeName: "source.js.jsx" },
+    };
+    build.onResolve(
+      { filter: /(?:^@shikijs\/langs\/(javascript|typescript|jsx)$|\/(javascript|typescript|jsx)\.mjs$)/ },
+      (args) => {
+        if (args.resolveDir.includes("@shikijs") || args.path.includes("@shikijs/langs")) {
+          const match = args.path.match(/(javascript|typescript|jsx)(?:\.mjs)?$/);
+          if (match) {
+            return { path: `virtual:tsx-alias:${match[1]}`, namespace: "viewer-virtual" };
+          }
+        }
+        return undefined;
+      },
+    );
+    build.onLoad({ filter: /^virtual:tsx-alias:/, namespace: "viewer-virtual" }, (args) => {
+      const key = args.path.slice("virtual:tsx-alias:".length);
+      const spec = tsxAliasSpecs[key] || tsxAliasSpecs.javascript;
+      return {
+        contents: `
+          import tsx from "@shikijs/langs/tsx";
+          export default tsx.map((g, i) => (i === 0 ? { ...g, name: ${JSON.stringify(spec.name)}, scopeName: ${JSON.stringify(spec.scopeName)} } : g));
+        `,
+        resolveDir: process.cwd(),
+      };
     });
-    build.onLoad({ filter: /^virtual:js-from-tsx$/, namespace: "viewer-virtual" }, () => ({
-      contents: `
-        import tsx from "@shikijs/langs/tsx";
-        export default tsx.map((g, i) => (i === 0 ? { ...g, name: "javascript", scopeName: "source.js" } : g));
-      `,
-      resolveDir: process.cwd(),
-    }));
 
     // Lazy single-file language loaders (esbuild emits in-bundle __esm closures, deferring JSON.parse off startup).
     // Canonical grammar IDs match src/pierre.js CANONICAL_LANG.
@@ -41,8 +56,10 @@ const trimShikiPlugin = {
       contents: `
         const loadTsx = () => import("@shikijs/langs/tsx");
         const loadJson = () => import("@shikijs/langs/json");
+        const loadJsonc = () => import("@shikijs/langs/jsonc");
         const loadCss = () => import("@shikijs/langs/css");
         const loadHtml = () => import("@shikijs/langs/html");
+        const loadXml = () => import("@shikijs/langs/xml");
         const loadPython = () => import("@shikijs/langs/python");
         const loadRust = () => import("@shikijs/langs/rust");
         const loadGo = () => import("@shikijs/langs/go");
@@ -52,11 +69,24 @@ const trimShikiPlugin = {
         const loadSql = () => import("@shikijs/langs/sql");
         const loadDiff = () => import("@shikijs/langs/diff");
         const loadSwift = () => import("@shikijs/langs/swift");
+        const loadDocker = () => import("@shikijs/langs/docker");
+        const loadMake = () => import("@shikijs/langs/make");
+        const loadIni = () => import("@shikijs/langs/ini");
+        const loadDotenv = () => import("@shikijs/langs/dotenv");
+        const loadLog = () => import("@shikijs/langs/log");
+        const loadProto = () => import("@shikijs/langs/proto");
+        const loadPrisma = () => import("@shikijs/langs/prisma");
+        const loadKotlin = () => import("@shikijs/langs/kotlin");
+        const loadHcl = () => import("@shikijs/langs/hcl");
+        const loadGraphql = () => import("@shikijs/langs/graphql");
+        const loadJava = () => import("@shikijs/langs/java");
         export const bundledLanguages = {
           tsx: loadTsx,
           json: loadJson,
+          jsonc: loadJsonc,
           css: loadCss,
           html: loadHtml,
+          xml: loadXml,
           python: loadPython,
           rust: loadRust,
           go: loadGo,
@@ -66,22 +96,33 @@ const trimShikiPlugin = {
           sql: loadSql,
           diff: loadDiff,
           swift: loadSwift,
+          docker: loadDocker,
+          make: loadMake,
+          ini: loadIni,
+          dotenv: loadDotenv,
+          log: loadLog,
+          proto: loadProto,
+          prisma: loadPrisma,
+          kotlin: loadKotlin,
+          hcl: loadHcl,
+          graphql: loadGraphql,
+          java: loadJava,
         };
       `,
       resolveDir: process.cwd(),
     }));
 
-    // Never ship Oniguruma WASM, @pierre/highlights, or its unused backend wrapper; use shiki-js exclusively.
+    // Never ship Oniguruma WASM, @pierre/highlights, unused streaming/editor highlighters, or Shiki theme lists.
     build.onResolve(
       {
         filter:
-          /^(?:shiki\/(?:engine\/oniguruma|wasm)|@pierre\/highlights(?:\/themes\/loader)?)$|highlighter\/backends\/highlights\.js$/,
+          /^(?:shiki\/(?:engine\/oniguruma|wasm)|@pierre\/highlights(?:\/themes\/loader)?)$|\/(?:backends\/highlights|highlights-editor|highlights-stream|shiki-editor|shiki-stream)\.js$|@pierre\/theming\/dist\/collections\/shiki\.js$/,
       },
       () => ({ path: "virtual:unused-highlighter", namespace: "viewer-virtual" }),
     );
     build.onLoad({ filter: /^virtual:unused-highlighter$/, namespace: "viewer-virtual" }, () => ({
       contents:
-        "export const LiveTokenizer = undefined; export const codeToTokens = undefined; export const isSupportedLanguage = undefined; export class HighlightsHighlighter { constructor() { throw new Error('highlights backend disabled'); } }",
+        "export const LiveTokenizer = undefined; export const codeToTokens = undefined; export const isSupportedLanguage = undefined; export const ShikiStreamTokenizer = undefined; export const ShikiEditorTokenizer = undefined; export const HighlightsEditorTokenizer = undefined; export const HighlightsStreamTokenizer = undefined; export const shikiThemes = {}; export default {}; export class HighlightsHighlighter { constructor() { throw new Error('highlights backend disabled'); } }",
     }));
   },
 };

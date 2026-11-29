@@ -1,4 +1,5 @@
 import { isBrowsableWebUrl, stripUrlCredentials } from "../targets.js";
+import { createCommentStrip } from "./CommentStrip.js";
 import { createIcons } from "./icons.js";
 
 function normalizeAddressInput(raw) {
@@ -13,8 +14,8 @@ function normalizeAddressInput(raw) {
 
 export function createBrowserPanel(React, deps) {
   const h = React.createElement;
-  const icons = createIcons(React);
-  const { CommentStrip } = deps;
+  const icons = deps.icons || createIcons(React);
+  const CommentStrip = createCommentStrip(React);
 
   return function BrowserPanel({ parsed, conversation, browser, host }) {
     const { composerBridge } = deps;

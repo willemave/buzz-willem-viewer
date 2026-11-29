@@ -188,7 +188,7 @@ export function createPdfPageTextController() {
 export function createPdfViewer(React) {
   const h = React.createElement;
 
-  return function PdfViewer({ bytes, fileName, onSelectQuote }) {
+  return function PdfViewer({ bytes, fileName }) {
     const canvasRef = React.useRef(null);
     const activePageRef = React.useRef({ pageNum: 0, page: null });
     const textCtrlRef = React.useRef(null);
@@ -313,18 +313,20 @@ export function createPdfViewer(React) {
       };
     }, [doc, pageNum, scale]);
 
-    // Text extraction depends ONLY on (doc, pageNum) and always goes through loadPageText so seq stays accurate.
+    // Extract page text lazily only when the user opens the selectable Text panel.
     React.useEffect(() => {
-      if (!doc) {
-        setTextState({ pageNum: 0, text: "", ready: false });
-        return;
+      if (!doc || !showText) {
+        if (!doc) setTextState({ pageNum: 0, text: "", ready: false });
+        return undefined;
       }
       let cancelled = false;
       const ctrl = textCtrlRef.current;
       const cached = ctrl.getCachedText(pageNum);
-      if (cached === null) {
-        setTextState({ pageNum, text: "", ready: false });
+      if (cached !== null) {
+        setTextState({ pageNum, text: cached, ready: true });
+        return undefined;
       }
+      setTextState({ pageNum, text: "", ready: false });
       ctrl.loadPageText(doc, pageNum).then((result) => {
         if (!cancelled && result.current) {
           setTextState({ pageNum: result.pageNum, text: result.text, ready: true });
@@ -333,7 +335,7 @@ export function createPdfViewer(React) {
       return () => {
         cancelled = true;
       };
-    }, [doc, pageNum]);
+    }, [doc, pageNum, showText]);
 
     const textReadyForPage = textState.ready && textState.pageNum === pageNum;
     const currentPageText = textReadyForPage ? textState.text : "";
@@ -341,7 +343,7 @@ export function createPdfViewer(React) {
     if (loading) {
       return h("div", { className: "bwv-empty" }, `Loading ${fileName || "PDF"}…`);
     }
-    if (error) {
+    if (error && !doc) {
       return h("div", { className: "bwv-error", role: "alert" }, `Could not render PDF: ${error}`);
     }
 
@@ -408,45 +410,29 @@ export function createPdfViewer(React) {
             },
             "Text",
           ),
-          onSelectQuote
-            ? h(
-                "button",
-                {
-                  type: "button",
-                  className: "bwv-btn",
-                  disabled: !currentPageText,
-                  onClick: () => {
-                    if (!currentPageText) return;
-                    const sel =
-                      typeof window !== "undefined" ? window.getSelection()?.toString().trim() : "";
-                    onSelectQuote({
-                      lineRange: `p.${pageNum}`,
-                      quote: sel || currentPageText.slice(0, 280),
-                    });
-                  },
-                },
-                textReadyForPage ? "Quote page" : "Loading text…",
-              )
-            : null,
         ),
       ),
-      showText && currentPageText
+      showText
         ? h(
             "div",
             { className: "bwv-pdf-text", tabIndex: 0 },
             h(
               "div",
               { className: "bwv-muted bwv-pdf-text-hint" },
-              `Page ${pageNum} text (select any excerpt, then click Quote page):`,
+              textReadyForPage
+                ? `Page ${pageNum} text (select any passage to comment):`
+                : `Extracting page ${pageNum} text…`,
             ),
-            h("p", null, currentPageText),
+            currentPageText ? h("p", null, currentPageText) : null,
           )
         : null,
-      h(
-        "div",
-        { className: "bwv-pdf-canvas-host" },
-        h("canvas", { ref: canvasRef, className: "bwv-pdf-canvas" }),
-      ),
+      error
+        ? h("div", { className: "bwv-error", role: "alert" }, `Could not render page ${pageNum}: ${error}`)
+        : h(
+            "div",
+            { className: "bwv-pdf-canvas-host" },
+            h("canvas", { ref: canvasRef, className: "bwv-pdf-canvas" }),
+          ),
     );
   };
 }

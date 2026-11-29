@@ -13,6 +13,10 @@ export const DEFAULT_SETTINGS = Object.freeze({
   approvedRoots: [],
 });
 
+function sameStringArray(a, b) {
+  return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
 function cleanRoots(value, maxCount) {
   if (!Array.isArray(value)) return [];
   const out = [];
@@ -79,7 +83,15 @@ export function createSettingsStore(storage = typeof localStorage !== "undefined
   }
 
   function save(next) {
-    current = normalizeSettings(next);
+    const normalized = normalizeSettings(next);
+    // Preserve array references when unchanged so open panels don't reload on unrelated settings changes.
+    if (sameStringArray(normalized.extraRoots, current.extraRoots)) {
+      normalized.extraRoots = current.extraRoots;
+    }
+    if (sameStringArray(normalized.approvedRoots, current.approvedRoots)) {
+      normalized.approvedRoots = current.approvedRoots;
+    }
+    current = normalized;
     if (storage) {
       try {
         storage.setItem(SETTINGS_KEY, JSON.stringify(current));

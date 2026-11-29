@@ -1,11 +1,21 @@
 import { writeClipboard } from "../composer-bridge.js";
 import { createIcons } from "./icons.js";
 
-export function parseCsv(text, delimiter = ",") {
+const MAX_CSV_PARSE_ROWS = 2000;
+const CSV_PAGE_SIZE = 300;
+const MAX_JSONL_RECORDS = 10_000;
+const MAX_JSON_CHILDREN = 200;
+const WIDE_JSON_EXPAND_LIMIT = 20;
+const MAX_AUTO_EXPAND_DEPTH = 4;
+const MAX_AUTO_EXPAND_CHILDREN = 100;
+
+/** Parses CSV/TSV text with RFC-4180 quote handling (mid-cell quotes stay literal) and truncation reporting. */
+export function parseCsvDetailed(text, delimiter = ",", maxRows = MAX_CSV_PARSE_ROWS) {
   const rows = [];
   let row = [];
   let cell = "";
   let inQuotes = false;
+  let truncated = false;
 
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
@@ -18,7 +28,7 @@ export function parseCsv(text, delimiter = ",") {
       } else {
         cell += ch;
       }
-    } else if (ch === '"') {
+    } else if (ch === '"' && cell.length === 0) {
       inQuotes = true;
     } else if (ch === delimiter) {
       row.push(cell);
@@ -28,26 +38,93 @@ export function parseCsv(text, delimiter = ",") {
       rows.push(row);
       row = [];
       cell = "";
-      if (rows.length >= 500) break;
+      if (rows.length >= maxRows) {
+        if (i + 1 < text.length) truncated = true;
+        break;
+      }
     } else if (ch !== "\r") {
       cell += ch;
     }
   }
-  if (cell.length > 0 || row.length > 0) {
+  if (!truncated && (cell.length > 0 || row.length > 0)) {
     row.push(cell);
     rows.push(row);
   }
-  return rows;
+  return { rows, truncated };
 }
 
-const MAX_JSONL_RECORDS = 10_000;
-const MAX_JSON_CHILDREN = 200;
-const WIDE_JSON_EXPAND_LIMIT = 20;
+export function parseCsv(text, delimiter = ",") {
+  return parseCsvDetailed(text, delimiter).rows;
+}
 
-function parseJsonLines(raw) {
+/** Strips // comments, /* block comments * /, and trailing commas so JSONC / tsconfig.json parses cleanly. */
+export function stripJsonComments(raw) {
+  let out = "";
+  let inString = false;
+  let escape = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    const next = raw[i + 1];
+    if (inString) {
+      out += ch;
+      if (escape) escape = false;
+      else if (ch === "\\") escape = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < raw.length && raw[i] !== "\n") i++;
+      if (i < raw.length) out += "\n";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < raw.length && !(raw[i] === "*" && raw[i + 1] === "/")) i++;
+      i++;
+      continue;
+    }
+    out += ch;
+  }
+  // Remove trailing commas before closing } or ] outside strings.
+  let cleaned = "";
+  inString = false;
+  escape = false;
+  for (let i = 0; i < out.length; i++) {
+    const ch = out[i];
+    if (inString) {
+      cleaned += ch;
+      if (escape) escape = false;
+      else if (ch === "\\") escape = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      cleaned += ch;
+      continue;
+    }
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < out.length && /\s/.test(out[j])) j++;
+      if (out[j] === "}" || out[j] === "]") continue;
+    }
+    cleaned += ch;
+  }
+  return cleaned;
+}
+
+function parseJsonLines(raw, { tolerant = false } = {}) {
   const lines = raw.split(/\r?\n/);
   const records = [];
   let truncated = false;
+  let parsedCount = 0;
+  let rawCount = 0;
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -57,35 +134,54 @@ function parseJsonLines(raw) {
     }
     try {
       records.push(JSON.parse(trimmed));
+      parsedCount++;
     } catch (err) {
-      return {
-        ok: false,
-        format: "jsonl",
-        data: null,
-        truncated: false,
-        error: err instanceof Error ? err.message : String(err),
-      };
+      if (!tolerant) {
+        return {
+          ok: false,
+          format: "jsonl",
+          data: null,
+          truncated: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+      records.push({ _raw: trimmed });
+      rawCount++;
     }
   }
-  if (records.length === 0) {
+  if (records.length === 0 || (tolerant && parsedCount === 0)) {
     return { ok: false, format: "jsonl", data: null, truncated: false, error: "Empty JSONL file." };
+  }
+  if (tolerant && parsedCount < rawCount) {
+    return { ok: false, format: "jsonl", data: null, truncated: false, error: "Mostly non-JSON lines." };
   }
   return { ok: true, format: "jsonl", data: records, truncated, error: "" };
 }
 
-/** Parses standard JSON or newline-delimited JSON (.jsonl / .ndjson). */
+/** Parses standard JSON, JSONC (comments/trailing commas), or newline-delimited JSON (.jsonl / .ndjson). */
 export function parseJsonContent(text, fileName = "") {
   const raw = typeof text === "string" ? text.trim() : "";
   if (!raw) return { ok: false, format: "json", data: null, truncated: false, error: "Empty JSON file." };
 
-  if (/\.(?:jsonl|ndjson)$/i.test(fileName)) {
-    const lineResult = parseJsonLines(raw);
-    if (lineResult.ok) return lineResult;
+  const isLineExt = /\.(?:jsonl|ndjson)$/i.test(fileName);
+  if (isLineExt) {
+    const strict = parseJsonLines(raw);
+    if (strict.ok) return strict;
+    const tolerant = parseJsonLines(raw, { tolerant: true });
+    if (tolerant.ok) return tolerant;
   }
 
   try {
     return { ok: true, format: "json", data: JSON.parse(raw), truncated: false, error: "" };
   } catch (err) {
+    // Support JSONC (tsconfig.json, .jsonc, .json5-style comments & trailing commas).
+    if (raw.includes("//") || raw.includes("/*") || /,\s*[}\]]/.test(raw)) {
+      try {
+        return { ok: true, format: "json", data: JSON.parse(stripJsonComments(raw)), truncated: false, error: "" };
+      } catch {
+        // Fall through to JSONL probe.
+      }
+    }
     if (raw.includes("\n")) {
       const lineResult = parseJsonLines(raw);
       if (lineResult.ok) return lineResult;
@@ -164,6 +260,14 @@ export function shouldDefaultExpandJsonNode(depth, totalCount, parentCount = 0) 
   return false;
 }
 
+function shouldExpandForMode(mode, depth, totalCount, parentCount) {
+  if (mode === "none") return depth === 0;
+  if (mode === "all") {
+    return depth <= MAX_AUTO_EXPAND_DEPTH && parentCount <= MAX_AUTO_EXPAND_CHILDREN;
+  }
+  return shouldDefaultExpandJsonNode(depth, totalCount, parentCount);
+}
+
 /** Lazy JSON tree: primitive leaves render without hooks; branch nodes allocate lazily on expand. */
 function createJsonTree(React) {
   const h = React.createElement;
@@ -187,23 +291,16 @@ function createJsonTree(React) {
 
   function JsonBranchInner({ name, value, depth, expandState, parentCount = 0 }) {
     const isArr = Array.isArray(value);
-    const totalCount = isArr ? value.length : Object.keys(value).length;
-    const defaultForNode = shouldDefaultExpandJsonNode(depth, totalCount, parentCount);
-    const defaultOpen =
-      expandState?.mode === "all"
-        ? true
-        : expandState?.mode === "none"
-          ? depth === 0
-          : defaultForNode;
-    const [open, setOpen] = React.useState(defaultOpen);
+    const objectKeys = isArr ? null : Object.keys(value);
+    const totalCount = isArr ? value.length : objectKeys.length;
+    const computedOpen = shouldExpandForMode(expandState?.mode || "default", depth, totalCount, parentCount);
+    const [open, setOpen] = React.useState(computedOpen);
     const [visibleLimit, setVisibleLimit] = React.useState(MAX_JSON_CHILDREN);
 
     React.useEffect(() => {
       if (!expandState) return;
-      if (expandState.mode === "all") setOpen(true);
-      else if (expandState.mode === "none") setOpen(depth === 0);
-      else setOpen(defaultForNode);
-    }, [expandState?.mode, expandState?.rev, depth, defaultForNode]);
+      setOpen(shouldExpandForMode(expandState.mode, depth, totalCount, parentCount));
+    }, [expandState?.mode, expandState?.rev, depth, totalCount, parentCount]);
 
     const prefix =
       name !== undefined ? h("span", { className: "bwv-json-key" }, `${JSON.stringify(name)}: `) : null;
@@ -219,10 +316,9 @@ function createJsonTree(React) {
           items.push(renderValue(undefined, value[i], depth + 1, expandState, `i:${i}`, totalCount));
         }
       } else {
-        const keys = Object.keys(value);
-        const limit = Math.min(keys.length, visibleLimit);
+        const limit = Math.min(objectKeys.length, visibleLimit);
         for (let i = 0; i < limit; i++) {
-          const k = keys[i];
+          const k = objectKeys[i];
           items.push(renderValue(k, value[k], depth + 1, expandState, `k:${k}`, totalCount));
         }
       }
@@ -269,15 +365,16 @@ function createJsonTree(React) {
   };
 }
 
-/** Interactive JSON / JSONL viewer with search filter, expand/collapse controls, and Copy JSON. */
-export function createJsonViewer(React) {
+/** Interactive JSON / JSONL viewer with debounced search filter, bounded expand/collapse, and Copy JSON. */
+export function createJsonViewer(React, sharedIcons) {
   const h = React.createElement;
-  const icons = createIcons(React);
+  const icons = sharedIcons || createIcons(React);
   const JsonRoot = createJsonTree(React);
 
   return function JsonViewer({ data, format = "json", truncated = false, host }) {
     const [query, setQuery] = React.useState("");
-    const [expandState, setExpandState] = React.useState({ mode: "default", rev: 0 });
+    const [debouncedQuery, setDebouncedQuery] = React.useState("");
+    const [manualExpand, setManualExpand] = React.useState({ mode: "default", rev: 0 });
     const [copied, setCopied] = React.useState(false);
     const timerRef = React.useRef(null);
     const mountedRef = React.useRef(true);
@@ -290,16 +387,23 @@ export function createJsonViewer(React) {
       };
     }, []);
 
-    // Auto-expand matched branches when entering a filter query, while keeping Expand/Collapse buttons working.
-    const trimmedQuery = query.trim();
     React.useEffect(() => {
-      setExpandState((prev) => ({
-        mode: trimmedQuery ? "all" : "default",
-        rev: prev.rev + 1,
-      }));
-    }, [trimmedQuery]);
+      const trimmed = query.trim();
+      if (!trimmed) {
+        setDebouncedQuery("");
+        return undefined;
+      }
+      const id = setTimeout(() => setDebouncedQuery(trimmed), 140);
+      return () => clearTimeout(id);
+    }, [query]);
 
-    const filtered = React.useMemo(() => filterJsonValue(data, query), [data, query]);
+    React.useEffect(() => {
+      setManualExpand((prev) => ({ mode: debouncedQuery ? "all" : "default", rev: prev.rev + 1 }));
+    }, [debouncedQuery]);
+
+    const filtered = React.useMemo(() => filterJsonValue(data, debouncedQuery), [data, debouncedQuery]);
+    const summaryLabel = React.useMemo(() => summarizeJsonRoot(data, format), [data, format]);
+    const effectiveExpand = manualExpand;
 
     const handleCopyJson = async () => {
       try {
@@ -335,7 +439,7 @@ export function createJsonViewer(React) {
             onChange: (e) => setQuery(e.target.value),
           }),
         ),
-        h("span", { className: "bwv-meta" }, summarizeJsonRoot(data, format)),
+        h("span", { className: "bwv-meta" }, summaryLabel),
         h("span", { className: "bwv-sep", "aria-hidden": "true" }),
         h(
           "div",
@@ -345,7 +449,7 @@ export function createJsonViewer(React) {
             {
               type: "button",
               className: "bwv-btn bwv-btn-ghost",
-              onClick: () => setExpandState((prev) => ({ mode: "all", rev: prev.rev + 1 })),
+              onClick: () => setManualExpand((prev) => ({ mode: "all", rev: prev.rev + 1 })),
             },
             "Expand",
           ),
@@ -354,7 +458,7 @@ export function createJsonViewer(React) {
             {
               type: "button",
               className: "bwv-btn bwv-btn-ghost",
-              onClick: () => setExpandState((prev) => ({ mode: "none", rev: prev.rev + 1 })),
+              onClick: () => setManualExpand((prev) => ({ mode: "none", rev: prev.rev + 1 })),
             },
             "Collapse",
           ),
@@ -382,28 +486,67 @@ export function createJsonViewer(React) {
         ? h(
             "div",
             { className: "bwv-scroll bwv-json-tree" },
-            h(JsonRoot, { value: filtered.value, expandState }),
+            h(JsonRoot, { value: filtered.value, expandState: effectiveExpand }),
           )
-        : h("div", { className: "bwv-empty" }, `No JSON keys or values match “${trimmedQuery}”.`),
+        : h("div", { className: "bwv-empty" }, `No JSON keys or values match “${debouncedQuery}”.`),
     );
   };
 }
 
-/** Memoized CSV/TSV table preview so unrelated renders and filter typing never re-parse raw text. */
-export function createCsvView(React) {
-  const h = React.createElement;
-  const icons = createIcons(React);
+function compareCells(a, b) {
+  const sa = String(a ?? "").trim();
+  const sb = String(b ?? "").trim();
+  if (sa === sb) return 0;
+  if (!sa) return 1;
+  if (!sb) return -1;
+  const na = Number(sa);
+  const nb = Number(sb);
+  if (Number.isFinite(na) && Number.isFinite(nb)) return na - nb;
+  return sa.localeCompare(sb, undefined, { numeric: true, sensitivity: "base" });
+}
 
-  return function CsvView({ text, delimiter }) {
+/** Memoized, sortable CSV/TSV table preview (also accepts pre-parsed `rows` for spreadsheet sheets). */
+export function createCsvView(React, sharedIcons) {
+  const h = React.createElement;
+  const icons = sharedIcons || createIcons(React);
+
+  return function CsvView({ text, delimiter = ",", rows: providedRows }) {
     const [filter, setFilter] = React.useState("");
-    const rows = React.useMemo(() => parseCsv(text, delimiter), [text, delimiter]);
-    const header = rows[0] || [];
-    const bodyRows = React.useMemo(() => {
-      const dataRows = rows.slice(1);
+    const [sort, setSort] = React.useState({ col: -1, dir: 1 });
+    const [pageLimit, setPageLimit] = React.useState(CSV_PAGE_SIZE);
+
+    const parsed = React.useMemo(() => {
+      if (Array.isArray(providedRows)) return { rows: providedRows, truncated: false };
+      return parseCsvDetailed(text || "", delimiter);
+    }, [providedRows, text, delimiter]);
+
+    React.useEffect(() => {
+      setSort({ col: -1, dir: 1 });
+      setPageLimit(CSV_PAGE_SIZE);
+    }, [parsed.rows]);
+
+    const header = parsed.rows[0] || [];
+    const dataRows = React.useMemo(() => parsed.rows.slice(1), [parsed.rows]);
+
+    const filteredRows = React.useMemo(() => {
       const q = filter.trim().toLowerCase();
-      if (!q) return dataRows;
-      return dataRows.filter((r) => r.some((cell) => cell.toLowerCase().includes(q)));
-    }, [rows, filter]);
+      const base = q ? dataRows.filter((r) => r.some((cell) => String(cell || "").toLowerCase().includes(q))) : dataRows;
+      if (sort.col < 0) return base;
+      return [...base].sort((a, b) => sort.dir * compareCells(a[sort.col], b[sort.col]));
+    }, [dataRows, filter, sort]);
+
+    const toggleSort = (colIdx) => {
+      setSort((prev) =>
+        prev.col === colIdx
+          ? prev.dir === 1
+            ? { col: colIdx, dir: -1 }
+            : { col: -1, dir: 1 }
+          : { col: colIdx, dir: 1 },
+      );
+    };
+
+    const visibleRows = filteredRows.slice(0, pageLimit);
+    const hasMore = filteredRows.length > pageLimit;
 
     return h(
       "div",
@@ -418,27 +561,77 @@ export function createCsvView(React) {
           h("input", {
             type: "search",
             className: "bwv-search-input",
-            placeholder: `Filter ${Math.max(0, rows.length - 1)} rows…`,
+            placeholder: `Filter ${dataRows.length.toLocaleString()} rows…`,
             value: filter,
-            onChange: (e) => setFilter(e.target.value),
+            onChange: (e) => {
+              setFilter(e.target.value);
+              setPageLimit(CSV_PAGE_SIZE);
+            },
           }),
         ),
+        h(
+          "span",
+          { className: "bwv-meta" },
+          `${filteredRows.length.toLocaleString()}${parsed.truncated ? "+" : ""} rows · ${header.length} cols`,
+        ),
       ),
+      parsed.truncated
+        ? h(
+            "div",
+            { className: "bwv-muted", style: { padding: "6px 10px 0" } },
+            `Parsed first ${MAX_CSV_PARSE_ROWS.toLocaleString()} rows.`,
+          )
+        : null,
       h(
         "div",
         { className: "bwv-scroll bwv-scroll-flush" },
         h(
           "table",
           { className: "bwv-csv-table" },
-          h("thead", null, h("tr", null, header.map((col, ci) => h("th", { key: ci }, col)))),
+          h(
+            "thead",
+            null,
+            h(
+              "tr",
+              null,
+              header.map((col, ci) =>
+                h(
+                  "th",
+                  {
+                    key: ci,
+                    className: "bwv-csv-th-sort",
+                    title: "Click to sort column",
+                    onClick: () => toggleSort(ci),
+                  },
+                  col,
+                  sort.col === ci ? (sort.dir === 1 ? " ▲" : " ▼") : "",
+                ),
+              ),
+            ),
+          ),
           h(
             "tbody",
             null,
-            bodyRows.slice(0, 300).map((r, ri) =>
+            visibleRows.map((r, ri) =>
               h("tr", { key: ri }, r.map((cell, ci) => h("td", { key: ci }, cell))),
             ),
           ),
         ),
+        hasMore
+          ? h(
+              "div",
+              { className: "bwv-row", style: { padding: "10px", justifyContent: "center" } },
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "bwv-btn",
+                  onClick: () => setPageLimit((n) => n + CSV_PAGE_SIZE),
+                },
+                `Show ${Math.min(CSV_PAGE_SIZE, filteredRows.length - pageLimit)} more (${filteredRows.length - pageLimit} remaining)`,
+              ),
+            )
+          : null,
       ),
     );
   };

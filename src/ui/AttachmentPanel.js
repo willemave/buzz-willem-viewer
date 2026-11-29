@@ -1,30 +1,12 @@
-import { createPdfViewer } from "../pdf-viewer.js";
-import { createPierreDiffView, useColorMode } from "../pierre.js";
 import {
-  buildBrowserTarget,
   buildFileTarget,
   classifyAttachment,
   isAbsoluteLocalPath,
   isBrowsableWebUrl,
   stripUrlCredentials,
 } from "../targets.js";
-import { createCodeView } from "./CodeView.js";
-import {
-  commentedLines,
-  createCommentKit,
-  diffAnnotations,
-  renderDiffAnnotation,
-  useComments,
-} from "./comments.js";
-import {
-  createViewModeToggle,
-  formatBytes,
-  formatDocumentLabel,
-  sendDocumentComments,
-  useDocumentContent,
-} from "./DocumentView.js";
+import { createDocumentStage, formatBytes } from "./DocumentView.js";
 import { createIcons } from "./icons.js";
-import { createCsvView, createJsonViewer } from "./StructuredViews.js";
 
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
@@ -110,32 +92,23 @@ async function readBoundedResponseBytes(response, maxBytes = MAX_ATTACHMENT_BYTE
   return combined;
 }
 
-/** Views attached files (Markdown, PDF, HTML, JSON, CSV, diff, code/text) opened from Buzz message cards. */
+/** Views attached files opened from Buzz message cards via the shared DocumentStage. */
 export function createAttachmentPanel(React, deps) {
   const h = React.createElement;
-  const icons = createIcons(React);
-  const PdfViewer = createPdfViewer(React);
-  const CodeView = createCodeView(React);
-  const { CommentSurface, CommentSummary } = createCommentKit(React);
-  const JsonViewer = createJsonViewer(React);
-  const CsvView = createCsvView(React);
-  const PierreDiffView = createPierreDiffView(React);
-  const ViewModeToggle = createViewModeToggle(React);
+  const icons = deps.icons || createIcons(React);
+  const DocumentStage = deps.DocumentStage || createDocumentStage(React, deps);
 
   return function AttachmentPanel({ parsed, conversation, host, open }) {
-    const { ctx, attachmentStore, composerBridge } = deps;
+    const { attachmentStore } = deps;
     // Snapshot metadata once per attachment id so LRU eviction never wipes an open viewer tab.
     const [entry, setEntry] = React.useState(() => attachmentStore.get(parsed.id) || null);
     React.useEffect(() => {
       setEntry(attachmentStore.get(parsed.id) || null);
     }, [attachmentStore, parsed.id]);
 
-    const themeType = useColorMode(React);
     const [bytes, setBytes] = React.useState(null);
-    const [blobUrl, setBlobUrl] = React.useState("");
     const [loading, setLoading] = React.useState(Boolean(entry?.source));
     const [error, setError] = React.useState("");
-    const [rawMode, setRawMode] = React.useState(false);
 
     const fileName = entry?.name || "attachment";
     const fileKind =
@@ -144,24 +117,23 @@ export function createAttachmentPanel(React, deps) {
       "code";
 
     React.useEffect(() => {
-      setRawMode(false);
       if (!entry) {
         setLoading(false);
         setBytes(null);
         setError("");
-        return;
+        return undefined;
       }
       if (!entry.source) {
         setLoading(false);
         setBytes(null);
         setError("Attachment source URL is unavailable.");
-        return;
+        return undefined;
       }
       if (!isSafeAttachmentSource(entry.source)) {
         setLoading(false);
         setBytes(null);
         setError("Blocked unsupported attachment source URL.");
-        return;
+        return undefined;
       }
       const controller = new AbortController();
       setLoading(true);
@@ -185,233 +157,92 @@ export function createAttachmentPanel(React, deps) {
       return () => controller.abort();
     }, [entry]);
 
-    // Download-only Blob always uses application/octet-stream so untrusted HTML never executes in host origin.
-    React.useEffect(() => {
-      if (!bytes) {
-        setBlobUrl("");
-        return;
-      }
+    // Allocate download Blob lazily on click (with octet-stream MIME) to avoid keeping a duplicate copy in RAM.
+    const handleDownload = React.useCallback(() => {
+      if (!bytes || typeof document === "undefined") return;
       const url = URL.createObjectURL(new Blob([bytes], { type: "application/octet-stream" }));
-      setBlobUrl(url);
-      return () => URL.revokeObjectURL(url);
-    }, [bytes]);
-
-    const { text, lines, parsedJson, sanitizedHtml, showsCode, canToggleRaw, tokens } = useDocumentContent(React, {
-      bytes,
-      fileKind,
-      fileName,
-      rawMode,
-      themeType,
-    });
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = fileName;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }, [bytes, fileName]);
 
     const openAttachmentLink = React.useCallback(
       (href) => {
         if (!open || !href) return false;
         const trimmed = String(href).trim();
         if (!trimmed || trimmed.startsWith("#")) return false;
-        if (isBrowsableWebUrl(trimmed)) return open(buildBrowserTarget(trimmed));
+        if (isBrowsableWebUrl(trimmed)) return open(trimmed);
         if (isAbsoluteLocalPath(trimmed)) return open(buildFileTarget({ path: trimmed }));
         return false;
       },
       [open],
     );
 
-    const commentKey = `attachment:${parsed.id}`;
-    const { store: commentStore, comments, activeId } = useComments(React, commentKey);
-    const handleSelectCodeLines = React.useCallback(
-      (start, end) => commentStore.add({ kind: "lines", lines: [start, end] }),
-      [commentStore],
-    );
-    const handleSelectDiffRange = React.useCallback(
-      (sel) =>
-        commentStore.add({
-          kind: "diff",
-          filePath: sel.filePath,
-          side: sel.side,
-          lines: [sel.start, sel.end],
-          quote: { exact: sel.quote },
-        }),
-      [commentStore],
-    );
-    const diffLineAnnotations = React.useMemo(
-      () => (fileKind === "diff" ? diffAnnotations(comments, activeId) : undefined),
-      [fileKind, comments, activeId],
-    );
-    const renderAttachmentDiffAnnotation = React.useCallback(
-      (annotation) => renderDiffAnnotation(annotation, (id) => commentStore.setActive(id)),
-      [commentStore],
-    );
-
     const externalHref = entry?.url && isBrowsableWebUrl(entry.url) ? stripUrlCredentials(entry.url) : "";
-    const hasBytes = Boolean(bytes && bytes.byteLength > 0);
-    const contentReady = Boolean(entry && !loading && !error && hasBytes && (fileKind === "pdf" || text));
-    const attachmentCommentMode = !contentReady
-      ? null
-      : showsCode
-        ? "lines"
-        : fileKind === "diff"
-          ? "diff"
-          : fileKind === "markdown" || fileKind === "json" || fileKind === "csv" || fileKind === "pdf"
-            ? "text"
-            : null;
+    const buildCommentUrl = React.useCallback(() => externalHref, [externalHref]);
 
-    const sendAttachmentComments = (list) =>
-      sendDocumentComments(list, {
-        composerBridge,
-        conversation,
-        host,
-        title: fileName,
-        url: externalHref,
-        filePath: fileName,
-        lines,
-      });
+    const overrideBody = !entry
+      ? h("div", { className: "bwv-empty" }, "This attachment is no longer in memory. Click it in chat again to view.")
+      : null;
 
-    const renderCodeView = () =>
-      h(CodeView, {
-        lines,
-        tokens,
-        onSelectLines: handleSelectCodeLines,
-        commented: commentedLines(comments, activeId),
-      });
+    const headerTrailingActions =
+      bytes || externalHref
+        ? h(
+            React.Fragment,
+            null,
+            bytes
+              ? h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "bwv-btn bwv-btn-icon",
+                    title: `Download ${fileName}`,
+                    "aria-label": `Download ${fileName}`,
+                    onClick: handleDownload,
+                  },
+                  icons.download(),
+                )
+              : null,
+            externalHref
+              ? h(
+                  "a",
+                  {
+                    href: externalHref,
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                    className: "bwv-btn bwv-btn-ghost",
+                    title: "Open in system browser",
+                  },
+                  icons.external(),
+                  "Open",
+                )
+              : null,
+          )
+        : null;
 
-    const renderBody = () => {
-      if (!entry) {
-        return h("div", { className: "bwv-empty" }, "This attachment is no longer in memory. Click it in chat again to view.");
-      }
-      if (loading) return h("div", { className: "bwv-empty" }, `Loading ${fileName}…`);
-      if (error) return h("div", { className: "bwv-error", role: "alert" }, error);
-      if (!hasBytes || (fileKind !== "pdf" && !text)) {
-        return h("div", { className: "bwv-empty" }, "Empty attachment.");
-      }
-      if (rawMode && text) return renderCodeView();
-
-      if (fileKind === "markdown") {
-        const HostMarkdown = ctx.conversation?.ui?.Markdown;
-        return h(
-          "div",
-          { className: "bwv-scroll" },
-          HostMarkdown
-            ? h(HostMarkdown, { content: text, scale: "document", openLink: openAttachmentLink })
-            : h("pre", { className: "bwv-raw-diff" }, text),
-        );
-      }
-
-      if (fileKind === "pdf") {
-        return h(PdfViewer, { bytes, fileName });
-      }
-
-      if (fileKind === "html") {
-        return h("iframe", {
-          className: "bwv-iframe",
-          sandbox: "",
-          srcDoc: sanitizedHtml,
-          title: fileName,
-        });
-      }
-
-      if (fileKind === "json") {
-        return parsedJson.ok
-          ? h(JsonViewer, {
-              data: parsedJson.data,
-              format: parsedJson.format,
-              truncated: Boolean(parsedJson.truncated),
-              host,
-            })
-          : renderCodeView();
-      }
-
-      if (fileKind === "csv") {
-        const delimiter = fileName.toLowerCase().endsWith(".tsv") ? "\t" : ",";
-        return h(CsvView, { text, delimiter });
-      }
-
-      if (fileKind === "diff") {
-        return h(
-          "div",
-          { className: "bwv-scroll bwv-scroll-flush" },
-          h(PierreDiffView, {
-            patch: text,
-            filePath: fileName,
-            diffStyle: "unified",
-            onSelectLines: handleSelectDiffRange,
-            annotations: diffLineAnnotations,
-            renderAnnotation: renderAttachmentDiffAnnotation,
-          }),
-        );
-      }
-
-      return renderCodeView();
-    };
-
-    const byteLength = bytes ? bytes.byteLength : entry?.size || 0;
-    const formatLabel = formatDocumentLabel(fileKind, fileName, parsedJson);
-    const attachmentMeta = byteLength > 0 ? `${formatLabel} · ${formatBytes(byteLength)}` : formatLabel;
-
-    return h(
-      "div",
-      { className: "bwv-panel" },
-      h(
-        "div",
-        { className: "bwv-header" },
-        h(
-          "div",
-          { className: "bwv-header-title" },
-          h("span", { className: "bwv-title", title: fileName }, fileName),
-          h("span", { className: "bwv-meta" }, attachmentMeta),
-        ),
-        h(
-          "div",
-          { className: "bwv-header-actions" },
-          canToggleRaw ? h(ViewModeToggle, { rawMode, onChange: setRawMode }) : null,
-          canToggleRaw && (blobUrl || externalHref)
-            ? h("span", { className: "bwv-sep", "aria-hidden": "true" })
-            : null,
-          blobUrl
-            ? h(
-                "a",
-                {
-                  href: blobUrl,
-                  download: fileName,
-                  className: "bwv-btn bwv-btn-icon",
-                  title: `Download ${fileName}`,
-                  "aria-label": `Download ${fileName}`,
-                },
-                icons.download(),
-              )
-            : null,
-          externalHref
-            ? h(
-                "a",
-                {
-                  href: externalHref,
-                  target: "_blank",
-                  rel: "noopener noreferrer",
-                  className: "bwv-btn bwv-btn-ghost",
-                  title: "Open in system browser",
-                },
-                icons.external(),
-                "Open",
-              )
-            : null,
-        ),
-      ),
-      h(
-        "div",
-        { className: "bwv-body" },
-        attachmentCommentMode
-          ? h(
-              CommentSurface,
-              {
-                fileKey: commentKey,
-                mode: attachmentCommentMode,
-                lineCount: lines.length,
-                send: sendAttachmentComments,
-              },
-              renderBody(),
-            )
-          : renderBody(),
-      ),
-      h(CommentSummary, { fileKey: commentKey, send: sendAttachmentComments }),
-    );
+    return h(DocumentStage, {
+      title: fileName,
+      fileName,
+      fileKind,
+      bytes,
+      declaredSize: entry?.size || 0,
+      loading,
+      loadingLabel: `Loading ${fileName}…`,
+      error,
+      emptyLabel: "Empty attachment.",
+      overrideBody,
+      headerTrailingActions,
+      commentKey: `attachment:${parsed.id}`,
+      commentTitle: fileName,
+      commentFilePath: fileName,
+      buildCommentUrl,
+      openLink: openAttachmentLink,
+      conversation,
+      host,
+    });
   };
 }

@@ -1,10 +1,24 @@
+export {
+  countPatchFiles,
+  ensureGitHeader,
+  extractChatDiffs,
+  splitPatchByFile,
+  summarizePatchFiles,
+} from "./patch.js";
+export {
+  clearLocalBranches,
+  findInlinePathRanges,
+  githubRepoUrl,
+  parseTrailingLineRef,
+  rememberLocalBranch,
+  resolveBacktickTarget,
+} from "./inline-links.js";
+
 export const DIFF_PREFIX = "viewer://diff";
-export const CHAT_DIFF_PREFIX = "viewer://chat-diff/";
-export const ATTACHMENT_PREFIX = "viewer://attachment/";
+export const CHAT_DIFF_PREFIX = "viewer://chat-diff";
+export const ATTACHMENT_PREFIX = "viewer://attachment";
 export const FILE_PREFIX = "viewer://file";
 export const BROWSER_PREFIX = "viewer://browser";
-
-const RESERVED_HOSTS = /(?:^|\.)(?:buzz\.changesets\.invalid|invalid)$/i;
 
 const EXT_MAP = Object.freeze({
   diff: "diff",
@@ -15,21 +29,49 @@ const EXT_MAP = Object.freeze({
   pdf: "pdf",
   html: "html",
   htm: "html",
+  xhtml: "html",
   json: "json",
+  jsonc: "json",
+  json5: "json",
   jsonl: "json",
   ndjson: "json",
   geojson: "json",
+  har: "json",
+  sarif: "json",
+  webmanifest: "json",
+  ipynb: "notebook",
   csv: "csv",
   tsv: "csv",
+  svg: "svg",
+  log: "log",
+  xml: "xml",
+  plist: "xml",
+  xsl: "xml",
+  xslt: "xml",
+  csproj: "xml",
+  xcscheme: "xml",
+  storyboard: "xml",
+  xib: "xml",
+  xaml: "xml",
+  env: "kv",
+  ini: "kv",
+  cfg: "kv",
+  conf: "kv",
+  properties: "kv",
+  xcconfig: "kv",
+  zip: "archive",
+  tar: "archive",
+  tgz: "archive",
+  docx: "docx",
+  xlsx: "xlsx",
   png: "image",
   jpg: "image",
   jpeg: "image",
   gif: "image",
   webp: "image",
-  svg: "image",
-  ico: "image",
   avif: "image",
   bmp: "image",
+  ico: "image",
   mp4: "video",
   webm: "video",
   mov: "video",
@@ -39,98 +81,170 @@ const EXT_MAP = Object.freeze({
   m4a: "audio",
   ogg: "audio",
   flac: "audio",
-  aac: "audio",
   ts: "code",
   tsx: "code",
+  mts: "code",
+  cts: "code",
   js: "code",
   jsx: "code",
   mjs: "code",
   cjs: "code",
-  mts: "code",
-  cts: "code",
-  rs: "code",
   py: "code",
+  pyi: "code",
+  pyw: "code",
+  bzl: "code",
+  star: "code",
+  bazel: "code",
+  rs: "code",
   go: "code",
+  rb: "code",
   java: "code",
+  gradle: "code",
   kt: "code",
   kts: "code",
   swift: "code",
   c: "code",
+  h: "code",
   cc: "code",
   cpp: "code",
-  h: "code",
+  cxx: "code",
   hpp: "code",
+  hxx: "code",
+  m: "code",
+  mm: "code",
   cs: "code",
-  rb: "code",
   php: "code",
   sh: "code",
-  zsh: "code",
   bash: "code",
+  zsh: "code",
   fish: "code",
+  ps1: "code",
   css: "code",
   scss: "code",
   less: "code",
-  sql: "code",
-  toml: "code",
   yaml: "code",
   yml: "code",
-  xml: "code",
-  ini: "code",
-  conf: "code",
-  cfg: "code",
-  env: "code",
-  dockerfile: "code",
-  makefile: "code",
-  txt: "code",
-  log: "code",
+  toml: "code",
+  lock: "code",
+  sql: "code",
+  ddl: "code",
+  dml: "code",
+  psql: "code",
   graphql: "code",
   gql: "code",
-  prisma: "code",
   proto: "code",
+  prisma: "code",
   tf: "code",
+  tfvars: "code",
   hcl: "code",
+  dockerfile: "code",
+  mk: "code",
+  mak: "code",
+  cmake: "code",
+  nix: "code",
+  vue: "code",
+  svelte: "code",
+  astro: "code",
   zig: "code",
   lua: "code",
-  r: "code",
   ex: "code",
   exs: "code",
-  svelte: "code",
-  vue: "code",
-  astro: "code",
+  erl: "code",
+  scala: "code",
+  dart: "code",
+  pl: "code",
+  groovy: "code",
+  clj: "code",
+  cljs: "code",
+  hs: "code",
+  ml: "code",
+  jl: "code",
+  r: "code",
+  tex: "code",
+  bib: "code",
+  rst: "code",
+  adoc: "code",
+  srt: "code",
+  vtt: "code",
+  mmd: "code",
+  mermaid: "code",
+  dot: "code",
+  gv: "code",
+  http: "code",
+  pbxproj: "code",
+  txt: "code",
 });
 
 const KNOWN_BASENAMES = new Set([
   "dockerfile",
+  "containerfile",
   "makefile",
-  "gemfile",
-  "rakefile",
-  "procfile",
+  "gnumakefile",
   "justfile",
+  "rakefile",
+  "gemfile",
+  "podfile",
+  "fastfile",
+  "vagrantfile",
+  "jenkinsfile",
+  "caddyfile",
+  "tiltfile",
+  "earthfile",
+  "procfile",
   "brewfile",
-  "cargo.lock",
-  "package.json",
-  ".gitignore",
-  ".env",
-  ".env.local",
-  ".env.example",
-  ".editorconfig",
-  ".npmrc",
-  ".prettierrc",
+  "build",
+  "build.bazel",
+  "workspace",
+  "codeowners",
   "license",
   "readme",
+  "changelog",
+  "contributing",
+  ".gitignore",
+  ".dockerignore",
+  ".eslintignore",
+  ".prettierignore",
+  ".gitattributes",
+  ".gitmodules",
+  ".gitconfig",
+  ".editorconfig",
+  ".env",
+  ".env.example",
+  ".env.local",
+  ".bashrc",
+  ".zshrc",
+  ".bash_profile",
+  ".zprofile",
+  ".npmrc",
+  ".nvmrc",
+  ".tool-versions",
 ]);
 
-const MIME_MAP = Object.freeze({
+const MIME_BY_EXT = Object.freeze({
+  md: "text/markdown; charset=utf-8",
+  markdown: "text/markdown; charset=utf-8",
   pdf: "application/pdf",
+  html: "text/html; charset=utf-8",
+  htm: "text/html; charset=utf-8",
+  json: "application/json; charset=utf-8",
+  jsonc: "application/json; charset=utf-8",
+  jsonl: "application/x-ndjson; charset=utf-8",
+  ndjson: "application/x-ndjson; charset=utf-8",
+  geojson: "application/geo+json; charset=utf-8",
+  ipynb: "application/x-ipynb+json; charset=utf-8",
+  csv: "text/csv; charset=utf-8",
+  tsv: "text/tab-separated-values; charset=utf-8",
+  xml: "application/xml; charset=utf-8",
+  plist: "application/xml; charset=utf-8",
+  svg: "image/svg+xml",
   png: "image/png",
   jpg: "image/jpeg",
   jpeg: "image/jpeg",
   gif: "image/gif",
   webp: "image/webp",
-  svg: "image/svg+xml",
-  ico: "image/x-icon",
   avif: "image/avif",
   bmp: "image/bmp",
+  ico: "image/x-icon",
   mp4: "video/mp4",
   webm: "video/webm",
   mov: "video/quicktime",
@@ -140,160 +254,219 @@ const MIME_MAP = Object.freeze({
   m4a: "audio/mp4",
   ogg: "audio/ogg",
   flac: "audio/flac",
-  aac: "audio/aac",
-  html: "text/html; charset=utf-8",
-  htm: "text/html; charset=utf-8",
-  json: "application/json",
-  jsonl: "application/x-ndjson",
-  ndjson: "application/x-ndjson",
-  geojson: "application/geo+json",
-  csv: "text/csv",
-  tsv: "text/tab-separated-values",
+  zip: "application/zip",
+  tar: "application/x-tar",
+  tgz: "application/gzip",
+  gz: "application/gzip",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  txt: "text/plain; charset=utf-8",
+  log: "text/plain; charset=utf-8",
 });
 
-export function fileExtension(filePath) {
-  const clean = stripLineAnchor(filePath).path;
-  const base = baseName(clean).toLowerCase();
-  const dot = base.lastIndexOf(".");
-  if (dot <= 0) return "";
-  return base.slice(dot + 1);
+export function isKnownBasename(name) {
+  const lower = String(name || "").toLowerCase();
+  if (!lower) return false;
+  if (KNOWN_BASENAMES.has(lower)) return true;
+  if (lower.startsWith("dockerfile.") || lower.startsWith("containerfile.") || lower.startsWith(".env.")) {
+    return true;
+  }
+  return false;
 }
 
-export function mimeForPath(filePath) {
-  return MIME_MAP[fileExtension(filePath)] || "application/octet-stream";
+export function fileExtension(filePath) {
+  const name = baseName(stripLineAnchor(filePath).path);
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
 }
 
 export function classifyPath(filePath) {
   const clean = stripLineAnchor(filePath).path;
-  const base = baseName(clean).toLowerCase();
-  const ext = fileExtension(clean);
-  if (ext && EXT_MAP[ext]) return EXT_MAP[ext];
-  if (KNOWN_BASENAMES.has(base)) return "code";
+  const name = baseName(clean).toLowerCase();
+  if (!name) return "unknown";
+  if (name.endsWith(".tar.gz")) return "archive";
+  if (name === ".env" || name.startsWith(".env.")) return "kv";
+  if (name.startsWith("dockerfile.") || name.startsWith("containerfile.")) return "code";
+  if (KNOWN_BASENAMES.has(name)) return "code";
+  const dot = name.lastIndexOf(".");
+  if (dot > 0) {
+    const ext = name.slice(dot + 1);
+    if (EXT_MAP[ext]) return EXT_MAP[ext];
+  }
   return "unknown";
 }
 
+export function mimeForPath(filePath) {
+  const ext = fileExtension(filePath);
+  return MIME_BY_EXT[ext] || "application/octet-stream";
+}
+
 export function baseName(filePath) {
-  const normalized = String(filePath || "").replace(/[\\/]+$/, "");
-  const parts = normalized.split(/[\\/]/).filter(Boolean);
-  return parts.at(-1) || normalized || "";
+  const clean = String(filePath || "").replace(/[\\/]+$/, "");
+  const idx = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
+  return idx >= 0 ? clean.slice(idx + 1) : clean;
 }
 
 export function dirName(filePath) {
-  const normalized = String(filePath || "").replace(/[\\/]+$/, "");
-  const idx = normalized.lastIndexOf("/");
-  if (idx <= 0) return idx === 0 ? "/" : "";
-  return normalized.slice(0, idx);
+  const clean = String(filePath || "").replace(/[\\/]+$/, "");
+  const idx = clean.lastIndexOf("/");
+  if (idx < 0) return "";
+  return idx === 0 ? "/" : clean.slice(0, idx);
 }
 
-/** Extracts `#L10`, `#L10-L20`, `:10`, `:10-20`, or `:10:5` line anchors. */
+/**
+ * Splits `#L10-L25`, `#L10C5-L25C10`, `:L10-L25`, `:10-25`, `:10:4`, `:10:4-15:2`,
+ * en-dash ranges, or ` (line 10)` / ` (lines 10-25)` from a file path.
+ */
 export function stripLineAnchor(raw) {
   const value = String(raw || "").trim();
-  const hashMatch = /^(.*?)#L(\d+)(?:-L?(\d+))?$/i.exec(value);
-  if (hashMatch) {
-    const start = Number(hashMatch[2]);
-    const end = hashMatch[3] ? Number(hashMatch[3]) : undefined;
-    return { path: hashMatch[1], line: start, endLine: end };
+  if (!value) return { path: "", line: undefined, endLine: undefined };
+
+  // Trailing prose `(line 42)` / `(lines 42-55)` inside the token.
+  const parenMatch = /^(.*?)\s*\(\s*lines?\s+(\d+)(?:\s*[-–—]\s*(\d+))?\s*\)$/i.exec(value);
+  if (parenMatch && parenMatch[1]) {
+    const line = Number(parenMatch[2]);
+    const endLine = parenMatch[3] ? Number(parenMatch[3]) : undefined;
+    return { path: parenMatch[1].trim(), line, endLine };
   }
-  // Ignore scheme colons like C:\ or file:// when looking for :line suffixes.
-  const colonMatch = /^(.*?):(\d+)(?:-(\d+)|:(\d+))?$/.exec(value);
-  if (colonMatch && colonMatch[1] && !/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
-    const start = Number(colonMatch[2]);
-    const end = colonMatch[3] ? Number(colonMatch[3]) : undefined;
-    return { path: colonMatch[1], line: start, endLine: end };
+
+  const hashMatch = /^(.*)#L(\d+)(?:C\d+)?(?:[-–—]L?(\d+)(?:C\d+)?)?$/i.exec(value);
+  if (hashMatch) {
+    const line = Number(hashMatch[2]);
+    const endLine = hashMatch[3] ? Number(hashMatch[3]) : undefined;
+    return { path: hashMatch[1], line, endLine };
+  }
+
+  // `:L10-L25`, `:10-25`, `:10:4`, `:10:4-15:2` (avoid matching `viewer://` or `file://` scheme colons).
+  const colonMatch = /^(.*?[^:/]):L?(\d+)(?::\d+)?(?:[-–—]L?(\d+)(?::\d+)?)?$/i.exec(value);
+  if (colonMatch) {
+    const line = Number(colonMatch[2]);
+    const endLine = colonMatch[3] ? Number(colonMatch[3]) : undefined;
+    return { path: colonMatch[1], line, endLine };
   }
   return { path: value, line: undefined, endLine: undefined };
 }
 
-export function isAbsoluteLocalPath(value) {
-  return /^(?:\/|~(?:\/|$))/.test(value);
+export function isAbsoluteLocalPath(raw) {
+  return /^(?:\/(?!\/)|~\/)/.test(String(raw || "").trim());
 }
 
-export function isRelativeLocalPath(value) {
-  if (!value || value.includes("\0")) return false;
+const MIME_PREFIX_RE = /^(?:application|text|image|audio|video|font|multipart|model|message)\//i;
+
+export function isRelativeLocalPath(raw) {
+  const value = String(raw || "").trim();
+  if (!value || /\s/.test(stripLineAnchor(value).path)) return false;
   if (/^[a-z][a-z0-9+.-]*:/i.test(value)) return false;
-  if (value.startsWith("#") || value.startsWith("?")) return false;
-  if (value.startsWith("./") || value.startsWith("../")) return true;
-  // Bare repo-relative path with at least one slash or known file extension.
-  if (/^[A-Za-z0-9._@-]+(?:\/[A-Za-z0-9._@+-]+)+(?::\d+(?:-\d+|:\d+)?)?(?:#L\d+(?:-L?\d+)?)?$/.test(value)) {
+  if (value.startsWith("//") || value.startsWith("#")) return false;
+  const clean = stripLineAnchor(value).path;
+  if (!clean || clean === "." || clean === "..") return false;
+  if (MIME_PREFIX_RE.test(clean) && classifyPath(clean) === "unknown") return false;
+  if (/^(?:\.\/|\.\.\/)/.test(clean)) return true;
+  if (clean.includes("/") && /^[A-Za-z0-9._@/+[\]()$-]+$/.test(clean)) {
+    const first = clean.split("/")[0].toLowerCase();
+    if (/\.(?:com|org|net|io|dev|app|ai|xyz|co|gov|edu)$/.test(first)) return false;
     return true;
   }
-  const clean = stripLineAnchor(value).path;
-  const ext = fileExtension(clean);
-  if (ext && EXT_MAP[ext] && /^[A-Za-z0-9._-]+\.[A-Za-z0-9]+$/.test(clean)) {
-    return true;
+  if (/^[A-Za-z0-9._[\]()$-]+$/.test(clean)) {
+    return classifyPath(clean) !== "unknown";
   }
   return false;
 }
 
 export function isLocalFileTarget(raw) {
   const value = String(raw || "").trim();
-  if (!value || value.includes("\0") || value.length > 2048) return false;
+  if (!value) return false;
   if (/^file:\/\//i.test(value)) return true;
   if (isAbsoluteLocalPath(value)) return true;
   return isRelativeLocalPath(value);
 }
 
+/** Strict URL check for browser navigation: only http(s), excluding Buzz synthetic changeset URLs. */
 export function isBrowsableWebUrl(raw) {
-  const value = String(raw || "").trim();
-  if (!/^https?:\/\//i.test(value)) return false;
   try {
-    const parsed = new URL(value);
+    const parsed = new URL(String(raw || "").trim());
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
     if (parsed.username || parsed.password) return false;
-    if (RESERVED_HOSTS.test(parsed.hostname)) return false;
+    if (parsed.hostname.endsWith(".invalid")) return false;
     return true;
   } catch {
     return false;
   }
 }
 
+/** Removes embedded userinfo (user:pass@) before rendering or sharing a web URL. */
 export function stripUrlCredentials(raw) {
   try {
-    const parsed = new URL(raw);
+    const parsed = new URL(String(raw || "").trim());
     parsed.username = "";
     parsed.password = "";
-    return parsed.href;
+    return parsed.toString();
   } catch {
     return String(raw || "");
   }
 }
 
-/** Normalizes POSIX path segments without touching disk. Rejects leading `..` when relative. */
-export function normalizePosixPath(rawPath) {
-  const value = String(rawPath || "").replace(/\\/g, "/");
-  const isAbs = value.startsWith("/");
-  const isHome = value === "~" || value.startsWith("~/");
-  const parts = (isHome ? value.slice(1) : value).split("/");
-  const out = [];
-  for (const part of parts) {
+/** Normalizes POSIX path segments without touching leading `/` or `~/`. */
+export function normalizePosixPath(input) {
+  const raw = String(input || "").replace(/\\/g, "/");
+  const isHome = raw.startsWith("~/");
+  const isAbs = raw.startsWith("/");
+  const body = isHome ? raw.slice(2) : isAbs ? raw.slice(1) : raw;
+  const stack = [];
+  for (const part of body.split("/")) {
     if (!part || part === ".") continue;
     if (part === "..") {
-      if (out.length > 0 && out.at(-1) !== "..") out.pop();
-      else if (!isAbs && !isHome) out.push("..");
-      continue;
+      if (stack.length > 0 && stack.at(-1) !== "..") stack.pop();
+      else if (!isAbs && !isHome) stack.push("..");
+    } else {
+      stack.push(part);
     }
-    out.push(part);
   }
-  if (isHome) return out.length ? `~/${out.join("/")}` : "~";
-  return (isAbs ? "/" : "") + out.join("/");
+  const joined = stack.join("/");
+  if (isHome) return joined ? `~/${joined}` : "~";
+  if (isAbs) return `/${joined}`;
+  return joined || ".";
+}
+
+function trimTrailingSlash(p) {
+  const norm = normalizePosixPath(p);
+  if (norm === "/") return "/";
+  return norm.replace(/\/+$/, "");
+}
+
+/** Deterministic non-cryptographic opaque workspace ref ID (`wt_...`) so chat links never leak local checkout paths. */
+export function opaqueRepoId(canonicalDir) {
+  const str = trimTrailingSlash(canonicalDir);
+  let h1 = 0xdeadbeef ^ str.length;
+  let h2 = 0x41c6ce57 ^ str.length;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  const hex = (h2 >>> 0).toString(16).padStart(8, "0") + (h1 >>> 0).toString(16).padStart(8, "0");
+  return `wt_${hex.slice(0, 12)}`;
 }
 
 /** Joins a resolved absolute root directory and a relative path, rejecting escapes. */
 export function resolveInsideRoot(rootDir, relativePath) {
-  const cleanRoot = normalizePosixPath(rootDir).replace(/\/+$/, "");
+  const cleanRoot = trimTrailingSlash(rootDir);
   const cleanRel = normalizePosixPath(relativePath);
   if (!cleanRoot || cleanRel === ".." || cleanRel.startsWith("../")) return null;
   if (cleanRel.startsWith("/") || cleanRel.startsWith("~/")) {
     return isPathInsideRoot(cleanRel, cleanRoot) ? cleanRel : null;
   }
-  const joined = normalizePosixPath(`${cleanRoot}/${cleanRel}`);
+  const joined = normalizePosixPath(cleanRoot === "/" ? `/${cleanRel}` : `${cleanRoot}/${cleanRel}`);
   return isPathInsideRoot(joined, cleanRoot) ? joined : null;
 }
 
 export function isPathInsideRoot(candidatePath, rootDir) {
-  const cand = normalizePosixPath(candidatePath).replace(/\/+$/, "");
-  const root = normalizePosixPath(rootDir).replace(/\/+$/, "");
+  const cand = trimTrailingSlash(candidatePath);
+  const root = trimTrailingSlash(rootDir);
   if (!cand || !root) return false;
+  if (root === "/") return cand.startsWith("/");
   return cand === root || cand.startsWith(`${root}/`);
 }
 
@@ -318,73 +491,40 @@ export function buildDiffTarget({ ref, repo, mode, base, head, files, file, line
   if (head) params.set("head", head);
   if (Array.isArray(files) && files.length > 0) params.set("files", files.join(","));
   if (file) params.set("file", file);
-  if (line) params.set("line", String(line));
-  const query = params.toString();
-  return query ? `${DIFF_PREFIX}?${query}` : DIFF_PREFIX;
+  if (line && Number.isFinite(Number(line)) && Number(line) > 0) params.set("line", String(line));
+  const qs = params.toString();
+  return qs ? `${DIFF_PREFIX}?${qs}` : DIFF_PREFIX;
 }
 
-/** Mints a deterministic, non-path opaque local ID for a checkout directory. */
-export function opaqueRepoId(canonicalDir) {
-  const input = normalizePosixPath(canonicalDir).replace(/\/+$/, "");
-  let h1 = 0x811c9dc5;
-  let h2 = 0x9e3779b9;
-  for (let i = 0; i < input.length; i++) {
-    const ch = input.charCodeAt(i);
-    h1 ^= ch;
-    h1 = Math.imul(h1, 0x01000193);
-    h2 ^= ch;
-    h2 = Math.imul(h2, 0x85ebca6b);
-  }
-  const hex = `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
-  return `wt_${hex.slice(0, 12)}`;
+export function buildChatDiffTarget(id) {
+  return `${CHAT_DIFF_PREFIX}/${encodeURIComponent(String(id || ""))}`;
 }
 
-export function buildFileTarget({ path, ref, root, line, endLine } = {}) {
+export function buildAttachmentTarget(id) {
+  return `${ATTACHMENT_PREFIX}/${encodeURIComponent(String(id || ""))}`;
+}
+
+export function buildFileTarget({ path, ref, line, endLine } = {}) {
   const params = new URLSearchParams();
   if (path) params.set("path", path);
   if (ref) params.set("ref", ref);
-  else if (root) params.set("root", root);
-  if (line) params.set("line", String(line));
-  if (endLine) params.set("endLine", String(endLine));
+  if (line && Number.isFinite(Number(line)) && Number(line) > 0) params.set("line", String(line));
+  if (endLine && Number.isFinite(Number(endLine)) && Number(endLine) > 0) {
+    params.set("endLine", String(endLine));
+  }
   return `${FILE_PREFIX}?${params.toString()}`;
 }
 
 export function buildBrowserTarget(url) {
-  const params = new URLSearchParams();
-  if (url) params.set("url", url);
-  return `${BROWSER_PREFIX}?${params.toString()}`;
+  const trimmed = String(url || "").trim();
+  if (!trimmed) return BROWSER_PREFIX;
+  return `${BROWSER_PREFIX}?url=${encodeURIComponent(trimmed)}`;
 }
 
-export function buildChatDiffTarget(id) {
-  return `${CHAT_DIFF_PREFIX}${encodeURIComponent(id)}`;
-}
-
-export function buildAttachmentTarget(id) {
-  return `${ATTACHMENT_PREFIX}${encodeURIComponent(id)}`;
-}
-
-/** Parses any target handled by buzz-willem-viewer into a normalized descriptor. */
-export function parseViewerTarget(raw, { allowWeb = true, allowLocal = true } = {}) {
-  const value = String(raw || "").trim();
+/** Parses any supported panel target URL into a structured discriminated union. */
+export function parseViewerTarget(rawUrl, { allowWeb = true, allowLocal = true } = {}) {
+  const value = String(rawUrl || "").trim();
   if (!value) return null;
-
-  if (value.startsWith(CHAT_DIFF_PREFIX)) {
-    try {
-      const id = decodeURIComponent(value.slice(CHAT_DIFF_PREFIX.length));
-      return id ? { kind: "chat-diff", id, raw: value } : null;
-    } catch {
-      return null;
-    }
-  }
-
-  if (value.startsWith(ATTACHMENT_PREFIX)) {
-    try {
-      const id = decodeURIComponent(value.slice(ATTACHMENT_PREFIX.length));
-      return id ? { kind: "attachment", id, raw: value } : null;
-    } catch {
-      return null;
-    }
-  }
 
   if (value === DIFF_PREFIX || value.startsWith(`${DIFF_PREFIX}?`)) {
     try {
@@ -393,23 +533,41 @@ export function parseViewerTarget(raw, { allowWeb = true, allowLocal = true } = 
       const filesRaw = q.get("files") || "";
       const files = filesRaw
         .split(",")
-        .map((item) => item.trim())
+        .map((s) => s.trim())
         .filter(Boolean);
-      const lineNum = Number(q.get("line"));
+      const lineParam = Number(q.get("line"));
       return {
         kind: "diff",
         ref: q.get("ref") || undefined,
         repo: q.get("repo") || undefined,
-        mode: q.get("mode") || undefined,
+        mode: q.get("mode") || (q.get("base") ? "branch" : "working"),
         base: q.get("base") || undefined,
         head: q.get("head") || undefined,
         files,
         file: q.get("file") || undefined,
-        line: Number.isFinite(lineNum) && lineNum > 0 ? lineNum : undefined,
+        line: Number.isFinite(lineParam) && lineParam > 0 ? lineParam : undefined,
         raw: value,
       };
     } catch {
-      return { kind: "diff", files: [], raw: value };
+      return null;
+    }
+  }
+
+  if (value.startsWith(`${CHAT_DIFF_PREFIX}/`)) {
+    try {
+      const id = decodeURIComponent(value.slice(CHAT_DIFF_PREFIX.length + 1));
+      return id ? { kind: "chat-diff", id, raw: value } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  if (value.startsWith(`${ATTACHMENT_PREFIX}/`)) {
+    try {
+      const id = decodeURIComponent(value.slice(ATTACHMENT_PREFIX.length + 1));
+      return id ? { kind: "attachment", id, raw: value } : null;
+    } catch {
+      return null;
     }
   }
 
@@ -470,219 +628,40 @@ export function parseViewerTarget(raw, { allowWeb = true, allowLocal = true } = 
   return null;
 }
 
-/** Finds clear bare local file path references in plain message prose for registerInline. */
-const INLINE_PATH_RE =
-  /(?:^|[\s([{"'`])((?:(?:~\/|\/(?:Users|home|tmp|var|opt|etc)\/|\.\/|\.\.\/)[A-Za-z0-9._@/-]+|[A-Za-z0-9._-]+\/[A-Za-z0-9._@/-]+)\.[A-Za-z0-9]{1,12}(?::\d+(?:-\d+|:\d+)?)?(?:#L\d+(?:-L?\d+)?)?)/g;
-
-export function findInlinePathRanges(text) {
-  if (!text || text.length > 16_000 || !text.includes("/") || !text.includes(".")) return [];
-  const ranges = [];
-  INLINE_PATH_RE.lastIndex = 0;
-  let match;
-  while ((match = INLINE_PATH_RE.exec(text)) !== null) {
-    const token = match[1];
-    if (!token) continue;
-    const offset = match.index + match[0].length - token.length;
-    // Skip URLs, emails, or bare domain-like prefixes (localhost/..., example.com/...).
-    const prefix = text.slice(Math.max(0, offset - 8), offset);
-    if (/(?:https?:|buzz:|nostr:|mailto:|@|\/\/)$/i.test(prefix)) continue;
-    const firstSeg = token.split("/")[0]?.toLowerCase() || "";
-    if (firstSeg === "localhost" || /\.(?:com|org|net|io|dev|app|ai|xyz|local|co|gov|edu)$/.test(firstSeg)) {
-      continue;
-    }
-    const clean = stripLineAnchor(token).path;
-    const ext = fileExtension(clean);
-    if (!ext || !EXT_MAP[ext]) continue;
-    ranges.push({ start: offset, end: offset + token.length });
-    if (ranges.length >= 24) break;
-  }
-  return ranges;
-}
-
-/** Extracts ```diff / ```patch fenced code blocks from a chat message body. */
-export function extractChatDiffs(content) {
-  if (!content || typeof content !== "string" || !content.includes("```")) return [];
-  const blocks = [];
-  const fenceRe = /```(?:diff|patch)\r?\n([\s\S]*?)```/gi;
-  let match;
-  while ((match = fenceRe.exec(content)) !== null) {
-    const patch = (match[1] || "").trim();
-    if (!patch) continue;
-    if (!/^(?:diff --git |--- |\+\+\+ |@@ )/m.test(patch)) continue;
-    blocks.push(patch);
-  }
-  return blocks;
-}
-
-/** Fast zero-allocation file count for chat patch accessories. */
-export function countPatchFiles(patchText) {
-  if (!patchText || typeof patchText !== "string") return 0;
-  let gitHeaders = 0;
-  let plusHeaders = 0;
-  let idx = 0;
-  const len = patchText.length;
-  while (idx < len) {
-    let end = patchText.indexOf("\n", idx);
-    if (end === -1) end = len;
-    if (patchText.startsWith("diff --git ", idx)) gitHeaders++;
-    else if (patchText.startsWith("+++ ", idx)) plusHeaders++;
-    idx = end + 1;
-  }
-  return gitHeaders > 0 ? gitHeaders : plusHeaders;
-}
-
-/** Extracts file names mentioned in a unified patch for counts & navigation. */
-export function summarizePatchFiles(patchText) {
-  const files = [];
-  const seen = new Set();
-  const sections = splitPatchByFile(patchText);
-  for (const section of sections) {
-    if (!section.path || seen.has(section.path)) continue;
-    seen.add(section.path);
-    files.push({
-      path: section.path,
-      status: section.status,
-      additions: section.additions,
-      deletions: section.deletions,
-      binary: section.binary,
-      patch: section.patch,
-    });
-  }
-  return files;
-}
-
-/** Splits a multi-file unified diff string into per-file sections with counts. */
-export function splitPatchByFile(patchText) {
-  const text = String(patchText || "").replace(/\r\n/g, "\n").trim();
-  if (!text) return [];
-  const lines = text.split("\n");
-  const chunks = [];
-  let current = [];
-  let hasHunk = false;
-  for (const line of lines) {
-    if (line.startsWith("diff --git ") && current.length > 0) {
-      chunks.push(current.join("\n"));
-      current = [line];
-      hasHunk = false;
-    } else if (
-      line.startsWith("--- ") &&
-      current.length > 0 &&
-      !current[0].startsWith("diff --git ") &&
-      hasHunk
-    ) {
-      chunks.push(current.join("\n"));
-      current = [line];
-      hasHunk = false;
-    } else {
-      current.push(line);
-      if (line.startsWith("@@ ")) hasHunk = true;
-    }
-  }
-  if (current.length > 0) chunks.push(current.join("\n"));
-
-  return chunks.map((chunk, idx) => {
-    const chunkLines = chunk.split("\n");
-    let oldPath = "";
-    let newPath = "";
-    let additions = 0;
-    let deletions = 0;
-    let binary = false;
-    let status = "modified";
-    let inHunk = false;
-
-    for (const line of chunkLines) {
-      if (line.startsWith("diff --git ")) {
-        const m = /^diff --git a\/(.+) b\/(.+)$/.exec(line);
-        if (m) {
-          oldPath = m[1];
-          newPath = m[2];
-        }
-      } else if (line.startsWith("new file mode ")) {
-        status = "added";
-      } else if (line.startsWith("deleted file mode ")) {
-        status = "deleted";
-      } else if (line.startsWith("rename to ")) {
-        status = "renamed";
-        newPath = line.slice("rename to ".length).trim();
-      } else if (line.startsWith("Binary files ")) {
-        binary = true;
-      } else if (!inHunk && line.startsWith("--- ")) {
-        const p = line.slice(4).split("\t")[0].trim().replace(/^a\//, "");
-        if (p === "/dev/null") status = "added";
-        else if (!oldPath) oldPath = p;
-      } else if (!inHunk && line.startsWith("+++ ")) {
-        const p = line.slice(4).split("\t")[0].trim().replace(/^b\//, "");
-        if (p === "/dev/null") status = "deleted";
-        else newPath = p;
-      } else if (line.startsWith("@@ ")) {
-        inHunk = true;
-      } else if (inHunk) {
-        if (line.startsWith("+")) additions++;
-        else if (line.startsWith("-")) deletions++;
-      }
-    }
-
-    const path = newPath && newPath !== "/dev/null" ? newPath : oldPath || `patch-${idx + 1}.diff`;
-    return { path, oldPath, status, additions, deletions, binary, patch: ensureGitHeader(chunk, path, status) };
-  });
-}
-
-export function ensureGitHeader(patchChunk, fallbackPath = "file.txt", status = "modified") {
-  const trimmed = String(patchChunk || "").trimStart();
-  if (trimmed.startsWith("diff --git ")) return trimmed;
-  const lines = trimmed.split("\n");
-  if (lines[0]?.startsWith("--- ") && lines[1]?.startsWith("+++ ")) {
-    const oldP = lines[0].slice(4).split("\t")[0].trim().replace(/^a\//, "");
-    const newP = lines[1].slice(4).split("\t")[0].trim().replace(/^b\//, "");
-    const p = newP && newP !== "/dev/null" ? newP : oldP || fallbackPath;
-    return [
-      `diff --git a/${p} b/${p}`,
-      ...(oldP === "/dev/null" ? ["new file mode 100644"] : []),
-      ...(newP === "/dev/null" ? ["deleted file mode 100644"] : []),
-      oldP === "/dev/null" ? "--- /dev/null" : `--- a/${oldP || p}`,
-      newP === "/dev/null" ? "+++ /dev/null" : `+++ b/${newP || p}`,
-      ...lines.slice(2),
-    ].join("\n");
-  }
-  return [
-    `diff --git a/${fallbackPath} b/${fallbackPath}`,
-    ...(status === "added" ? ["new file mode 100644", "--- /dev/null", `+++ b/${fallbackPath}`] : [`--- a/${fallbackPath}`, `+++ b/${fallbackPath}`]),
-    trimmed,
-  ].join("\n");
-}
-
-const BUZZ_MEDIA_PATH_RE = /\/media\/[0-9a-f]{64}\.[a-z0-9]+$/i;
 const JSON_MIME_RE = /^(?:application\/(?:json|ld\+json|geo\+json|x-ndjson|jsonl|problem\+json)|text\/json)(?:\s*;|$)/i;
 
-function cleanInlineCandidate(raw) {
-  let value = String(raw || "").trim().replace(/^<|>$/g, "");
-  while (/[.,;:!?'"`]$/.test(value)) value = value.slice(0, -1);
-  while (value.endsWith(")")) {
-    const opens = (value.match(/\(/g) || []).length;
-    const closes = (value.match(/\)/g) || []).length;
-    if (closes > opens) value = value.slice(0, -1);
-    else break;
-  }
-  return value;
-}
+const VIEWABLE_ATTACHMENT_KINDS = new Set([
+  "markdown",
+  "pdf",
+  "html",
+  "json",
+  "csv",
+  "diff",
+  "code",
+  "svg",
+  "notebook",
+  "log",
+  "xml",
+  "kv",
+  "archive",
+  "docx",
+  "xlsx",
+]);
 
-function isMediaEmbedUrl(rawUrl) {
-  try {
-    return BUZZ_MEDIA_PATH_RE.test(new URL(rawUrl).pathname);
-  } catch {
-    return false;
-  }
-}
-
-const VIEWABLE_ATTACHMENT_KINDS = new Set(["markdown", "pdf", "html", "json", "csv", "diff", "code"]);
 const MIME_TO_KIND = [
   [JSON_MIME_RE, "json"],
+  [/^application\/x-ipynb\+json(?:\s*;|$)/i, "notebook"],
   [/^text\/(?:markdown|x-markdown)(?:\s*;|$)/i, "markdown"],
   [/^application\/pdf(?:\s*;|$)/i, "pdf"],
   [/^text\/html(?:\s*;|$)/i, "html"],
-  [/^text\/(?:csv|tab-separated-values)(?:\s*;|$)/i, "csv"],
+  [/^image\/svg\+xml(?:\s*;|$)/i, "svg"],
+  [/^text\/(?:csv|tsv|tab-separated-values)(?:\s*;|$)/i, "csv"],
   [/^text\/(?:x-diff|x-patch)(?:\s*;|$)/i, "diff"],
-  [/^(?:text\/(?:plain|css|javascript|xml|yaml|x-[a-z0-9.+_-]+)|application\/(?:xml|javascript|typescript|x-yaml|yaml|toml))(?:\s*;|$)/i, "code"],
+  [/^(?:application|text)\/xml(?:\s*;|$)/i, "xml"],
+  [/^application\/(?:zip|x-zip-compressed|gzip|x-gzip|x-tar)(?:\s*;|$)/i, "archive"],
+  [/^application\/vnd\.openxmlformats-officedocument\.wordprocessingml\.document(?:\s*;|$)/i, "docx"],
+  [/^application\/vnd\.openxmlformats-officedocument\.spreadsheetml\.sheet(?:\s*;|$)/i, "xlsx"],
+  [/^(?:text\/(?:plain|css|javascript|yaml|x-[a-z0-9.+_-]+)|application\/(?:javascript|typescript|x-yaml|yaml|toml|sql|graphql|x-sh))(?:\s*;|$)/i, "code"],
 ];
 
 /** Classifies a Buzz file attachment into a supported viewer fileKind, or "" if not viewable inline. */
@@ -717,115 +696,4 @@ export function isViewableAttachment(attachment) {
 /** Returns true when a Buzz file attachment is a JSON / JSONL / NDJSON / GeoJSON file. */
 export function isJsonAttachment(attachment) {
   return classifyAttachment(attachment) === "json";
-}
-
-const OS_ABS_PATH_PREFIX_RE = /^\/(?:Users|home|tmp|var|opt|etc|Volumes|private)\//;
-
-// Local Git branch names discovered from worktrees on this machine, so they are never mislinked as GitHub repos.
-const knownLocalBranches = new Set();
-
-export function rememberLocalBranch(branch) {
-  const clean = typeof branch === "string" ? branch.trim().toLowerCase() : "";
-  if (!clean || !clean.includes("/")) return;
-  knownLocalBranches.add(clean);
-  if (knownLocalBranches.size > 500) {
-    const oldest = knownLocalBranches.values().next().value;
-    if (oldest !== undefined) knownLocalBranches.delete(oldest);
-  }
-}
-
-export function clearLocalBranches() {
-  knownLocalBranches.clear();
-}
-
-// `owner/repo` (or `owner/repo#123`) in backticks links to GitHub, except where the first segment is a
-// common folder, branch prefix, agent name, MIME type, known local branch, or surrounded by branch prose.
-const GITHUB_REPO_RE = /^([A-Za-z0-9][A-Za-z0-9-]{0,38})\/([A-Za-z0-9._-]{1,100})(?:#(\d+))?$/;
-const NOT_GITHUB_OWNERS = new Set([
-  "src", "lib", "libs", "test", "tests", "spec", "docs", "doc", "app", "apps", "packages", "pkg", "cmd",
-  "bin", "dist", "build", "out", "scripts", "public", "static", "assets", "config", "configs", "components",
-  "ui", "api", "internal", "examples", "example", "vendor", "tmp", "temp", "data", "fixtures", "node_modules",
-  "origin", "upstream", "refs", "heads", "feat", "feature", "features", "fix", "bugfix", "hotfix", "release",
-  "chore", "refactor", "perf", "ci", "revert", "wip", "exp", "experiment", "draft", "ops", "user",
-  "main", "master", "dev", "application", "text", "image", "audio", "video", "font",
-  "multipart", "model", "message", "and", "or",
-  "codex", "claude", "goose", "agent", "bot", "vader", "art", "daneel", "luke", "honey", "fizz", "pollen",
-]);
-
-const EXPLICIT_BRANCH_BEFORE_RE =
-  /(?:\b(?:branch|branches|worktree|worktrees|checkout|rebased?(?:\s+onto)?|merged?(?:\s+(?:into|from))?|pushed(?:\s+to)?|pulled(?:\s+from)?|switched(?:\s+to)?)\s*[(["']?\s*|\b[0-9a-f]{7,40}\s*[(,:–—-]\s*)$/i;
-const SOFT_BRANCH_BEFORE_RE = /(?:\b(?:on|onto|from)\s*[(["']?\s*)$/i;
-const BRANCH_AFTER_RE = /^\s*[)"']?\s*(?:branch|branches|worktree|worktrees|commits?)\b/i;
-const REPO_CONTEXT_RE =
-  /\b(?:repos?|repositor(?:y|ies)|github|cloned?|installed?|forked?|packages?|issues?|prs?|pull\s+requests?)\b/i;
-
-function looksLikeBranchContext(beforeText, afterText) {
-  const before = typeof beforeText === "string" ? beforeText.slice(-64) : "";
-  const after = typeof afterText === "string" ? afterText.slice(0, 32) : "";
-  if (EXPLICIT_BRANCH_BEFORE_RE.test(before) || BRANCH_AFTER_RE.test(after)) return true;
-  if (!SOFT_BRANCH_BEFORE_RE.test(before)) return false;
-  const currentSentence = before.split(/[.!?\n]/).pop() || "";
-  return !REPO_CONTEXT_RE.test(currentSentence);
-}
-
-/** The GitHub URL for a backticked `owner/repo` (or `owner/repo#123`), or null. */
-export function githubRepoUrl(candidate, { beforeText = "", afterText = "" } = {}) {
-  const match = GITHUB_REPO_RE.exec(candidate);
-  if (!match) return null;
-  const [, owner, rawRepo, issueNum] = match;
-  const repo = rawRepo.replace(/\.git$/i, "");
-  if (!repo || repo === "." || repo === "..") return null;
-  // A repo segment with a known file extension reads as a path (`docs/README.md`).
-  if (classifyPath(rawRepo) !== "unknown") return null;
-  // Explicit `owner/repo#123` shorthand always resolves to GitHub.
-  if (issueNum) return `https://github.com/${owner}/${repo}/issues/${issueNum}`;
-  if (NOT_GITHUB_OWNERS.has(owner.toLowerCase())) return null;
-  if (knownLocalBranches.has(`${owner}/${repo}`.toLowerCase())) return null;
-  if (looksLikeBranchContext(beforeText, afterText)) return null;
-  return `https://github.com/${owner}/${repo}`;
-}
-
-export function resolveBacktickTarget(rawText, { allowLocal = true, beforeText = "", afterText = "" } = {}) {
-  if (typeof rawText !== "string") return null;
-  if (rawText.includes("\n") || rawText.includes("\r")) return null;
-  const candidate = cleanInlineCandidate(rawText);
-  if (!candidate || candidate.length < 3 || candidate.length > 1024) return null;
-
-  if (isBrowsableWebUrl(candidate) && !isMediaEmbedUrl(candidate)) {
-    const cleanUrl = stripUrlCredentials(candidate);
-    return {
-      kind: "browser",
-      target: buildBrowserTarget(cleanUrl),
-      title: cleanUrl,
-    };
-  }
-
-  // Resolve backticked `owner/repo` to GitHub regardless of allowLocal since it opens a web URL.
-  const github = githubRepoUrl(candidate, { beforeText, afterText });
-  if (github) {
-    return { kind: "browser", target: buildBrowserTarget(github), title: github };
-  }
-
-  const parsed = parseViewerTarget(candidate, { allowWeb: false, allowLocal });
-  if (!parsed) return null;
-
-  if (parsed.kind === "file") {
-    // Reject regex literals (`/^[a-z]+$/i`), comments (`// ...`), slash commands (`/help`),
-    // and API routes (`/api/v1/users`) that are not real local filesystem paths.
-    if (candidate.startsWith("/")) {
-      if (candidate.startsWith("//") || /^\/[\^*[(\s]/.test(candidate)) return null;
-      if (parsed.fileKind === "unknown" && !OS_ABS_PATH_PREFIX_RE.test(candidate)) return null;
-    } else if (
-      parsed.fileKind === "unknown" &&
-      !/^(?:~\/|\.\/|\.\.\/|file:\/\/|viewer:\/\/)/i.test(candidate)
-    ) {
-      return null;
-    }
-  }
-  return {
-    kind: parsed.kind,
-    target: candidate,
-    title: candidate,
-    parsed,
-  };
 }

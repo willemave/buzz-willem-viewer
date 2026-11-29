@@ -1,19 +1,32 @@
-import {
-  disposeHighlighter,
-  FileDiff,
-  getFiletypeFromFileName,
-  getSharedHighlighter,
-  parsePatchFiles,
-  preloadHighlighter,
-} from "@pierre/diffs";
-import { ensureGitHeader } from "./targets.js";
-
-export { disposeHighlighter };
+import { baseName, ensureGitHeader } from "./targets.js";
 
 const PIERRE_THEME = Object.freeze({
   light: "pierre-light",
   dark: "pierre-dark",
 });
+
+let pierreMod = null;
+let pierreModPromise = null;
+
+/** Lazy-loads @pierre/diffs on first diff/code highlight so Buzz startup skips ~320 KiB of eager module eval. */
+async function loadPierre() {
+  if (pierreMod) return pierreMod;
+  if (!pierreModPromise) {
+    pierreModPromise = import("./pierre-entry.js").then((mod) => {
+      pierreMod = mod;
+      return mod;
+    });
+  }
+  return pierreModPromise;
+}
+
+export function disposeHighlighter() {
+  try {
+    pierreMod?.disposeHighlighter?.();
+  } catch {
+    // Ignore disposal errors when highlighter was never initialized.
+  }
+}
 
 /**
  * Maps every supported filetype / extension to the exact canonical Shiki grammar ID
@@ -31,19 +44,40 @@ const CANONICAL_LANG = Object.freeze({
   mjs: "tsx",
   cjs: "tsx",
   json: "json",
-  jsonc: "json",
+  jsonc: "jsonc",
+  json5: "jsonc",
   jsonl: "json",
   ndjson: "json",
   geojson: "json",
+  har: "json",
+  sarif: "json",
+  webmanifest: "json",
   css: "css",
   scss: "css",
   less: "css",
   html: "html",
   htm: "html",
-  xml: "html",
-  svg: "html",
+  xhtml: "html",
+  svelte: "html",
+  vue: "html",
+  astro: "html",
+  xml: "xml",
+  svg: "xml",
+  plist: "xml",
+  xsl: "xml",
+  xslt: "xml",
+  csproj: "xml",
+  xcscheme: "xml",
+  storyboard: "xml",
+  xib: "xml",
+  xaml: "xml",
   python: "python",
   py: "python",
+  pyi: "python",
+  pyw: "python",
+  bzl: "python",
+  star: "python",
+  bazel: "python",
   rust: "rust",
   rs: "rust",
   go: "go",
@@ -52,31 +86,89 @@ const CANONICAL_LANG = Object.freeze({
   sh: "shellscript",
   bash: "shellscript",
   zsh: "shellscript",
+  fish: "shellscript",
   yaml: "yaml",
   yml: "yaml",
   toml: "toml",
+  lock: "toml",
   sql: "sql",
+  ddl: "sql",
+  dml: "sql",
+  psql: "sql",
   diff: "diff",
   patch: "diff",
   swift: "swift",
+  dockerfile: "docker",
+  docker: "docker",
+  mk: "make",
+  mak: "make",
+  make: "make",
+  makefile: "make",
+  ini: "ini",
+  cfg: "ini",
+  conf: "ini",
+  properties: "ini",
+  xcconfig: "ini",
+  env: "dotenv",
+  dotenv: "dotenv",
+  log: "log",
+  proto: "proto",
+  prisma: "prisma",
+  kt: "kotlin",
+  kts: "kotlin",
+  kotlin: "kotlin",
+  tf: "hcl",
+  tfvars: "hcl",
+  hcl: "hcl",
+  graphql: "graphql",
+  gql: "graphql",
+  java: "java",
+  gradle: "java",
+});
+
+const BASENAME_LANG = Object.freeze({
+  dockerfile: "docker",
+  containerfile: "docker",
+  makefile: "make",
+  gnumakefile: "make",
+  justfile: "make",
+  ".env": "dotenv",
+  ".bashrc": "shellscript",
+  ".zshrc": "shellscript",
+  ".bash_profile": "shellscript",
+  ".zprofile": "shellscript",
+  ".gitconfig": "ini",
+  ".editorconfig": "ini",
+  "cargo.lock": "toml",
+  "uv.lock": "toml",
+  "poetry.lock": "toml",
+  "tsconfig.json": "jsonc",
+  "jsconfig.json": "jsonc",
 });
 
 export function resolveSupportedLang(filePath) {
-  const ext = String(filePath || "")
-    .split(".")
-    .pop()
-    ?.toLowerCase();
-  if (ext && CANONICAL_LANG[ext]) return CANONICAL_LANG[ext];
-  try {
-    const detected = getFiletypeFromFileName(filePath || "file.txt");
-    if (detected && CANONICAL_LANG[detected]) return CANONICAL_LANG[detected];
-  } catch {
-    // Fall back to plain text.
+  const raw = String(filePath || "");
+  const name = baseName(raw).toLowerCase();
+  if (BASENAME_LANG[name]) return BASENAME_LANG[name];
+  if (name.startsWith("dockerfile.") || name.startsWith("containerfile.")) return "docker";
+  if (name.startsWith(".env.")) return "dotenv";
+  const dot = name.lastIndexOf(".");
+  if (dot > 0) {
+    const ext = name.slice(dot + 1);
+    if (CANONICAL_LANG[ext]) return CANONICAL_LANG[ext];
+  }
+  if (pierreMod?.getFiletypeFromFileName) {
+    try {
+      const detected = pierreMod.getFiletypeFromFileName(raw || "file.txt");
+      if (detected && CANONICAL_LANG[detected]) return CANONICAL_LANG[detected];
+    } catch {
+      // Fall back to plain text.
+    }
   }
   return "text";
 }
 
-export function detectColorMode() {
+function detectColorMode() {
   if (typeof document === "undefined") return "dark";
   return document.documentElement.dataset.colorMode === "light" ? "light" : "dark";
 }
@@ -133,13 +225,15 @@ export async function highlightCodeLines(code, filePath, themeType, { onProgress
   const lang = resolveSupportedLang(filePath);
   if (lang === "text" || code.length > 120_000) return null;
   try {
+    const { getSharedHighlighter } = await loadPierre();
+    if (isCancelled?.()) return null;
+    const themeName = themeType === "light" ? PIERRE_THEME.light : PIERRE_THEME.dark;
     const highlighter = await getSharedHighlighter({
-      themes: [PIERRE_THEME.light, PIERRE_THEME.dark],
+      themes: [themeName],
       langs: [lang],
       preferredHighlighter: "shiki-js",
     });
     if (isCancelled?.()) return null;
-    const themeName = themeType === "light" ? PIERRE_THEME.light : PIERRE_THEME.dark;
     const normalized = code.replace(/\r\n/g, "\n");
     const allLines = normalized.split("\n");
     if (allLines.length <= HIGHLIGHT_CHUNK_LINES) {
@@ -223,7 +317,7 @@ function annotationsForFile(list, fileName, multiFile) {
   return list.filter((ann) => !ann?.metadata?.filePath || ann.metadata.filePath === fileName);
 }
 
-/** React component wrapping @pierre/diffs core FileDiff without bundling React. */
+/** React component wrapping @pierre/diffs core FileDiff without bundling React or eagerly loading Pierre on startup. */
 export function createPierreDiffView(React) {
   const h = React.createElement;
 
@@ -238,96 +332,97 @@ export function createPierreDiffView(React) {
     onSelectRef.current = onSelectLines;
     const hasSelectHandler = Boolean(onSelectLines);
     const themeType = useColorMode(React);
+    const themeTypeRef = React.useRef(themeType);
+    themeTypeRef.current = themeType;
     const [failed, setFailed] = React.useState(false);
-
-    const parsedFiles = React.useMemo(() => {
-      if (!patch || !patch.trim()) return [];
-      try {
-        const normalized = ensureGitHeader(patch, filePath || "diff.txt");
-        const parsed = parsePatchFiles(normalized).flatMap((entry) => entry.files || []);
-        return parsed.map((file) => ({
-          ...file,
-          lang: resolveSupportedLang(file.name || filePath),
-        }));
-      } catch {
-        return null;
-      }
-    }, [patch, filePath]);
 
     React.useEffect(() => {
       setFailed(false);
       const container = containerRef.current;
-      if (!container || !parsedFiles || parsedFiles.length === 0) return;
+      if (!container || !patch || !patch.trim()) return undefined;
 
       let disposed = false;
       const instances = [];
       container.innerHTML = "";
 
-      const langs = [...new Set(parsedFiles.map((f) => f.lang || "text"))];
-      preloadHighlighter({
-        themes: [PIERRE_THEME.light, PIERRE_THEME.dark],
-        langs,
-        preferredHighlighter: "shiki-js",
-      })
-        .catch(() => {})
-        .then(() => {
+      loadPierre()
+        .then(async (mod) => {
           if (disposed || !containerRef.current) return;
-          try {
-            for (const fileDiff of parsedFiles) {
-              const slot = document.createElement("div");
-              slot.className = "bwv-pierre-slot";
-              container.appendChild(slot);
+          const normalized = ensureGitHeader(patch, filePath || "diff.txt");
+          const parsedFiles = mod
+            .parsePatchFiles(normalized)
+            .flatMap((entry) => entry.files || [])
+            .map((file) => ({
+              ...file,
+              lang: resolveSupportedLang(file.name || filePath),
+            }));
+          if (parsedFiles.length === 0) return;
 
-              const handleSelect = (range) => {
-                const callback = onSelectRef.current;
-                if (!range || !callback) return;
-                const start = Math.min(range.start, range.end ?? range.start);
-                const end = Math.max(range.start, range.end ?? range.start);
-                const lineRange = end > start ? `L${start}-L${end}` : `L${start}`;
-                const quote = extractPatchLineText(fileDiff, range);
-                callback({
-                  filePath: fileDiff.name || filePath || "",
-                  lineRange,
-                  start,
-                  end,
-                  side: range.side || "additions",
-                  quote,
+          const langs = [...new Set(parsedFiles.map((f) => f.lang || "text"))];
+          await mod
+            .preloadHighlighter({
+              themes: [PIERRE_THEME.light, PIERRE_THEME.dark],
+              langs,
+              preferredHighlighter: "shiki-js",
+            })
+            .catch(() => {});
+          if (disposed || !containerRef.current) return;
+
+          for (const fileDiff of parsedFiles) {
+            const slot = document.createElement("div");
+            slot.className = "bwv-pierre-slot";
+            container.appendChild(slot);
+
+            const handleSelect = (range) => {
+              const callback = onSelectRef.current;
+              if (!range || !callback) return;
+              const start = Math.min(range.start, range.end ?? range.start);
+              const end = Math.max(range.start, range.end ?? range.start);
+              const lineRange = end > start ? `L${start}-L${end}` : `L${start}`;
+              const quote = extractPatchLineText(fileDiff, range);
+              callback({
+                filePath: fileDiff.name || filePath || "",
+                lineRange,
+                start,
+                end,
+                side: range.side || "additions",
+                quote,
+              });
+            };
+
+            const instance = new mod.FileDiff({
+              theme: PIERRE_THEME,
+              themeType: themeTypeRef.current,
+              diffStyle,
+              overflow: "scroll",
+              disableFileHeader: parsedFiles.length === 1,
+              enableLineSelection: hasSelectHandler,
+              enableGutterUtility: hasSelectHandler,
+              onGutterUtilityClick: handleSelect,
+              renderAnnotation: (annotation) => renderAnnotationRef.current?.(annotation),
+              onLineNumberClick: (info) => {
+                if (!onSelectRef.current || !info?.lineNumber) return;
+                handleSelect({
+                  start: info.lineNumber,
+                  end: info.lineNumber,
+                  side: info.annotationSide || "additions",
                 });
-              };
-
-              const instance = new FileDiff({
-                theme: PIERRE_THEME,
-                themeType,
-                diffStyle,
-                overflow: "scroll",
-                disableFileHeader: parsedFiles.length === 1,
-                enableLineSelection: hasSelectHandler,
-                enableGutterUtility: hasSelectHandler,
-                onGutterUtilityClick: handleSelect,
-                renderAnnotation: (annotation) => renderAnnotationRef.current?.(annotation),
-                onLineNumberClick: (info) => {
-                  if (!onSelectRef.current || !info?.lineNumber) return;
-                  handleSelect({
-                    start: info.lineNumber,
-                    end: info.lineNumber,
-                    side: info.annotationSide || "additions",
-                  });
-                },
-              });
-              const targetName = fileDiff.name || filePath || "";
-              instance.render({
-                fileDiff,
-                containerWrapper: slot,
-                lineAnnotations: annotationsForFile(annotationsRef.current, targetName, parsedFiles.length > 1),
-              });
-              instances.push({ instance, fileName: targetName });
-            }
-          } catch {
-            if (!disposed) setFailed(true);
+              },
+            });
+            const targetName = fileDiff.name || filePath || "";
+            instance.render({
+              fileDiff,
+              containerWrapper: slot,
+              lineAnnotations: annotationsForFile(annotationsRef.current, targetName, parsedFiles.length > 1),
+            });
+            instances.push({ instance, fileName: targetName });
           }
+          instancesRef.current = instances;
+        })
+        .catch(() => {
+          if (!disposed) setFailed(true);
         });
 
-      instancesRef.current = instances;
       return () => {
         disposed = true;
         instancesRef.current = [];
@@ -340,7 +435,18 @@ export function createPierreDiffView(React) {
         }
         if (container) container.innerHTML = "";
       };
-    }, [parsedFiles, diffStyle, themeType, filePath, hasSelectHandler]);
+    }, [patch, filePath, diffStyle, hasSelectHandler]);
+
+    // Switch light/dark theme in place without tearing down or re-highlighting mounted diffs.
+    React.useEffect(() => {
+      for (const { instance } of instancesRef.current) {
+        try {
+          instance.setThemeType?.(themeType);
+        } catch {
+          // Ignore theme updates on disposed diff instances.
+        }
+      }
+    }, [themeType]);
 
     // Comment annotations follow the comments without re-rendering the diff.
     React.useEffect(() => {
@@ -358,7 +464,7 @@ export function createPierreDiffView(React) {
     if (!patch || !patch.trim()) {
       return h("div", { className: "bwv-empty" }, "No changes to display.");
     }
-    if (parsedFiles === null || failed) {
+    if (failed) {
       return h(
         "pre",
         { className: "bwv-raw-diff", tabIndex: 0, role: "region", "aria-label": "Raw diff" },

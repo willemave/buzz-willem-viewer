@@ -3,10 +3,12 @@
 // right edge. One store per file; text comments re-anchor by quote after each
 // render, line comments by line number.
 
+import { CODE_ROW_HEIGHT_PX } from "./CodeView.js";
+
 const QUOTE_CONTEXT = 32;
 const PILL_GAP_PX = 6;
 const POPOVER_WIDTH_PX = 300;
-const CODE_ROW_HEIGHT_PX = 20;
+const MAX_COMMENT_STORES = 60;
 
 // ---------------------------------------------------------------- store
 
@@ -34,6 +36,7 @@ function createStore(fileKey) {
         }
       };
     },
+    hasListeners: () => listeners.size > 0,
     snapshot: () => state,
     /** Adds a comment and opens it for writing, pruning any previous empty draft. */
     add(anchor) {
@@ -43,7 +46,26 @@ function createStore(fileKey) {
       return id;
     },
     update(id, patch) {
-      set({ comments: state.comments.map((c) => (c.id === id ? { ...c, ...patch } : c)) });
+      let changed = false;
+      const nextComments = state.comments.map((c) => {
+        if (c.id !== id) return c;
+        const merged = { ...c, ...patch };
+        if (merged.note !== c.note || merged.status !== c.status) changed = true;
+        return merged;
+      });
+      if (changed) set({ comments: nextComments });
+    },
+    /** Atomically marks a batch of comments sent in one store notification. */
+    markSent(ids) {
+      const idSet = new Set(ids);
+      if (idSet.size === 0) return;
+      let changed = false;
+      const nextComments = state.comments.map((c) => {
+        if (!idSet.has(c.id) || c.status === "sent" || !c.note.trim()) return c;
+        changed = true;
+        return { ...c, status: "sent" };
+      });
+      if (changed) set({ comments: nextComments });
     },
     remove(id) {
       set({
@@ -67,19 +89,35 @@ function createStore(fileKey) {
   return store;
 }
 
-/** The comment store for one file, kept for the session. */
+/** The comment store for one file, kept bounded for the session. */
 export function commentStore(fileKey) {
   let store = stores.get(fileKey);
   if (!store) {
+    if (stores.size >= MAX_COMMENT_STORES) {
+      for (const [key, candidate] of stores.entries()) {
+        if (stores.size < MAX_COMMENT_STORES) break;
+        if (candidate.hasListeners()) continue;
+        const cs = candidate.snapshot().comments;
+        if (cs.length === 0 || cs.every((c) => c.status === "sent")) {
+          stores.delete(key);
+        }
+      }
+    }
     store = createStore(fileKey);
     stores.set(fileKey, store);
   }
   return store;
 }
 
-/** Clears all session comment stores on plugin unload. */
+/** Clears all session comment stores and CSS highlights on plugin unload. */
 export function clearAllCommentStores() {
   stores.clear();
+  const registry = globalThis.CSS?.highlights;
+  if (registry) {
+    for (const name of Object.values(HIGHLIGHT_NAMES)) {
+      registry.get(name)?.clear?.();
+    }
+  }
 }
 
 export function useComments(React, fileKey) {
@@ -146,11 +184,11 @@ function offsetWithin(root, container, offset) {
   return range.toString().length;
 }
 
-function rangeFromOffsets(root, start, end) {
+function rangeFromOffsets(root, start, end, cachedNodes) {
   const range = root.ownerDocument.createRange();
   let seen = 0;
   let started = false;
-  for (const node of textNodes(root)) {
+  for (const node of cachedNodes || textNodes(root)) {
     const length = node.data.length;
     if (!started && start <= seen + length) {
       range.setStart(node, start - seen);
@@ -163,6 +201,22 @@ function rangeFromOffsets(root, start, end) {
     seen += length;
   }
   return null;
+}
+
+function sameMarkers(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].id !== b[i].id || a[i].status !== b[i].status || Math.abs(a[i].ratio - b[i].ratio) > 0.001) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function samePopover(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return Math.abs(a.top - b.top) < 0.5 && Math.abs(a.left - b.left) < 0.5;
 }
 
 // ---------------------------------------------------------------- highlights
@@ -248,11 +302,12 @@ export function createCommentKit(React) {
         for (const range of owned) for (const set of Object.values(sets ?? {})) set.delete(range);
         owned.clear();
         rangesRef.current = new Map();
-        const text = textNodes(root).map((node) => node.data).join("");
+        const nodes = textNodes(root);
+        const text = nodes.map((node) => node.data).join("");
         for (const comment of comments) {
           if (comment.kind !== "text") continue;
           const at = locateQuote(text, comment.quote);
-          const range = at && rangeFromOffsets(root, at.start, at.end);
+          const range = at && rangeFromOffsets(root, at.start, at.end, nodes);
           if (!range) continue;
           rangesRef.current.set(comment.id, range);
           const state = comment.id === activeId ? "active" : comment.status === "sent" ? "sent" : "draft";
@@ -307,13 +362,17 @@ export function createCommentKit(React) {
           : active
             ? { top: 12, left: Math.max(8, surfaceBox.width - POPOVER_WIDTH_PX - 22) }
             : null;
-        setLayout((prev) => ({ ...prev, markers, popover }));
+        setLayout((prev) =>
+          sameMarkers(prev.markers, markers) && samePopover(prev.popover, popover)
+            ? prev
+            : { ...prev, markers, popover },
+        );
       };
       const schedule = () => {
         if (!frame) frame = requestAnimationFrame(measure);
       };
       measure();
-      const needsScrollTracking = Boolean(activeId) || mode === "diff";
+      const needsScrollTracking = Boolean(activeId);
       if (needsScrollTracking) {
         el.addEventListener("scroll", schedule, { passive: true });
       }
@@ -516,20 +575,27 @@ export function createCommentKit(React) {
     noteRef.current = note;
     const mountedRef = React.useRef(true);
 
+    const deletedRef = React.useRef(false);
+
     React.useEffect(() => {
       mountedRef.current = true;
+      deletedRef.current = false;
       ref.current?.querySelector("textarea")?.focus();
       return () => {
         mountedRef.current = false;
+        // Flush any unsaved typing when switching active comment or unmounting.
+        if (!deletedRef.current) {
+          store.update(comment.id, { note: noteRef.current });
+        }
       };
-    }, []);
+    }, [comment.id, store]);
 
     // Keep the note when focus or the pointer leaves; an empty note is dropped.
     React.useEffect(() => {
       const outside = (event) => {
         if (ref.current?.contains(event.target)) return;
+        if (!deletedRef.current) store.update(comment.id, { note: noteRef.current });
         if (event.target.closest?.(".bwv-comment-marker, .bwv-comment-pill, .bwv-diff-annotation")) return;
-        store.update(comment.id, { note: noteRef.current });
         store.close();
       };
       document.addEventListener("pointerdown", outside, true);
@@ -580,10 +646,9 @@ export function createCommentKit(React) {
         value: note,
         placeholder: "Add a comment…",
         "aria-label": "Comment text",
-        onChange: (event) => {
-          const next = event.target.value;
-          setNote(next);
-          store.update(comment.id, { note: next });
+        onChange: (event) => setNote(event.target.value),
+        onBlur: () => {
+          if (!deletedRef.current) store.update(comment.id, { note: noteRef.current });
         },
         onKeyDown: (event) => {
           if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
@@ -596,7 +661,18 @@ export function createCommentKit(React) {
         "div",
         { className: "bwv-row" },
         h("span", { className: "bwv-muted bwv-grow" }, comment.status === "sent" ? "Sent to chat" : "⌘↵ to add · Esc keeps it"),
-        h("button", { type: "button", className: "bwv-btn", onClick: () => store.remove(comment.id) }, "Delete"),
+        h(
+          "button",
+          {
+            type: "button",
+            className: "bwv-btn",
+            onClick: () => {
+              deletedRef.current = true;
+              store.remove(comment.id);
+            },
+          },
+          "Delete",
+        ),
         h(
           "button",
           { type: "button", className: "bwv-btn bwv-btn-primary", disabled: !note.trim() || sending, onClick: () => void submit() },
@@ -643,7 +719,7 @@ export function createCommentKit(React) {
               setSending(true);
               try {
                 if (await send(unsent)) {
-                  for (const comment of unsent) store.update(comment.id, { status: "sent" });
+                  store.markSent(unsent.map((c) => c.id));
                 }
               } catch {
                 // Keep comments unsent if delivery rejects.

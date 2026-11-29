@@ -42,14 +42,22 @@ export function computeCodeWindow({
 export function createCodeView(React) {
   const h = React.createElement;
 
-  return function CodeView({ lines, tokens, anchorLine, anchorEndLine, onSelectLines, commented }) {
+  function CodeViewInner({ lines, tokens, anchorLine, anchorEndLine, onSelectLines, commented }) {
     const scrollRef = React.useRef(null);
+    const scrollRafRef = React.useRef(0);
     const lastClickedLineRef = React.useRef(0);
     const pendingAnchorRef = React.useRef(null);
 
     React.useEffect(() => {
       lastClickedLineRef.current = 0;
     }, [lines]);
+
+    React.useEffect(
+      () => () => {
+        if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
+      },
+      [],
+    );
     const [viewportHeight, setViewportHeight] = React.useState(DEFAULT_VIEWPORT_HEIGHT_PX);
     const [scrollState, setScrollState] = React.useState(() => ({
       scrollTop:
@@ -200,15 +208,22 @@ export function createCodeView(React) {
         className: "bwv-scroll bwv-scroll-flush",
         onScroll: (e) => {
           pendingAnchorRef.current = null;
-          const nextTop = e.currentTarget.scrollTop;
-          setScrollState((prev) =>
-            Math.abs(prev.scrollTop - nextTop) >= CODE_ROW_HEIGHT_PX
-              ? { scrollTop: nextTop, hasScrolled: true }
-              : prev,
-          );
+          const target = e.currentTarget;
+          if (scrollRafRef.current) return;
+          scrollRafRef.current = requestAnimationFrame(() => {
+            scrollRafRef.current = 0;
+            const nextTop = target.scrollTop;
+            setScrollState((prev) =>
+              Math.abs(prev.scrollTop - nextTop) >= CODE_ROW_HEIGHT_PX
+                ? { scrollTop: nextTop, hasScrolled: true }
+                : prev,
+            );
+          });
         },
       },
       h("table", { className: "bwv-code-table" }, h("tbody", null, rows)),
     );
-  };
+  }
+
+  return React.memo ? React.memo(CodeViewInner) : CodeViewInner;
 }

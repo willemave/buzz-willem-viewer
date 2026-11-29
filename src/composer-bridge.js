@@ -333,7 +333,7 @@ export function formatCommentBlock({
   if (kind === "diff" || kind === "file") {
     const loc = safeLabel(lineRange ? `${filePath}:${lineRange}` : filePath);
     if (loc) {
-      const link = url ? `[${loc}](${url})` : `\`${loc}\``;
+      const link = cleanUrl ? `[${loc}](${cleanUrl})` : `\`${loc}\``;
       lines.push(`**Comment on ${link}**`);
     }
   } else if (cleanUrl) {

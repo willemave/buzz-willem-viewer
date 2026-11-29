@@ -20,9 +20,9 @@ const STATUS_LETTER = Object.freeze({
  * Pure responsive diff workspace shared by GitDiffPanel and StaticDiffPanel.
  * Shows all changed files stacked in the main view by default with per-file and bulk expand/collapse.
  */
-export function createDiffWorkspace(React, deps) {
+export function createDiffWorkspace(React, sharedIcons) {
   const h = React.createElement;
-  const icons = createIcons(React);
+  const icons = sharedIcons?.copy ? sharedIcons : createIcons(React);
   const PierreDiffView = createPierreDiffView(React);
   const { CommentSurface, CommentSummary } = createCommentKit(React);
 
@@ -39,7 +39,7 @@ export function createDiffWorkspace(React, deps) {
     onOpenFile,
     onOpenSystem,
     onRequestPatch,
-    scrollRef,
+    observeSection,
     registerSectionRef,
   }) {
     const sectionRef = React.useRef(null);
@@ -53,7 +53,7 @@ export function createDiffWorkspace(React, deps) {
       [file.path, registerSectionRef],
     );
 
-    // Load expanded patches eagerly for the top files and lazily as lower files approach the viewport.
+    // Load expanded patches eagerly for the top files and lazily via one shared IntersectionObserver for lower files.
     React.useEffect(() => {
       if (collapsed || file.binary || !onRequestPatch || patchState) return undefined;
       if (index < EAGER_DIFF_FILES || typeof IntersectionObserver !== "function") {
@@ -61,19 +61,9 @@ export function createDiffWorkspace(React, deps) {
         return undefined;
       }
       const el = sectionRef.current;
-      if (!el) return undefined;
-      const observer = new IntersectionObserver(
-        (entries) => {
-          if (entries.some((entry) => entry.isIntersecting)) {
-            observer.disconnect();
-            onRequestPatch(file);
-          }
-        },
-        { root: scrollRef.current || null, rootMargin: "300px 0px" },
-      );
-      observer.observe(el);
-      return () => observer.disconnect();
-    }, [collapsed, file, index, onRequestPatch, patchState, scrollRef]);
+      if (!el || !observeSection) return undefined;
+      return observeSection(el, file);
+    }, [collapsed, file, index, observeSection, onRequestPatch, patchState]);
 
     const handleFileLines = React.useCallback(
       (sel) => onSelectLines({ ...sel, filePath: file.path }),
@@ -317,6 +307,44 @@ export function createDiffWorkspace(React, deps) {
       else fileRefs.current.delete(path);
     }, []);
 
+    // One shared IntersectionObserver across all off-screen file sections instead of N observers.
+    const ioRef = React.useRef(null);
+    const ioTargetsRef = React.useRef(new Map());
+    const onRequestPatchRef = React.useRef(onRequestPatch);
+    onRequestPatchRef.current = onRequestPatch;
+
+    React.useEffect(() => {
+      if (typeof IntersectionObserver !== "function") return undefined;
+      const observer = new IntersectionObserver(
+        (entries) => {
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            const file = ioTargetsRef.current.get(entry.target);
+            if (!file) continue;
+            observer.unobserve(entry.target);
+            ioTargetsRef.current.delete(entry.target);
+            onRequestPatchRef.current?.(file);
+          }
+        },
+        { root: scrollRef.current || null, rootMargin: "300px 0px" },
+      );
+      ioRef.current = observer;
+      for (const el of ioTargetsRef.current.keys()) observer.observe(el);
+      return () => {
+        observer.disconnect();
+        if (ioRef.current === observer) ioRef.current = null;
+      };
+    }, [commentScope]);
+
+    const observeSection = React.useCallback((el, file) => {
+      ioTargetsRef.current.set(el, file);
+      ioRef.current?.observe(el);
+      return () => {
+        ioTargetsRef.current.delete(el);
+        ioRef.current?.unobserve(el);
+      };
+    }, []);
+
     const alignScrollTarget = React.useCallback((path) => {
       const scroller = scrollRef.current;
       const targetEl = fileRefs.current.get(path);
@@ -532,7 +560,7 @@ export function createDiffWorkspace(React, deps) {
           formatCommentBlock({
             kind: "diff",
             title: compareLabel,
-            url: linkForFile ? linkForFile(comment.filePath) : shareableLink,
+            url: linkForFile ? linkForFile(comment.filePath, comment.lines?.[0]) : shareableLink,
             filePath: comment.filePath,
             lineRange: lineRangeLabel(comment.lines),
             quote: comment.quote?.exact,
@@ -626,7 +654,7 @@ export function createDiffWorkspace(React, deps) {
             onOpenFile,
             onOpenSystem,
             onRequestPatch,
-            scrollRef,
+            observeSection,
             registerSectionRef,
           }),
         ),
