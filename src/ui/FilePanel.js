@@ -2,12 +2,19 @@ import { openInSystemApp, writeClipboard } from "../composer-bridge.js";
 import {
   collectChannelFolders,
   discoverWorktrees,
+  findFileBySuffix,
   findFileInRepos,
   findFileInRepositoryWorktrees,
   getRepositoryFolders,
+  getWorkspaceFolders,
   MAX_REPOSITORY_FOLDERS,
 } from "../git.js";
-import { canonicalizeRoots, discoverWorkspaceRoots, readApprovedLocalFile } from "../safe-fs.js";
+import {
+  canonicalizeRoots,
+  discoverWorkspaceRoots,
+  readApprovedLocalFile,
+  resolveTrustedChannelFolders,
+} from "../safe-fs.js";
 import {
   baseName,
   buildFileTarget,
@@ -23,6 +30,12 @@ import {
 import { createApprovalCards } from "./ApprovalCard.js";
 import { createDocumentStage, formatBytes } from "./DocumentView.js";
 import { createIcons } from "./icons.js";
+
+const LOAD_WORKTREES_OPTION = "__bwv_load_worktrees__";
+
+function targetKey(root, relPath) {
+  return `${root}\0${relPath}`;
+}
 
 export function createFilePanel(React, deps) {
   const h = React.createElement;
@@ -47,6 +60,8 @@ export function createFilePanel(React, deps) {
       () => (channelFolders ? channelFolders.versionFor(conversation.channelId) : 0),
       () => 0,
     );
+    const channelFoldersVersionRef = React.useRef(channelFoldersVersion);
+    channelFoldersVersionRef.current = channelFoldersVersion;
 
     const fileKind = parsed.fileKind || classifyPath(parsed.path);
     const isAbs = isAbsoluteLocalPath(parsed.path);
@@ -59,8 +74,12 @@ export function createFilePanel(React, deps) {
     const initialRoot = initialRootRef.current;
 
     const [roots, setRoots] = React.useState([]);
+    const [quickRoots, setQuickRoots] = React.useState([]);
+    const [rootsLoading, setRootsLoading] = React.useState(false);
     const [rootsLoaded, setRootsLoaded] = React.useState(false);
-    const [selectedRoot, setSelectedRoot] = React.useState(initialRoot);
+    const rootsRef = React.useRef([]);
+    rootsRef.current = roots;
+    const [userSelectedRoot, setUserSelectedRoot] = React.useState(initialRoot);
     const userPickedRootRef = React.useRef(false);
     const [unresolvedRef, setUnresolvedRef] = React.useState(false);
     const [resolvedPath, setResolvedPath] = React.useState("");
@@ -74,6 +93,18 @@ export function createFilePanel(React, deps) {
     const copiedTimerRef = React.useRef(null);
     const mountedRef = React.useRef(true);
 
+    const activeRepoRoot = matchedFile?.dir || userSelectedRoot;
+    const activeRelPath = matchedFile?.path || parsed.path;
+    const activeRepoRootRef = React.useRef(activeRepoRoot);
+    activeRepoRootRef.current = activeRepoRoot;
+
+    // Retry failed lookups only when channelFoldersVersion advances after a failed attempt.
+    const failedAtChannelVersionRef = React.useRef(null);
+    const [channelRetryTick, setChannelRetryTick] = React.useState(0);
+    const unresolvedAtChannelVersionRef = React.useRef(null);
+    const [refRetryTick, setRefRetryTick] = React.useState(0);
+    const discoveryRef = React.useRef({ key: "", host: null, git: null, promise: null });
+
     React.useEffect(() => {
       mountedRef.current = true;
       return () => {
@@ -82,207 +113,164 @@ export function createFilePanel(React, deps) {
       };
     }, []);
 
-    const retryChannelVersion = error ? channelFoldersVersion : 0;
-
-    // 1. Discover workspace roots (or canonicalize folders for absolute paths).
     React.useEffect(() => {
-      let cancelled = false;
+      discoveryRef.current = { key: "", host: null, git: null, promise: null };
       setRootsLoaded(false);
-      (async () => {
-        const { folders, repoFolders } = await collectChannelFolders({
-          ctx,
-          host,
-          channelId: conversation.channelId,
-          scope: conversation.scope,
+      setRootsLoading(false);
+    }, [conversation.channelId, conversation.scope, approvedRoots, extraRoots, host, git]);
+
+    React.useEffect(() => {
+      const failedAt = failedAtChannelVersionRef.current;
+      if (failedAt !== null && error && channelFoldersVersion > failedAt) {
+        failedAtChannelVersionRef.current = null;
+        setChannelRetryTick((n) => n + 1);
+      }
+    }, [channelFoldersVersion, error]);
+
+    React.useEffect(() => {
+      const failedAt = unresolvedAtChannelVersionRef.current;
+      if (failedAt !== null && unresolvedRef && channelFoldersVersion > failedAt) {
+        unresolvedAtChannelVersionRef.current = null;
+        setRefRetryTick((n) => n + 1);
+      }
+    }, [channelFoldersVersion, unresolvedRef]);
+
+    // Shared on-demand worktree discovery used by unresolved refs, cold misses, and the picker.
+    const ensureWorkspaceRoots = React.useCallback(
+      (seedRootOverride) => {
+        if (isAbs) return Promise.resolve({ roots: [], matchedRefDir: "" });
+        const seedRoot = seedRootOverride ?? (initialRoot || activeRepoRootRef.current);
+        const key = JSON.stringify([
+          conversation.channelId,
+          conversation.scope,
+          explicitRef,
+          seedRoot,
           approvedRoots,
           extraRoots,
-          channelFolders,
-        });
-        if (isAbs) {
-          const canonical = await canonicalizeRoots(host, folders);
-          if (cancelled) return;
-          setRoots(canonical.map((dir) => ({ dir, label: baseName(dir) })));
-          setRootsLoaded(true);
-          return;
+          channelFoldersVersionRef.current,
+        ]);
+        const cur = discoveryRef.current;
+        if (cur.promise && cur.key === key && cur.host === host && cur.git === git) {
+          return cur.promise;
         }
-        const result = await discoverWorkspaceRoots({
-          host,
-          git,
-          folders,
-          approvedRoots,
-          extraRoots,
-          trustedRoots: repoFolders,
-          initialRoot,
-          requestedRef: explicitRef,
-          discoverWorktrees,
-          repoRegistry,
-        });
-        if (cancelled) return;
-        setRoots(result.roots);
-        if (explicitRef) {
+        setRootsLoading(true);
+        const promise = (async () => {
+          const { folders, repoFolders } = await collectChannelFolders({
+            ctx,
+            host,
+            channelId: conversation.channelId,
+            scope: conversation.scope,
+            approvedRoots,
+            extraRoots,
+            channelFolders,
+          });
+          return discoverWorkspaceRoots({
+            host,
+            git,
+            folders,
+            approvedRoots,
+            extraRoots,
+            trustedRoots: repoFolders,
+            initialRoot: seedRoot,
+            requestedRef: explicitRef,
+            discoverWorktrees,
+            repoRegistry,
+          });
+        })()
+          .then((result) => {
+            if (mountedRef.current && discoveryRef.current.promise === promise) {
+              setRoots(result.roots);
+              setRootsLoaded(true);
+              setRootsLoading(false);
+            }
+            return result;
+          })
+          .catch((err) => {
+            if (mountedRef.current && discoveryRef.current.promise === promise) {
+              discoveryRef.current = { key: "", host: null, git: null, promise: null };
+              setRootsLoading(false);
+            }
+            throw err;
+          });
+        discoveryRef.current = { key, host, git, promise };
+        return promise;
+      },
+      [
+        isAbs,
+        conversation.channelId,
+        conversation.scope,
+        explicitRef,
+        initialRoot,
+        approvedRoots,
+        extraRoots,
+        host,
+        git,
+        ctx,
+        channelFolders,
+        repoRegistry,
+      ],
+    );
+
+    // 1. Resolve unresolved explicit wt_ refs immediately; never auto-enumerate worktrees after a normal open.
+    React.useEffect(() => {
+      if (isAbs || !explicitRef || initialRoot || userPickedRootRef.current) return undefined;
+      let cancelled = false;
+      const startChannelVersion = channelFoldersVersionRef.current;
+      unresolvedAtChannelVersionRef.current = null;
+      ensureWorkspaceRoots("")
+        .then((result) => {
+          if (cancelled) return;
           if (result.matchedRefDir) {
-            setSelectedRoot(result.matchedRefDir);
+            if (!userPickedRootRef.current) {
+              setUserSelectedRoot(result.matchedRefDir);
+            }
             setUnresolvedRef(false);
-          } else if (!initialRoot && !userPickedRootRef.current) {
-            setSelectedRoot("");
+          } else if (!userPickedRootRef.current) {
+            setUserSelectedRoot("");
+            unresolvedAtChannelVersionRef.current = startChannelVersion;
             setUnresolvedRef(true);
           }
-        } else {
-          setUnresolvedRef(false);
-          if (result.roots.length > 0) {
-            setSelectedRoot((prev) => prev || result.roots[0].dir);
+        })
+        .catch(() => {
+          if (!cancelled && !userPickedRootRef.current) {
+            unresolvedAtChannelVersionRef.current = startChannelVersion;
+            setUnresolvedRef(true);
           }
-        }
-        setRootsLoaded(true);
-      })().catch(() => {
-        if (!cancelled) setRootsLoaded(true);
-      });
+        });
       return () => {
         cancelled = true;
       };
-    }, [
-      conversation.channelId,
-      conversation.scope,
-      isAbs,
-      explicitRef,
-      initialRoot,
-      retryChannelVersion,
-      host,
-      git,
-      approvedRoots,
-      extraRoots,
-      repoRegistry,
-      channelFolders,
-      ctx,
-    ]);
+    }, [isAbs, explicitRef, initialRoot, refRetryTick, ensureWorkspaceRoots]);
 
-    // 2. Read file with fast workspace-index lookup, a/b diff-prefix retry, and single-pass autoApprove.
+    // 2. Read file directly without waiting on bulk worktree enumeration, preserving explicit ref, picker, and Canvas precedence.
     React.useEffect(() => {
-      if (!isAbs && unresolvedRef && !selectedRoot) {
-        setLoading(false);
+      if (!isAbs && explicitRef && !userSelectedRoot) {
+        if (unresolvedRef) setLoading(false);
         return undefined;
       }
-      if (!rootsLoaded && !selectedRoot) return undefined;
 
       let cancelled = false;
+      const startChannelVersion = channelFoldersVersionRef.current;
+      const isStrictTarget = !isAbs && Boolean(explicitRef || userPickedRootRef.current || (parsed.root && userSelectedRoot));
+      failedAtChannelVersionRef.current = null;
       setLoading(true);
       setError("");
       setSystemOpenError("");
       setPendingApproval(null);
       setMatchedFile(null);
 
-      const readOpts = {
-        host,
-        git,
-        roots,
-        approvedRoots,
-        extraRoots,
-      };
+      const tryReadPath = async (rawPath, activeRoot, customRoots) =>
+        readApprovedLocalFile({
+          host,
+          git,
+          roots: customRoots || rootsRef.current,
+          approvedRoots,
+          extraRoots,
+          rawPath,
+          activeRoot,
+        });
 
-      const tryReadPath = async (rawPath, activeRoot) =>
-        readApprovedLocalFile({ ...readOpts, rawPath, activeRoot });
-
-      (async () => {
-        const primaryRoot = selectedRoot || roots[0]?.dir;
-        const strippedDiffPath = !isAbs && /^[ab]\//.test(parsed.path) ? parsed.path.slice(2) : "";
-
-        // Fast O(1) resolution via per-channel workspace repo index before disk probes or git fanout.
-        // Skip when the user explicitly switched roots or the link specifies a root.
-        if (!isAbs && !explicitRef && !parsed.root && !userPickedRootRef.current && repoIndex) {
-          const indexed = repoIndex.lookup(conversation.channelId)?.resolveFile(parsed.path);
-          if (indexed) {
-            try {
-              const res = await tryReadPath(indexed.path, indexed.dir);
-              if (cancelled) return;
-              if (res.status === "needs-approval") {
-                if (settingsStore.autoApprove(res.approvalRoot)) return;
-                setPendingApproval({ root: res.approvalRoot, path: res.path });
-                setBytes(null);
-                setLoading(false);
-                return;
-              }
-              if (res.status === "ok") {
-                setMatchedFile(indexed);
-                setResolvedPath(res.path);
-                setBytes(res.bytes);
-                setLoading(false);
-                return;
-              }
-            } catch {
-              // Fall through to standard resolution if indexed entry moved.
-            }
-          }
-        }
-
-        let res;
-        try {
-          res = await tryReadPath(parsed.path, primaryRoot);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (isAbs || explicitRef || /^Blocked\b/i.test(msg)) throw err;
-
-          // Retry with leading git diff `a/` or `b/` stripped inside the current root.
-          if (strippedDiffPath && primaryRoot) {
-            try {
-              res = await tryReadPath(strippedDiffPath, primaryRoot);
-              if (res.status === "ok") {
-                if (cancelled) return;
-                setMatchedFile({ dir: primaryRoot, path: strippedDiffPath });
-                setResolvedPath(res.path);
-                setBytes(res.bytes);
-                setLoading(false);
-                return;
-              }
-            } catch {
-              // Continue to repo search.
-            }
-          }
-
-          // Bare or unrooted relative path: search known repos, Buzz's repositories folder, then linked worktrees.
-          const candidatePath = strippedDiffPath || parsed.path;
-          const knownDirs = [
-            selectedRoot,
-            ...roots.map((r) => r.dir),
-            ...repoRegistry.dirs(),
-            ...extraRoots,
-            ...approvedRoots,
-          ].filter(Boolean);
-          let found = await findFileInRepos(git, knownDirs, candidatePath, { host });
-          if (!found && !cancelled) {
-            const known = new Set(knownDirs);
-            const allRepoDirs = await getRepositoryFolders(host, conversation.scope);
-            const repoDirs = allRepoDirs.filter((dir) => !known.has(dir));
-            if (candidatePath.includes("/")) {
-              found = await findFileInRepos(git, repoDirs, candidatePath, {
-                host,
-                exactOnly: true,
-                maxRepos: MAX_REPOSITORY_FOLDERS,
-              });
-              if (!found && !cancelled && allRepoDirs.length > 0) {
-                found = await findFileInRepositoryWorktrees(git, host, allRepoDirs, candidatePath, {
-                  excludeDirs: [...knownDirs, ...allRepoDirs],
-                });
-              }
-            }
-            if (!found && !cancelled) {
-              found = await findFileInRepos(git, repoDirs, candidatePath, {
-                maxRepos: MAX_REPOSITORY_FOLDERS,
-                includeUntrackedGlob: false,
-              });
-            }
-          }
-          if (cancelled) throw err;
-          if (!found) {
-            throw /^No workspace folder/.test(msg)
-              ? new Error(`Couldn't find ${parsed.path} in this chat's workspace or in your repositories folder.`)
-              : err;
-          }
-          repoRegistry.refFor(found.dir);
-          channelFolders?.remember(conversation.channelId, found.dir, { trusted: true });
-          setMatchedFile(found);
-          res = await tryReadPath(found.path, found.dir);
-        }
-
+      const applyReadResult = (res, matched) => {
         if (cancelled) return;
         if (res.status === "needs-approval") {
           if (settingsStore.autoApprove(res.approvalRoot)) return;
@@ -291,11 +279,210 @@ export function createFilePanel(React, deps) {
           setLoading(false);
           return;
         }
+        if (matched) {
+          const canonicalDir = res.approvalRoot || matched.dir;
+          if (canonicalDir) repoRegistry.refFor(canonicalDir);
+          setMatchedFile({ dir: canonicalDir, path: matched.path });
+        }
         setResolvedPath(res.path);
         setBytes(res.bytes);
         setLoading(false);
+      };
+
+      const rememberCheckout = (dir) => {
+        if (!dir) return;
+        repoRegistry.refFor(dir);
+        channelFolders?.remember(conversation.channelId, dir, { trusted: true });
+      };
+
+      const syncQuickRoots = (dirs) => {
+        if (cancelled) return;
+        const unique = [...new Set(dirs.filter(Boolean))];
+        if (unique.length <= 1) return;
+        setQuickRoots((prev) => {
+          if (prev.length === unique.length && prev.every((item, i) => item.dir === unique[i])) {
+            return prev;
+          }
+          return unique.map((dir) => ({ dir, label: baseName(dir) }));
+        });
+      };
+
+      (async () => {
+        if (isAbs) {
+          const { folders } = await collectChannelFolders({
+            ctx,
+            host,
+            channelId: conversation.channelId,
+            scope: conversation.scope,
+            approvedRoots,
+            extraRoots,
+            channelFolders,
+          });
+          const rawAbsRoots = [...new Set([...rootsRef.current.map((r) => r.dir), ...folders].filter(Boolean))];
+          const canonical = rawAbsRoots.length > 0 ? await canonicalizeRoots(host, rawAbsRoots) : [];
+          const absRoots = canonical.map((dir) => ({ dir, label: baseName(dir) }));
+          const res = await tryReadPath(parsed.path, undefined, absRoots);
+          applyReadResult(res, null);
+          return;
+        }
+
+        const strippedDiffPath = /^[ab]\//.test(parsed.path) ? parsed.path.slice(2) : "";
+
+        // Strict target: explicit wt_ ref, parsed.root, or user's dropdown selection.
+        if (isStrictTarget) {
+          const strictRoot = userSelectedRoot;
+          try {
+            const res = await tryReadPath(parsed.path, strictRoot);
+            if (!cancelled && res.status === "ok" && userPickedRootRef.current) {
+              rememberCheckout(res.approvalRoot || strictRoot);
+            }
+            applyReadResult(res, { dir: strictRoot, path: parsed.path });
+            return;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (explicitRef || /^Blocked\b/i.test(msg)) throw err;
+            if (strippedDiffPath && strictRoot) {
+              const res = await tryReadPath(strippedDiffPath, strictRoot);
+              if (!cancelled && res.status === "ok" && userPickedRootRef.current) {
+                rememberCheckout(res.approvalRoot || strictRoot);
+              }
+              applyReadResult(res, { dir: strictRoot, path: strippedDiffPath });
+              return;
+            }
+            throw err;
+          }
+        }
+
+        // Relative path precedence: Canvas/extraRoots first, then trusted remembered checkouts.
+        const canvasFolders = await getWorkspaceFolders(ctx, conversation.channelId, extraRoots);
+        const channelEntries = channelFolders ? channelFolders.entries(conversation.channelId) : [];
+        const rememberedDirs = channelEntries.filter((entry) => entry?.trusted && entry.path).map((entry) => entry.path);
+        const observedEntries = channelEntries.filter((entry) => !entry?.trusted && entry?.path);
+
+        const fastRoots = [...new Set([userSelectedRoot, ...canvasFolders, ...rememberedDirs].filter(Boolean))];
+        syncQuickRoots(fastRoots);
+        const triedTargets = new Set();
+        let firstError = null;
+
+        const tryCandidate = async (dir, path, remember) => {
+          const key = targetKey(dir, path);
+          if (triedTargets.has(key)) return false;
+          triedTargets.add(key);
+          try {
+            const res = await tryReadPath(path, dir);
+            if (cancelled) return true;
+            if (remember && res.status === "ok") rememberCheckout(res.approvalRoot || dir);
+            applyReadResult(res, { dir, path });
+            return true;
+          } catch (err) {
+            if (/^Blocked\b/i.test(err?.message || String(err))) throw err;
+            firstError ??= err;
+            return false;
+          }
+        };
+
+        const tryDirectInRoots = async (dirs, remember = false) => {
+          const paths = strippedDiffPath ? [parsed.path, strippedDiffPath] : [parsed.path];
+          for (const dir of dirs) {
+            for (const path of paths) {
+              if (cancelled || await tryCandidate(dir, path, remember)) return true;
+            }
+          }
+          return false;
+        };
+
+        if (await tryDirectInRoots(fastRoots)) return;
+
+        // Try trusted paths mentioned in channel messages before falling back to repo searches.
+        let repoFoldersCache = null;
+        const loadRepoFolders = async () => {
+          if (repoFoldersCache === null) {
+            repoFoldersCache = await getRepositoryFolders(host, conversation.scope);
+          }
+          return repoFoldersCache;
+        };
+
+        let observedDirs = [];
+        if (observedEntries.length > 0 && !cancelled) {
+          const ownerPubkey = ctx?.relay?.snapshot?.()?.viewer || "";
+          observedDirs = await resolveTrustedChannelFolders({
+            host,
+            entries: observedEntries,
+            approvedRoots,
+            extraRoots,
+            repoFolders: await loadRepoFolders(),
+            ownerPubkey,
+          });
+          syncQuickRoots([...fastRoots, ...observedDirs]);
+          if (await tryDirectInRoots(observedDirs, true)) return;
+        }
+
+        const indexed = repoIndex?.lookup(conversation.channelId)?.resolveFile(parsed.path);
+        if (indexed && !cancelled && await tryCandidate(indexed.dir, indexed.path, true)) return;
+
+        if (cancelled) return;
+
+        // Cold miss: await trusted chat worktree discovery (shared with the picker) before broader community search.
+        const chatDirs = [...fastRoots, ...observedDirs];
+        const discovered = chatDirs.length ? await ensureWorkspaceRoots().catch(() => null) : null;
+        if (cancelled) return;
+        const discoveredDirs = (discovered?.roots || rootsRef.current).map((r) => r.dir).filter(Boolean);
+
+        // Bare or unrooted relative path: exact passes across known dirs, top-level repos, and linked worktrees
+        // complete before any untracked suffix glob on a multi-segment path.
+        const candidatePath = strippedDiffPath || parsed.path;
+        const knownDirs = [
+          ...new Set(
+            [
+              ...fastRoots,
+              ...observedDirs,
+              ...discoveredDirs,
+              ...repoRegistry.dirs(),
+              ...extraRoots,
+              ...approvedRoots,
+            ].filter(Boolean),
+          ),
+        ];
+        const multiSegment = candidatePath.includes("/");
+        let found = multiSegment
+          ? await findFileInRepos(git, knownDirs, candidatePath, { host, exactOnly: true })
+          : await findFileBySuffix(git, knownDirs, candidatePath);
+        if (!found && !cancelled) {
+          const known = new Set(knownDirs);
+          const allRepoDirs = await loadRepoFolders();
+          const repoDirs = allRepoDirs.filter((dir) => !known.has(dir));
+          if (multiSegment) {
+            found = await findFileInRepos(git, repoDirs, candidatePath, { host, exactOnly: true });
+            if (!found && !cancelled) {
+              const wtRepos = [...new Set([...chatDirs, ...allRepoDirs])];
+              found = await findFileInRepositoryWorktrees(git, host, wtRepos, candidatePath, {
+                excludeDirs: [...knownDirs, ...allRepoDirs],
+              });
+            }
+            if (!found && !cancelled) found = await findFileBySuffix(git, knownDirs, candidatePath);
+          }
+          if (!found && !cancelled) {
+            found = await findFileBySuffix(git, repoDirs, candidatePath, { maxRepos: MAX_REPOSITORY_FOLDERS });
+          }
+          if (!found && !cancelled) {
+            found = await findFileBySuffix(git, knownDirs, candidatePath, { includeUntracked: true });
+          }
+        }
+        if (cancelled) return;
+        if (!found) {
+          if (firstError && (fastRoots.length > 0 || observedDirs.length > 0)) {
+            throw firstError;
+          }
+          throw new Error(`Couldn't find ${parsed.path} in this chat's workspace or in your repositories folder.`);
+        }
+        const res = await tryReadPath(found.path, found.dir);
+        if (!cancelled && res.status === "ok") rememberCheckout(res.approvalRoot || found.dir);
+        applyReadResult(res, found);
       })().catch((err) => {
         if (!cancelled) {
+          if (!isStrictTarget) {
+            failedAtChannelVersionRef.current = startChannelVersion;
+          }
           setError(err instanceof Error ? err.message : String(err));
           setBytes(null);
           setLoading(false);
@@ -307,12 +494,13 @@ export function createFilePanel(React, deps) {
       };
     }, [
       parsed.path,
+      parsed.root,
       isAbs,
       explicitRef,
       unresolvedRef,
-      selectedRoot,
-      roots,
-      rootsLoaded,
+      userSelectedRoot,
+      channelRetryTick,
+      ensureWorkspaceRoots,
       host,
       git,
       approvedRoots,
@@ -323,10 +511,8 @@ export function createFilePanel(React, deps) {
       repoIndex,
       channelFolders,
       settingsStore,
+      ctx,
     ]);
-
-    const activeRepoRoot = matchedFile?.dir || selectedRoot;
-    const activeRelPath = matchedFile?.path || parsed.path;
 
     const openDocumentLink = React.useCallback(
       (href) => {
@@ -391,14 +577,14 @@ export function createFilePanel(React, deps) {
       : [activeRepoRoot ? baseName(activeRepoRoot) : "", activeRelPath].filter(Boolean).join("/");
 
     const overrideBody =
-      !isAbs && unresolvedRef && !selectedRoot
+      !isAbs && unresolvedRef && !userSelectedRoot
         ? h(UnresolvedRefCard, {
             refId: explicitRef,
             targetPath: parsed.path,
             roots,
             onSelectRoot: (dir) => {
               userPickedRootRef.current = true;
-              setSelectedRoot(dir);
+              setUserSelectedRoot(dir);
               setUnresolvedRef(false);
             },
           })
@@ -440,24 +626,55 @@ export function createFilePanel(React, deps) {
       ),
     );
 
-    const headerLeadingActions =
-      !isAbs && roots.length > 1
+    const loadWorktreesForPicker = () => {
+      void ensureWorkspaceRoots().catch(() => {});
+    };
+
+    const basePickerRoots = roots.length > 0 ? roots : quickRoots;
+    const pickerRoots =
+      activeRepoRoot && !basePickerRoots.some((r) => r.dir === activeRepoRoot)
+        ? [{ dir: activeRepoRoot, label: baseName(activeRepoRoot) }, ...basePickerRoots]
+        : basePickerRoots;
+
+    const headerLeadingActions = !isAbs
+      ? pickerRoots.length > 1
         ? h(
             "select",
             {
               className: "bwv-select",
               "aria-label": "Workspace root",
-              value: selectedRoot,
+              value: activeRepoRoot,
               onChange: (e) => {
+                if (e.target.value === LOAD_WORKTREES_OPTION) {
+                  loadWorktreesForPicker();
+                  return;
+                }
                 userPickedRootRef.current = true;
-                setSelectedRoot(e.target.value);
+                setUserSelectedRoot(e.target.value);
                 setUnresolvedRef(false);
               },
             },
-            !selectedRoot ? h("option", { value: "" }, "Select checkout…") : null,
-            roots.map((r) => h("option", { key: r.dir, value: r.dir }, r.label)),
+            !activeRepoRoot ? h("option", { value: "" }, "Select checkout…") : null,
+            pickerRoots.map((r) => h("option", { key: r.dir, value: r.dir }, r.label)),
+            !rootsLoaded
+              ? h("option", { value: LOAD_WORKTREES_OPTION }, rootsLoading ? "Loading checkouts…" : "More checkouts…")
+              : null,
           )
-        : null;
+        : activeRepoRoot && !rootsLoaded && !loading && !pendingApproval
+          ? h(
+              "button",
+              {
+                type: "button",
+                className: "bwv-btn bwv-btn-ghost",
+                "aria-label": "Load checkouts",
+                title: "Load linked worktrees and other checkouts",
+                disabled: rootsLoading,
+                onClick: loadWorktreesForPicker,
+              },
+              rootsLoading ? "Loading…" : "Checkouts",
+            )
+          : null
+      : null;
 
     const headerTrailingActions = h(
       React.Fragment,

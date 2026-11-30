@@ -346,6 +346,8 @@ export function createDocumentStage(React, deps) {
         getLines: () => (lines.length > 0 ? lines : text ? text.replace(/\r\n/g, "\n").split("\n") : []),
       });
 
+    const commentedMap = React.useMemo(() => commentedLines(comments, activeId), [comments, activeId]);
+
     const renderCodeView = () =>
       h(CodeView, {
         lines,
@@ -353,7 +355,7 @@ export function createDocumentStage(React, deps) {
         anchorLine,
         anchorEndLine,
         onSelectLines: handleSelectCodeLines,
-        commented: commentedLines(comments, activeId),
+        commented: commentedMap,
       });
 
     const renderBody = () => {

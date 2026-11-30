@@ -129,6 +129,16 @@ export function inferRepositoriesRoot(canonicalRepoFolders) {
 }
 
 /**
+ * Buzz lists real child directories of the canonical repositories folder. Use
+ * those paths directly for discovery. Each candidate and file is still checked
+ * when used. Re-resolving the full listing costs one native call per checkout.
+ */
+export function repositoryDiscoveryRoots(repoFolders) {
+  const parent = inferRepositoriesRoot(repoFolders);
+  return parent ? [parent] : repoFolders;
+}
+
+/**
  * Resolves absolute paths observed in a channel's messages into canonical local
  * directories, keeping only directories trusted via explicit selection, signed-in
  * owner authorship, approved/extra roots, or Buzz's configured repositories folder.
@@ -142,14 +152,8 @@ export async function resolveTrustedChannelFolders({
   ownerPubkey = "",
 }) {
   if (!Array.isArray(entries) || entries.length === 0) return [];
-  const [canonicalApproved, canonicalRepoFolders] = await Promise.all([
-    canonicalizeRoots(host, [...approvedRoots, ...extraRoots]),
-    canonicalizeRoots(host, repoFolders),
-  ]);
-  const repoParent = inferRepositoriesRoot(canonicalRepoFolders);
-  const trustedRoots = repoParent
-    ? [...canonicalApproved, ...canonicalRepoFolders, repoParent]
-    : [...canonicalApproved, ...canonicalRepoFolders];
+  const canonicalApproved = await canonicalizeRoots(host, [...approvedRoots, ...extraRoots]);
+  const trustedRoots = [...canonicalApproved, ...repositoryDiscoveryRoots(repoFolders)];
 
   const resolvedList = await Promise.all(
     entries.map(async (entry) => {
@@ -199,15 +203,11 @@ export async function discoverWorkspaceRoots({
   repoRegistry,
 }) {
   const rawFolders = initialRoot ? [initialRoot, ...folders] : [...folders];
-  const [canonicalFolders, canonicalApproved, canonicalTrusted] = await Promise.all([
+  const [canonicalFolders, canonicalApproved] = await Promise.all([
     canonicalizeRoots(host, rawFolders),
     canonicalizeRoots(host, [...approvedRoots, ...extraRoots]),
-    canonicalizeRoots(host, trustedRoots),
   ]);
-  const trustedParent = inferRepositoriesRoot(canonicalTrusted);
-  const discoveryAllowed = trustedParent
-    ? [...canonicalApproved, ...canonicalTrusted, trustedParent]
-    : [...canonicalApproved, ...canonicalTrusted];
+  const discoveryAllowed = [...canonicalApproved, ...repositoryDiscoveryRoots(trustedRoots)];
 
   const byDir = new Map();
   const approvedFolders = [];

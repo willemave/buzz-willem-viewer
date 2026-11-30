@@ -1,11 +1,14 @@
 import { collectChannelFolders, gitDirArg } from "./git.js";
-import { canonicalizeRoots, inferRepositoriesRoot } from "./safe-fs.js";
+import { canonicalizeRoots, repositoryDiscoveryRoots } from "./safe-fs.js";
 import { baseName, isPathInsideRoot, normalizePosixPath, rememberLocalBranch } from "./targets.js";
 
 const INDEX_TTL_MS = 60_000;
 const MAX_CHANNELS = 20;
 const MAX_REPOS_PER_CHANNEL = 12;
-const MAX_FILES_PER_REPO = 50_000;
+const MAX_FILES_PER_REPO = 200_000;
+const MAX_CACHED_FILES = 350_000;
+const MAX_CACHED_REPOS = 32;
+const MAX_UNTRACKED_SCAN_FILES = 50_000;
 
 /** Extracts `owner/repo` from a GitHub HTTPS or SSH remote URL, or returns "". */
 export function parseGitHubRemote(remoteUrl) {
@@ -18,131 +21,190 @@ export function parseGitHubRemote(remoteUrl) {
   return m ? `${m[1]}/${m[2]}` : "";
 }
 
-function stripDiffPrefix(relPath) {
-  return relPath.replace(/^[ab]\//, "");
+/** Keep only whole NUL-delimited paths when Git hits the output limit. */
+async function listPaths(git, dir, flags, limit, maxFiles) {
+  const { stdout, truncated } = await git(["-C", dir, "ls-files", "-z", ...flags], {
+    limit,
+    timeoutMs: 5000,
+    allowTruncate: true,
+  });
+  const end = stdout.lastIndexOf("\0");
+  const paths = end > 0 ? stdout.slice(0, end).split("\0", maxFiles) : [];
+  return { paths, truncated: truncated || paths.length === maxFiles };
 }
 
-function createIndexSnapshot(exactPaths, byBasename, localBranches, githubRepos) {
+async function indexCheckout(git, top, head) {
+  const [tracked, branches, remote] = await Promise.all([
+    listPaths(git, top, ["--cached"], 16 * 1024 * 1024, MAX_FILES_PER_REPO),
+    git(["-C", top, "for-each-ref", "--format=%(refname:short)", "refs/heads"], {
+      limit: 256 * 1024,
+      timeoutMs: 3000,
+    }).catch(() => ""),
+    git(["-C", top, "remote", "get-url", "origin"], { limit: 4096, timeoutMs: 2000 }).catch(() => ""),
+  ]);
+  let paths = tracked.paths;
+  let complete = false;
+  if (!tracked.truncated && paths.length < MAX_UNTRACKED_SCAN_FILES) {
+    // Walking untracked files in large worktrees can take seconds. Exact-path
+    // lookup still finds new files there on click.
+    const untracked = await listPaths(
+      git, top, ["--others", "--exclude-standard"],
+      4 * 1024 * 1024, MAX_UNTRACKED_SCAN_FILES - paths.length,
+    ).catch(() => null);
+    if (untracked) {
+      paths = paths.concat(untracked.paths);
+      complete = !untracked.truncated;
+    }
+  }
+  const names = new Map();
+  for (const path of paths) {
+    const name = baseName(path);
+    const matches = names.get(name);
+    if (matches) matches.push(path);
+    else names.set(name, [path]);
+  }
   return {
-    exactPaths,
-    byBasename,
-    localBranches,
-    githubRepos,
-    primaryGitHubRepo: githubRepos[0] || "",
-    hasFile(candidate) {
-      const clean = normalizePosixPath(String(candidate || "").replace(/^\.\//, ""));
-      if (!clean) return false;
-      if (exactPaths.has(clean)) return true;
-      const stripped = stripDiffPrefix(clean);
-      if (stripped !== clean && exactPaths.has(stripped)) return true;
-      if (!clean.includes("/")) return byBasename.has(clean);
-      const matches = byBasename.get(baseName(clean));
-      if (!matches) return false;
-      return matches.some((m) => m.path === clean || m.path === stripped || m.path.endsWith(`/${clean}`) || m.path.endsWith(`/${stripped}`));
-    },
-    resolveFile(candidate) {
-      const clean = normalizePosixPath(String(candidate || "").replace(/^\.\//, ""));
-      if (!clean) return null;
-      const stripped = stripDiffPrefix(clean);
-      if (exactPaths.has(clean)) return { dir: exactPaths.get(clean), path: clean };
-      if (stripped !== clean && exactPaths.has(stripped)) {
-        return { dir: exactPaths.get(stripped), path: stripped };
-      }
-      const matches = byBasename.get(baseName(clean));
-      if (!matches || matches.length === 0) return null;
-      const exact = matches.find((m) => m.path === clean) || (stripped !== clean ? matches.find((m) => m.path === stripped) : null);
-      if (exact) return exact;
-      if (clean.includes("/")) {
-        const suffix =
-          matches.find((m) => m.path.endsWith(`/${clean}`)) ||
-          (stripped !== clean ? matches.find((m) => m.path.endsWith(`/${stripped}`)) : null);
-        return suffix || null;
-      }
-      // Prefer shortest repo-relative path for bare filenames.
-      return matches[0];
-    },
-    isLocalBranch(name) {
-      const clean = String(name || "").trim().toLowerCase();
-      return Boolean(clean && localBranches.has(clean));
-    },
+    top,
+    names,
+    head,
+    complete,
+    size: paths.length,
+    branches: branches.trim().split("\n").filter(Boolean),
+    githubRepo: parseGitHubRemote(remote),
+    at: Date.now(),
   };
 }
 
-/**
- * Lightweight per-channel workspace index warmed asynchronously with 1× ls-files,
- * 1× for-each-ref, and 1× remote get-url per workspace repo. Provides O(1) synchronous
- * lookups for bare filenames, branch disambiguation, and PR #123 links.
- */
+/** A chat keeps checkout order. Multiple chats can share the same bounded index of filenames. */
+function createIndexSnapshot(dirs, checkouts, contextMetadata, allIncluded) {
+  const branches = new Set();
+  let primaryGitHubRepo = "";
+  for (const checkout of contextMetadata) {
+    if (!primaryGitHubRepo && checkout?.githubRepo) primaryGitHubRepo = checkout.githubRepo;
+    for (const branch of checkout?.branches || []) {
+      rememberLocalBranch(branch);
+      branches.add(branch.toLowerCase());
+    }
+  }
+  function resolveFile(candidate) {
+    const path = normalizePosixPath(candidate);
+    const stripped = path.replace(/^[ab]\//, "");
+    const name = baseName(path);
+    let diffMatch = null;
+    let suffixMatch = null;
+    let diffSuffixMatch = null;
+    for (const dir of dirs) {
+      const checkout = checkouts.get(dir);
+      if (!checkout) return null;
+      const paths = checkout.names.get(name);
+      if (!paths) continue;
+      for (const file of paths) {
+        if (file === path) return { dir, path: file };
+        if (file === stripped && !diffMatch) diffMatch = { dir, path: file };
+        if (file.endsWith("/" + path) && (!suffixMatch || file.length < suffixMatch.path.length)) {
+          suffixMatch = { dir, path: file };
+        } else if (path !== stripped && file.endsWith("/" + stripped) &&
+          (!diffSuffixMatch || file.length < diffSuffixMatch.path.length)) {
+          diffSuffixMatch = { dir, path: file };
+        }
+      }
+    }
+    return diffMatch || suffixMatch || diffSuffixMatch;
+  }
+  return {
+    primaryGitHubRepo,
+    get complete() {
+      return allIncluded && dirs.length > 0 && dirs.every((dir) => checkouts.get(dir)?.complete);
+    },
+    resolveFile,
+    hasFile: (path) => Boolean(resolveFile(path)),
+    isLocalBranch: (name) => branches.has(String(name || "").trim().toLowerCase()),
+  };
+}
+
 export function createRepoIndex() {
-  const entries = new Map(); // channelId -> { snapshot, updatedAt, version }
-  const inFlight = new Map(); // channelId -> Promise
+  const entries = new Map();
+  const inFlight = new Map();
   const listeners = new Set();
+  let checkouts = new Map();
+  let builds = new Map();
+  let heads = new Map();
   let rev = 0;
 
-  const notify = () => {
-    rev++;
-    for (const fn of listeners) fn();
-  };
+  // Sharing by canonical worktree (not Git's common directory) preserves branch contents.
+  async function warmCheckout(git, dir, allowed, cache, jobs, revisions) {
+    const info = await git(["-C", gitDirArg(dir), "rev-parse", "--show-toplevel", "--revs-only", "HEAD"], {
+      limit: 4096,
+      timeoutMs: 2000,
+    }).catch(() => "");
+    const [top, head = ""] = info.trim().split("\n");
+    if (!top || !allowed.some((root) => isPathInsideRoot(top, root))) return null;
+    // Overlapping chat warmers can observe different HEADs of the same worktree.
+    // A slower build must never publish after a newer observed revision.
+    revisions.delete(top);
+    revisions.set(top, head);
+    if (revisions.size > 256) revisions.delete(revisions.keys().next().value);
+    const hit = cache.get(top);
+    if (hit && hit.head === head && Date.now() - hit.at < INDEX_TTL_MS) return hit;
+    const key = top + "\0" + head;
+    if (!jobs.has(key)) {
+      jobs.set(key, indexCheckout(git, top, head).finally(() => jobs.delete(key)));
+    }
+    const checkout = await jobs.get(key);
+    return revisions.get(top) === head ? checkout : null;
+  }
 
-  async function indexRepo(git, dir) {
-    const top = (
-      await git(["-C", gitDirArg(dir), "rev-parse", "--show-toplevel"], {
-        limit: 4096,
-        timeoutMs: 2000,
-      }).catch(() => "")
-    ).trim();
-    if (!top) return { dir, files: [], branches: [], githubRepo: "" };
-    const at = ["-C", gitDirArg(top)];
-    const [filesRaw, branchesRaw, remoteRaw] = await Promise.all([
-      git([...at, "ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
-        limit: 4 * 1024 * 1024,
-        timeoutMs: 5000,
-      }).catch(() => ""),
-      git([...at, "for-each-ref", "--format=%(refname:short)", "refs/heads"], {
-        limit: 256 * 1024,
-        timeoutMs: 3000,
-      }).catch(() => ""),
-      git([...at, "remote", "get-url", "origin"], {
-        limit: 4096,
-        timeoutMs: 2000,
-      }).catch(() => ""),
-    ]);
-    const files = filesRaw ? filesRaw.split("\0").filter(Boolean).slice(0, MAX_FILES_PER_REPO) : [];
-    const branches = branchesRaw
-      ? branchesRaw
-          .split("\n")
-          .map((s) => s.trim())
-          .filter(Boolean)
-      : [];
-    const githubRepo = parseGitHubRemote(remoteRaw);
-    return { dir: top, files, branches, githubRepo };
+  function publishCheckouts(cache, kept) {
+    // Move this chat's selected checkouts to the end so older chats are evicted first.
+    for (const checkout of kept.values()) {
+      cache.delete(checkout.top);
+      cache.set(checkout.top, checkout);
+    }
+    let size = 0;
+    for (const checkout of cache.values()) size += checkout.size;
+    for (const [dir, checkout] of cache) {
+      if (size <= MAX_CACHED_FILES && cache.size <= MAX_CACHED_REPOS) break;
+      size -= checkout.size;
+      cache.delete(dir);
+    }
+  }
+
+  function notify() {
+    for (const fn of listeners) fn();
+  }
+
+  function invalidate(channelId) {
+    const changed = channelId ? entries.has(channelId) : entries.size > 0;
+    if (channelId) {
+      const entry = entries.get(channelId);
+      for (const dir of entry?.dirs || []) checkouts.delete(dir);
+      entries.delete(channelId);
+      inFlight.delete(channelId);
+    } else {
+      entries.clear();
+      inFlight.clear();
+      checkouts = new Map();
+      builds = new Map();
+      heads = new Map();
+    }
+    if (changed) {
+      rev++;
+      notify();
+    }
   }
 
   return {
     version: () => rev,
-    versionFor(channelId) {
-      const key = channelId || "__default";
-      return entries.get(key)?.version || 0;
-    },
+    versionFor: (id) => entries.get(id || "__default")?.version || 0,
     subscribe(fn) {
       listeners.add(fn);
       return () => listeners.delete(fn);
     },
-    lookup(channelId) {
-      const key = channelId || "__default";
-      return entries.get(key)?.snapshot || null;
-    },
-    invalidate(channelId) {
-      if (channelId) {
-        entries.delete(channelId);
-      } else {
-        entries.clear();
-      }
-    },
+    lookup: (id) => entries.get(id || "__default")?.snapshot || null,
+    invalidate,
     clear() {
-      entries.clear();
-      inFlight.clear();
       listeners.clear();
+      invalidate();
     },
     async warm({
       channelId,
@@ -158,98 +220,83 @@ export function createRepoIndex() {
     }) {
       if (!git) return null;
       const key = channelId || "__default";
-      const channelVer = channelFolders ? channelFolders.versionFor(channelId) : 0;
-      const rootsKey = `${(approvedRoots || []).join("\0")}|${(extraRoots || []).join("\0")}|${channelVer}`;
+      const rootsKey = JSON.stringify([scope, approvedRoots, extraRoots, channelFolders?.versionFor(channelId)]);
+      if (force) invalidate(key);
       const existing = entries.get(key);
-      if (
-        !force &&
-        existing &&
-        existing.rootsKey === rootsKey &&
-        Date.now() - existing.updatedAt < INDEX_TTL_MS
-      ) {
+      if (existing?.rootsKey === rootsKey && existing.host === host &&
+          Date.now() - existing.at < INDEX_TTL_MS && existing.dirs.every((dir) => checkouts.has(dir))) {
         return existing.snapshot;
       }
-      if (inFlight.has(key)) return inFlight.get(key);
-
-      const job = (async () => {
-        try {
-          const [{ folders, repoFolders }, canonicalApproved] = await Promise.all([
-            collectChannelFolders({ ctx, host, channelId, scope, approvedRoots, extraRoots, channelFolders }),
-            canonicalizeRoots(host, [...approvedRoots, ...extraRoots]),
-          ]);
-          const canonicalRepoFolders = await canonicalizeRoots(host, repoFolders);
-          const repoParent = inferRepositoriesRoot(canonicalRepoFolders);
-          const allowed = repoParent
-            ? [...canonicalApproved, ...canonicalRepoFolders, repoParent]
-            : [...canonicalApproved, ...canonicalRepoFolders];
-          if (allowed.length === 0) return null;
-
-          const merged = [...folders, ...(repoRegistry?.dirs?.() || [])];
-          const canonical = (await canonicalizeRoots(host, merged))
-            .filter((dir) => allowed.some((root) => isPathInsideRoot(dir, root)))
-            .slice(0, MAX_REPOS_PER_CHANNEL);
-          if (canonical.length === 0) return null;
-
-          // Bounded parallel repo indexing (max 4 concurrent repos).
-          const results = [];
-          for (let i = 0; i < canonical.length; i += 4) {
-            const slice = canonical.slice(i, i + 4);
-            const batch = await Promise.all(slice.map((dir) => indexRepo(git, dir)));
-            results.push(...batch);
+      const pending = inFlight.get(key);
+      if (pending?.rootsKey === rootsKey && pending.host === host) return pending.promise;
+      const task = { rootsKey, host };
+      inFlight.set(key, task);
+      const cache = checkouts;
+      const jobs = builds;
+      const revisions = heads;
+      task.promise = (async () => {
+        const [{ folders, repoFolders }, approved] = await Promise.all([
+          collectChannelFolders({ ctx, host, channelId, scope, approvedRoots, extraRoots, channelFolders }),
+          canonicalizeRoots(host, [...approvedRoots, ...extraRoots]),
+        ]);
+        const allowed = [...approved, ...repositoryDiscoveryRoots(repoFolders)];
+        const recent = repoRegistry?.dirs?.() || [];
+        const context = await canonicalizeRoots(host, folders.slice(0, MAX_REPOS_PER_CHANNEL));
+        const previous = await canonicalizeRoots(host, recent.slice(0, MAX_REPOS_PER_CHANNEL));
+        // For a chat without a Canvas or previous open, index previously approved
+        // checkouts for file lookups. Only chat context contributes PR/branch shortcuts.
+        const candidates = [...new Set([...context, ...previous, ...approved])].filter((dir) =>
+          allowed.some((root) => isPathInsideRoot(dir, root)),
+        );
+        if (!candidates.length) {
+          if (inFlight.get(key) === task && entries.delete(key)) {
+            rev++;
+            notify();
           }
-
-          const exactPaths = new Map();
-          const byBasename = new Map();
-          const localBranches = new Set();
-          const githubRepos = [];
-          const seenGh = new Set();
-          const seenRepoDirs = new Set();
-
-          for (const repo of results) {
-            if (!repo.dir || seenRepoDirs.has(repo.dir)) continue;
-            seenRepoDirs.add(repo.dir);
-            if (repo.githubRepo && !seenGh.has(repo.githubRepo)) {
-              seenGh.add(repo.githubRepo);
-              githubRepos.push(repo.githubRepo);
-            }
-            for (const branch of repo.branches) {
-              localBranches.add(branch.toLowerCase());
-              rememberLocalBranch(branch);
-            }
-            for (const relPath of repo.files) {
-              if (!exactPaths.has(relPath)) exactPaths.set(relPath, repo.dir);
-              const name = baseName(relPath);
-              if (!name) continue;
-              let list = byBasename.get(name);
-              if (!list) {
-                list = [];
-                byBasename.set(name, list);
-              }
-              if (list.length < 16) list.push({ dir: repo.dir, path: relPath });
-            }
-          }
-          for (const list of byBasename.values()) {
-            list.sort((a, b) => a.path.length - b.path.length);
-          }
-
-          const snapshot = createIndexSnapshot(exactPaths, byBasename, localBranches, githubRepos);
-          const prevVersion = entries.get(key)?.version || 0;
-          entries.set(key, { snapshot, updatedAt: Date.now(), version: prevVersion + 1, rootsKey });
-          if (entries.size > MAX_CHANNELS) {
-            const oldest = entries.keys().next().value;
-            if (oldest !== undefined) entries.delete(oldest);
-          }
-          notify();
-          return snapshot;
-        } catch {
           return null;
-        } finally {
-          inFlight.delete(key);
         }
-      })();
-
-      inFlight.set(key, job);
-      return job;
+        const kept = new Map();
+        const contextMetadata = [];
+        let fileCount = 0;
+        let allIncluded = folders.length <= MAX_REPOS_PER_CHANNEL && recent.length <= MAX_REPOS_PER_CHANNEL;
+        for (const dir of candidates.slice(0, MAX_REPOS_PER_CHANNEL)) {
+          if (inFlight.get(key) !== task) return null;
+          const checkout = await warmCheckout(git, dir, allowed, cache, jobs, revisions).catch(() => null);
+          if (!checkout) {
+            allIncluded = false;
+            continue;
+          }
+          if (kept.has(checkout.top)) continue;
+          if (context.includes(dir) || previous.includes(dir)) {
+            contextMetadata.push({ branches: checkout.branches, githubRepo: checkout.githubRepo });
+          }
+          fileCount += checkout.size;
+          if (fileCount > MAX_CACHED_FILES) {
+            allIncluded = false;
+            break;
+          }
+          kept.set(checkout.top, checkout);
+        }
+        if (inFlight.get(key) !== task) return null;
+        for (const [dir, checkout] of kept) {
+          if (revisions.get(dir) !== checkout.head) {
+            kept.delete(dir);
+            allIncluded = false;
+          }
+        }
+        publishCheckouts(cache, kept);
+        const dirs = [...kept.keys()];
+        const snapshot = createIndexSnapshot(
+          dirs, cache, contextMetadata, allIncluded && candidates.length <= MAX_REPOS_PER_CHANNEL,
+        );
+        entries.set(key, { at: Date.now(), dirs, host, rootsKey, snapshot, version: ++rev });
+        if (entries.size > MAX_CHANNELS) entries.delete(entries.keys().next().value);
+        notify();
+        return snapshot;
+      })().catch(() => null).finally(() => {
+        if (inFlight.get(key) === task) inFlight.delete(key);
+      });
+      return task.promise;
     },
   };
 }

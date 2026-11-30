@@ -173,34 +173,57 @@ export async function getRepositoryFolders(host, scope, { timeoutMs = REPO_FOLDE
   }
 }
 
-async function lsFilesMatch(git, candidates, pathspec, concurrency, { includeUntracked = true } = {}) {
-  const flags = includeUntracked
-    ? ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", pathspec]
-    : ["ls-files", "-z", "--cached", "--", pathspec];
-  const results = await mapBounded(candidates, concurrency, (dir) =>
-    git(["-C", gitDirArg(dir), ...flags], {
-      limit: 256 * 1024,
-      timeoutMs: 4000,
-    })
-      .then((out) => out.split("\0").filter(Boolean))
-      .catch(() => []),
-  );
-  for (let index = 0; index < candidates.length; index++) {
-    // Prefer the shortest match: `CommentStrip.js` over `vendor/x/CommentStrip.js`.
-    const [path] = results[index].sort((a, b) => a.length - b.length);
-    if (path) return { dir: candidates[index], path };
+async function directoryExists(host, dir, subdir) {
+  if (!host?.resolveDirectory || !subdir) return true;
+  const sub = dir.endsWith("/") ? dir + subdir : dir + "/" + subdir;
+  return Boolean(await resolveDirCached(host, sub, { allowMissing: true }));
+}
+
+async function lsFilesMatch(git, candidates, pathspec, concurrency, { includeUntracked, host, exactPath } = {}) {
+  const flags = includeUntracked ? ["--cached", "--others", "--exclude-standard"] : ["--cached"];
+  const parent = exactPath && dirName(exactPath);
+  // Consume concurrent probes in checkout order. A later slow repository can
+  // never outrank a hit already found in an earlier one.
+  for (let i = 0; i < candidates.length; i += concurrency) {
+    const controller = new AbortController();
+    const jobs = candidates.slice(i, i + concurrency).map(async (dir) => {
+      if (parent && !(await directoryExists(host, dir, parent))) return null;
+      if (controller.signal.aborted) return null;
+      const out = await git(["-C", gitDirArg(dir), "ls-files", "-z", ...flags, "--", pathspec], {
+        limit: 256 * 1024,
+        timeoutMs: 4000,
+        signal: controller.signal,
+      }).catch(() => "");
+      const paths = out.split("\0").filter(Boolean);
+      const path = exactPath
+        ? paths.find((item) => item === exactPath)
+        : paths.sort((a, b) => a.length - b.length)[0];
+      return path ? { dir, path } : null;
+    });
+    for (const job of jobs) {
+      const hit = await job;
+      if (hit) {
+        controller.abort();
+        return hit;
+      }
+    }
   }
   return null;
 }
 
-async function filterDirsContaining(host, dirs, relSubdir) {
-  if (!host?.resolveDirectory || !relSubdir || relSubdir === ".") return dirs;
-  const checks = await mapBounded(dirs, 12, async (dir) => {
-    const sub = dir.endsWith("/") ? `${dir}${relSubdir}` : `${dir}/${relSubdir}`;
-    const hit = await resolveDirCached(host, sub, { allowMissing: true });
-    return hit ? dir : "";
-  });
-  return checks.filter(Boolean);
+function searchablePath(relPath) {
+  const wanted = String(relPath || "").replace(/^\.\//, "");
+  if (!wanted || wanted.includes("\0") || /[*?[\]\\]/.test(wanted) || /(?:^|\/)\.\.(?:\/|$)/.test(wanted)) {
+    return "";
+  }
+  return wanted;
+}
+
+export async function findFileBySuffix(git, dirs, relPath, { maxRepos = MAX_SEARCH_REPOS, includeUntracked = false } = {}) {
+  const wanted = searchablePath(relPath);
+  if (!git || !wanted) return null;
+  const candidates = [...new Set(dirs.filter(Boolean))].slice(0, maxRepos);
+  return lsFilesMatch(git, candidates, `:(glob)**/${wanted}`, includeUntracked ? 6 : 8, { includeUntracked });
 }
 
 /**
@@ -213,30 +236,27 @@ export async function findFileInRepos(
   git,
   dirs,
   relPath,
-  { maxRepos = MAX_SEARCH_REPOS, host = null, exactOnly = false, includeUntrackedGlob = true } = {},
+  { maxRepos, host = null, exactOnly = false, includeUntrackedGlob = true } = {},
 ) {
-  const wanted = String(relPath || "").replace(/^\.\//, "");
-  if (!git || !wanted || wanted.includes("\0") || /[*?[\]\\]/.test(wanted) || /(?:^|\/)\.\.(?:\/|$)/.test(wanted)) {
-    return null;
-  }
-  const candidates = [...new Set(dirs.filter(Boolean))].slice(0, maxRepos);
-  if (candidates.length === 0) return null;
+  const wanted = searchablePath(relPath);
+  if (!git || !wanted) return null;
+  const unique = [...new Set(dirs.filter(Boolean))];
+  if (unique.length === 0) return null;
 
   // Fast exact-path pass for multi-segment repo-relative paths before glob fallback.
   if (wanted.includes("/")) {
-    const parentSubdir = dirName(wanted);
-    const exactCandidates = await filterDirsContaining(host, candidates, parentSubdir);
-    if (exactCandidates.length > 0) {
-      const exact = await lsFilesMatch(git, exactCandidates, `:(top,literal)${wanted}`, 8, {
-        includeUntracked: true,
-      });
-      if (exact) return exact;
-    }
-    if (exactOnly) return null;
+    const exactDirs = unique.slice(0, Math.min(maxRepos ?? MAX_REPOSITORY_FOLDERS, MAX_REPOSITORY_FOLDERS));
+    const exact = await lsFilesMatch(git, exactDirs, `:(top,literal)${wanted}`, 8, {
+      includeUntracked: true,
+      host,
+      exactPath: wanted,
+    });
+    if (exact) return exact;
   }
-  const cachedHit = await lsFilesMatch(git, candidates, `:(glob)**/${wanted}`, 8, { includeUntracked: false });
+  if (exactOnly) return null;
+  const cachedHit = await findFileBySuffix(git, unique, wanted, { maxRepos });
   if (cachedHit || !includeUntrackedGlob) return cachedHit;
-  return lsFilesMatch(git, candidates, `:(glob)**/${wanted}`, 6, { includeUntracked: true });
+  return findFileBySuffix(git, unique, wanted, { maxRepos, includeUntracked: true });
 }
 
 /**
@@ -251,7 +271,8 @@ export async function findFileInRepositoryWorktrees(git, host, repoDirs, relPath
   const firstSeg = wanted.split("/")[0];
   if (!firstSeg || firstSeg === "." || firstSeg === "..") return null;
 
-  const matchingRepos = (await filterDirsContaining(host, repoDirs, firstSeg)).slice(0, 12);
+  const matches = await mapBounded(repoDirs, 12, (dir) => directoryExists(host, dir, firstSeg));
+  const matchingRepos = repoDirs.filter((_, i) => matches[i]).slice(0, 12);
   if (matchingRepos.length === 0) return null;
 
   const excluded = new Set(excludeDirs.filter(Boolean));
@@ -699,40 +720,57 @@ export async function loadFilePatch(git, host, { dir, refArgs }, file, { full = 
   return { binary: false, truncated: false, patch: result.stdout };
 }
 
+const canvasCaches = new WeakMap();
+
+// Canvas.read issues a fresh relay request. Share it across the warmer and panel
+// while live revisions can invalidate it, including an earlier "no Canvas" result.
+export function watchWorkspaceFolders(session, changed) {
+  if (!session?.subscribeLive || !session.canvas?.read) return;
+  const cache = new Map();
+  canvasCaches.set(session, cache);
+  const stop = session.subscribeLive(({ events }) => {
+    for (const event of events) {
+      if (event.kind !== 40100) continue;
+      const channelId = event.tags?.find(([tag]) => tag === "h")?.[1];
+      if (channelId) {
+        cache.delete(channelId);
+        changed(channelId);
+      }
+    }
+  }, { replay: true });
+  return () => {
+    stop();
+    canvasCaches.delete(session);
+  };
+}
+
+async function canvasFoldersFor(session, viewer, channelId) {
+  if (!session?.canvas?.read || !channelId) return [];
+  const cache = canvasCaches.get(session);
+  const cached = cache?.get(channelId);
+  if (cached && cached.viewer === viewer && Date.now() - cached.at < 60_000) return cached.promise;
+  const promise = Promise.resolve().then(() => session.canvas.read(channelId)).then((doc) => {
+    // Only trust Canvas folders authored by the signed-in owner when metadata is present.
+    if (doc?.pubkey && viewer && doc.pubkey !== viewer) return [];
+    return parseCanvasFolders(typeof doc === "string" ? doc : doc?.content);
+  }).catch(() => {
+    if (cache?.get(channelId)?.promise === promise) cache.delete(channelId);
+    return [];
+  });
+  if (cache) {
+    cache.delete(channelId);
+    cache.set(channelId, { at: Date.now(), viewer, promise });
+    if (cache.size > 20) cache.delete(cache.keys().next().value);
+  }
+  return promise;
+}
+
 /** Reads workspace folders from the active channel's Canvas plus user-configured extra roots. */
 export async function getWorkspaceFolders(ctx, channelId, extraRoots = []) {
-  const folders = [];
-  const seen = new Set();
-  const add = (p) => {
-    const norm = normalizePosixPath(String(p || "").trim());
-    if (!norm || seen.has(norm)) return;
-    seen.add(norm);
-    folders.push(norm);
-  };
-
-  if (channelId && ctx?.relay?.snapshot) {
-    try {
-      const snap = ctx.relay.snapshot();
-      const canvasApi = snap?.session?.canvas;
-      if (canvasApi?.read) {
-        const doc = await canvasApi.read(channelId);
-        // Only trust Canvas folders authored by the signed-in owner when author metadata is present.
-        const ownerTrusted =
-          !doc ||
-          typeof doc === "string" ||
-          !doc.pubkey ||
-          !snap.viewer ||
-          doc.pubkey === snap.viewer;
-        const content = ownerTrusted ? (typeof doc === "string" ? doc : doc?.content) : "";
-        for (const folder of parseCanvasFolders(content)) add(folder);
-      }
-    } catch {
-      // Canvas unavailable or channel has no canvas; fall through to extraRoots.
-    }
-  }
-
-  for (const extra of extraRoots || []) add(extra);
-  return folders;
+  const snap = ctx?.relay?.snapshot?.();
+  const canvas = await canvasFoldersFor(snap?.session, snap?.viewer, channelId);
+  const folders = [...canvas, ...extraRoots].map((path) => normalizePosixPath(String(path || "").trim()));
+  return [...new Set(folders.filter(Boolean))];
 }
 
 /** Collects Canvas/extra folders, Buzz repositories folders, and trusted chat-mentioned folders. */

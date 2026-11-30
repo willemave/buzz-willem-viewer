@@ -5,7 +5,7 @@ import {
   createComposerBridge,
   createRepoRegistry,
 } from "./composer-bridge.js";
-import { createGitRunner, validateGitRef } from "./git.js";
+import { createGitRunner, validateGitRef, watchWorkspaceFolders } from "./git.js";
 import { cleanupPdfWorker } from "./pdf-viewer.js";
 import { disposeHighlighter } from "./pierre.js";
 import { createRepoIndex } from "./repo-index.js";
@@ -180,6 +180,7 @@ export function apply(ctx) {
     host: ctx.host || null,
     git: ctx.host?.spawn ? createGitRunner(ctx.host.spawn.bind(ctx.host)) : null,
     scope: ctx.relay?.snapshot?.()?.scope || "",
+    session: ctx.relay?.snapshot?.()?.session,
     browser: {
       available: Boolean(ctx.browser?.available),
       View: ctx.browser?.View || null,
@@ -196,10 +197,12 @@ export function apply(ctx) {
 
   wireOptional(["host"], (scope) => {
     const nextHost = scope.host || null;
+    repoIndex.invalidate();
     const nextGit = nextHost?.spawn ? createGitRunner(nextHost.spawn.bind(nextHost)) : null;
     runtimeStore.update({ host: nextHost, git: nextGit });
     scope.effect?.(() => () => {
       if (runtimeStore.snapshot().host === nextHost) {
+        repoIndex.invalidate();
         runtimeStore.update({ host: null, git: null });
       }
     });
@@ -207,10 +210,24 @@ export function apply(ctx) {
 
   ctx.effect(() => {
     const removeStyles = injectViewerStyles();
+    let watchedSession;
+    let stopWatchingCanvas;
     const syncRelayScope = () => {
-      const nextScope = ctx.relay?.snapshot?.()?.scope || "";
-      if (runtimeStore.snapshot().scope !== nextScope) {
-        runtimeStore.update({ scope: nextScope });
+      const snapshot = ctx.relay?.snapshot?.();
+      const nextScope = snapshot?.scope || "";
+      if (watchedSession !== snapshot?.session) {
+        stopWatchingCanvas?.();
+        watchedSession = snapshot?.session;
+        stopWatchingCanvas = watchWorkspaceFolders(watchedSession, (channelId) => {
+          repoIndex.invalidate(channelId);
+          channelFolders.workspaceChanged(channelId);
+        });
+      }
+      const runtime = runtimeStore.snapshot();
+      if (runtime.scope !== nextScope || runtime.session !== watchedSession) {
+        repoIndex.invalidate();
+        if (runtime.scope !== nextScope) channelFolders.clear();
+        runtimeStore.update({ scope: nextScope, session: watchedSession });
       }
     };
     syncRelayScope();
@@ -250,6 +267,7 @@ export function apply(ctx) {
         document.removeEventListener("keydown", onDelegatedKeyDown);
       }
       unsubRelay?.();
+      stopWatchingCanvas?.();
       removeStyles();
       cleanupPdfWorker();
       clearAllCommentStores();
@@ -806,11 +824,7 @@ export function apply(ctx) {
         return composerBridge.register(props.scope, props.channelId, props.threadRootId, handle);
       }, [props.scope, props.channelId, props.threadRootId, props.disabled]);
 
-      const hasGit = React.useSyncExternalStore(
-        runtimeStore.subscribe,
-        () => Boolean(runtimeStore.snapshot().git),
-        () => false,
-      );
+      const runtime = React.useSyncExternalStore(runtimeStore.subscribe, runtimeStore.snapshot, runtimeStore.snapshot);
       const approvedRoots = React.useSyncExternalStore(
         settingsStore.subscribe,
         () => settingsStore.snapshot().approvedRoots,
@@ -828,8 +842,8 @@ export function apply(ctx) {
       );
 
       React.useEffect(() => {
-        const { git, host, scope } = runtimeStore.snapshot();
-        if (!hasGit || !git || !props.channelId) return undefined;
+        const { git, host, scope } = runtime;
+        if (!git || !props.channelId) return undefined;
         void repoIndex.warm({
           channelId: props.channelId,
           scope: props.scope || scope,
@@ -842,7 +856,7 @@ export function apply(ctx) {
           channelFolders,
         });
         return undefined;
-      }, [props.channelId, props.scope, hasGit, approvedRoots, extraRoots, channelFoldersVersion]);
+      }, [props.channelId, props.scope, runtime.host, runtime.git, runtime.session, runtime.scope, approvedRoots, extraRoots, channelFoldersVersion]);
 
       return null;
     },

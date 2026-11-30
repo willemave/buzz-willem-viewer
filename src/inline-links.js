@@ -190,7 +190,7 @@ export function resolveBacktickTarget(
     if (isBareName) {
       const barePath = parsed.path.toLowerCase();
       if (NOT_BARE_FILES.has(barePath)) return null;
-      if (repoIndex && !parsed.line && !isKnownBasename(barePath) && !repoIndex.hasFile(parsed.path)) {
+      if (repoIndex && !parsed.line && !isKnownBasename(barePath) && repoIndex.complete !== false && !repoIndex.hasFile(parsed.path)) {
         return null;
       }
     }

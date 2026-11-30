@@ -386,6 +386,10 @@ export function createChannelFolderTracker() {
   }
 
   return {
+    workspaceChanged(channelId) {
+      getChannel(channelId).version++;
+      notify();
+    },
     observeMessage(message) {
       const channelId = message?.channelId;
       const content = typeof message?.content === "string" ? message.content : "";
@@ -439,7 +443,7 @@ export function createChannelFolderTracker() {
     clear() {
       byChannel.clear();
       seenMessages.clear();
-      listeners.clear();
+      notify();
     },
   };
 }
