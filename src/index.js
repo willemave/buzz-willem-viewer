@@ -10,6 +10,7 @@ import { cleanupPdfWorker } from "./pdf-viewer.js";
 import { disposeHighlighter } from "./pierre.js";
 import { createRepoIndex } from "./repo-index.js";
 import { createSettingsStore } from "./settings.js";
+import { resolveGitHubNumber } from "./inline-links.js";
 import {
   baseName,
   browserDestination,
@@ -175,6 +176,7 @@ export function apply(ctx) {
   const repoIndex = createRepoIndex();
   const channelFolders = createChannelFolderTracker();
   const backtickBindings = new WeakMap();
+  let githubPulls;
 
   // Reactive capability store so panels immediately adopt replaced or retired host/browser/relay state.
   const runtimeStore = createRuntimeStore({
@@ -195,6 +197,12 @@ export function apply(ctx) {
       fn(ctx);
     }
   };
+
+  wireOptional(["githubPulls"], (scope) => {
+    const service = scope.githubPulls;
+    githubPulls = service;
+    scope.effect?.(() => () => { if (githubPulls === service) githubPulls = undefined; });
+  });
 
   wireOptional(["host"], (scope) => {
     const nextHost = scope.host || null;
@@ -235,12 +243,23 @@ export function apply(ctx) {
     const unsubRelay = ctx.relay?.subscribe?.(syncRelayScope);
 
     // One delegated click/keydown handler for all enhanced inline backtick links (zero per-element listeners).
-    const openBoundTarget = (binding) => {
-      if (binding.open?.(binding.target) !== false) return;
-      if (!isBrowsableWebUrl(binding.target)) return;
+    let activation = 0;
+    const supersede = (event) => {
+      if (event.key === "Escape" || ((!event.key || event.key === "Enter" || event.key === " ") &&
+        event.target?.closest?.('a, button, [role="button"], [role="tab"], [role="link"]'))) activation++;
+    };
+    const openBoundTarget = async (binding, element) => {
+      const current = activation;
+      let target = binding.target;
+      if (binding.numberedReference && binding.opener.current.canOpen?.(target) !== false) {
+        target = await resolveGitHubNumber(target, githubPulls, runtimeStore.snapshot().host);
+        if (current !== activation || !element.isConnected || backtickBindings.get(element) !== binding) return;
+      }
+      if (binding.opener.current.open?.(target) !== false) return;
+      if (!isBrowsableWebUrl(target)) return;
       // Programmatic panel opens return false for external URLs. Use the same anchor as ordinary chat links.
       const link = document.createElement("a");
-      link.href = binding.target;
+      link.href = target;
       link.target = "_blank";
       link.rel = "noopener noreferrer";
       document.body.appendChild(link);
@@ -257,7 +276,7 @@ export function apply(ctx) {
       if (selection && !selection.isCollapsed) return;
       event.preventDefault();
       event.stopPropagation();
-      openBoundTarget(binding);
+      void openBoundTarget(binding, codeEl);
     };
     const onDelegatedKeyDown = (event) => {
       if (event.key !== "Enter" && event.key !== " ") return;
@@ -267,15 +286,20 @@ export function apply(ctx) {
       if (!binding) return;
       event.preventDefault();
       event.stopPropagation();
-      openBoundTarget(binding);
+      void openBoundTarget(binding, codeEl);
     };
     if (typeof document !== "undefined") {
+      document.addEventListener("click", supersede, true);
+      document.addEventListener("keydown", supersede, true);
       document.addEventListener("click", onDelegatedClick);
       document.addEventListener("keydown", onDelegatedKeyDown);
     }
 
     return () => {
       if (typeof document !== "undefined") {
+        activation++;
+        document.removeEventListener("click", supersede, true);
+        document.removeEventListener("keydown", supersede, true);
         document.removeEventListener("click", onDelegatedClick);
         document.removeEventListener("keydown", onDelegatedKeyDown);
       }
@@ -627,7 +651,7 @@ export function apply(ctx) {
     id: "viewer-inline-backticks",
     title: "Clickable inline backticked paths & URLs",
     placement: "message",
-    component: function InlineBacktickEnhancer({ message, open }) {
+    component: function InlineBacktickEnhancer({ message, open, canOpen }) {
       const flagKey = React.useSyncExternalStore(
         settingsStore.subscribe,
         () => {
@@ -651,8 +675,8 @@ export function apply(ctx) {
       }, [message?.id, message?.channelId, message?.pubkey, message?.createdAt, content]);
 
       const anchorRef = React.useRef(null);
-      const openRef = React.useRef(open);
-      openRef.current = open;
+      const opener = React.useRef(null);
+      opener.current = { open, canOpen };
       const boundRef = React.useRef(new Map());
       const rafRef = React.useRef(0);
 
@@ -712,7 +736,6 @@ export function apply(ctx) {
                 codeEl.setAttribute("tabindex", "0");
                 codeEl.setAttribute("title", `Open ${existing.title}`);
               }
-              backtickBindings.set(codeEl, { target: existing.target, open: openRef.current });
               continue;
             }
 
@@ -733,9 +756,7 @@ export function apply(ctx) {
             codeEl.setAttribute("role", "button");
             codeEl.setAttribute("tabindex", "0");
             codeEl.setAttribute("title", `Open ${hit.title}`);
-            backtickBindings.set(codeEl, { target: hit.target, open: openRef.current });
-
-            bound.set(codeEl, {
+            const binding = {
               text,
               beforeText,
               afterText,
@@ -743,6 +764,8 @@ export function apply(ctx) {
               indexVersion,
               target: hit.target,
               title: hit.title,
+              numberedReference: hit.numberedReference,
+              opener,
               undo: () => {
                 backtickBindings.delete(codeEl);
                 codeEl.classList.remove("bwv-inline-code-link");
@@ -753,7 +776,9 @@ export function apply(ctx) {
                 if (prevTitle === null) codeEl.removeAttribute("title");
                 else codeEl.setAttribute("title", prevTitle);
               },
-            });
+            };
+            bound.set(codeEl, binding);
+            backtickBindings.set(codeEl, binding);
           }
 
           for (const [el, rec] of bound.entries()) {

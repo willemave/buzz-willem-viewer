@@ -1,4 +1,4 @@
-import { openInSystemApp, writeClipboard } from "../composer-bridge.js";
+import { openInSystemApp } from "../composer-bridge.js";
 import {
   collectChannelFolders,
   discoverWorktrees,
@@ -29,6 +29,7 @@ import {
 } from "../targets.js";
 import { createApprovalCards } from "./ApprovalCard.js";
 import { createDocumentStage, formatBytes } from "./DocumentView.js";
+import { useChannelFoldersVersion, useCopyFeedback, useViewerSettings } from "./hooks.js";
 import { createIcons } from "./icons.js";
 
 const LOAD_WORKTREES_OPTION = "__bwv_load_worktrees__";
@@ -45,21 +46,8 @@ export function createFilePanel(React, deps) {
 
   return function FilePanel({ parsed, conversation, host, git, open }) {
     const { ctx, settingsStore, repoRegistry, repoIndex, channelFolders } = deps;
-    const approvedRoots = React.useSyncExternalStore(
-      settingsStore.subscribe,
-      () => settingsStore.snapshot().approvedRoots,
-      () => [],
-    );
-    const extraRoots = React.useSyncExternalStore(
-      settingsStore.subscribe,
-      () => settingsStore.snapshot().extraRoots,
-      () => [],
-    );
-    const channelFoldersVersion = React.useSyncExternalStore(
-      channelFolders ? channelFolders.subscribe : () => () => {},
-      () => (channelFolders ? channelFolders.versionFor(conversation.channelId) : 0),
-      () => 0,
-    );
+    const { approvedRoots, extraRoots } = useViewerSettings(React, settingsStore);
+    const channelFoldersVersion = useChannelFoldersVersion(React, channelFolders, conversation.channelId);
     const channelFoldersVersionRef = React.useRef(channelFoldersVersion);
     channelFoldersVersionRef.current = channelFoldersVersion;
 
@@ -89,8 +77,7 @@ export function createFilePanel(React, deps) {
     const [loading, setLoading] = React.useState(true);
     const [error, setError] = React.useState("");
     const [systemOpenError, setSystemOpenError] = React.useState("");
-    const [copiedPath, setCopiedPath] = React.useState(false);
-    const copiedTimerRef = React.useRef(null);
+    const [copiedPath, copyPath] = useCopyFeedback(React, 1500);
     const mountedRef = React.useRef(true);
 
     const activeRepoRoot = matchedFile?.dir || userSelectedRoot;
@@ -109,7 +96,6 @@ export function createFilePanel(React, deps) {
       mountedRef.current = true;
       return () => {
         mountedRef.current = false;
-        if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
       };
     }, []);
 
@@ -245,7 +231,11 @@ export function createFilePanel(React, deps) {
     // 2. Read file directly without waiting on bulk worktree enumeration, preserving explicit ref, picker, and Canvas precedence.
     React.useEffect(() => {
       if (!isAbs && explicitRef && !userSelectedRoot) {
-        if (unresolvedRef) setLoading(false);
+        if (unresolvedRef) {
+          setResolvedPath("");
+          setBytes(null);
+          setLoading(false);
+        }
         return undefined;
       }
 
@@ -258,6 +248,8 @@ export function createFilePanel(React, deps) {
       setSystemOpenError("");
       setPendingApproval(null);
       setMatchedFile(null);
+      setResolvedPath("");
+      setBytes(null);
 
       const tryReadPath = async (rawPath, activeRoot, customRoots) =>
         readApprovedLocalFile({
@@ -275,6 +267,7 @@ export function createFilePanel(React, deps) {
         if (res.status === "needs-approval") {
           if (settingsStore.autoApprove(res.approvalRoot)) return;
           setPendingApproval({ root: res.approvalRoot, path: res.path });
+          setResolvedPath("");
           setBytes(null);
           setLoading(false);
           return;
@@ -474,6 +467,7 @@ export function createFilePanel(React, deps) {
             failedAtChannelVersionRef.current = startChannelVersion;
           }
           setError(err instanceof Error ? err.message : String(err));
+          setResolvedPath("");
           setBytes(null);
           setLoading(false);
         }
@@ -548,16 +542,10 @@ export function createFilePanel(React, deps) {
       if (!res.ok) setSystemOpenError(res.error || "Could not open file in system app.");
     }, [host, git, resolvedPath]);
 
-    const handleCopyPath = React.useCallback(async () => {
-      const ok = await writeClipboard(host, resolvedPath || parsed.path);
-      if (!ok || !mountedRef.current) return;
-      setCopiedPath(true);
-      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
-      copiedTimerRef.current = setTimeout(() => {
-        copiedTimerRef.current = null;
-        if (mountedRef.current) setCopiedPath(false);
-      }, 1500);
-    }, [host, resolvedPath, parsed.path]);
+    const handleCopyPath = React.useCallback(
+      () => copyPath(host, resolvedPath || parsed.path),
+      [copyPath, host, resolvedPath, parsed.path],
+    );
 
     const canOpenInSystem = Boolean(resolvedPath && bytes && !pendingApproval && !error && host?.spawn);
 
@@ -608,7 +596,7 @@ export function createFilePanel(React, deps) {
             {
               type: "button",
               className: "bwv-btn",
-              onClick: () => void writeClipboard(host, resolvedPath || parsed.path),
+              onClick: () => void handleCopyPath(),
             },
             "Copy path",
           ),

@@ -1,114 +1,223 @@
 import * as esbuild from "esbuild";
-import { statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, resolve } from "node:path";
+import { deflateRawSync } from "node:zlib";
+
+const require = createRequire(import.meta.url);
+
+const LANG_IDS = [
+  "tsx",
+  "json",
+  "jsonc",
+  "css",
+  "html",
+  "xml",
+  "python",
+  "rust",
+  "go",
+  "shellscript",
+  "yaml",
+  "toml",
+  "sql",
+  "diff",
+  "swift",
+  "docker",
+  "make",
+  "ini",
+  "dotenv",
+  "log",
+  "proto",
+  "prisma",
+  "kotlin",
+  "hcl",
+  "graphql",
+  "java",
+];
+
+// Embedded grammar dependencies (avoiding duplicate bytes in the bundle).
+const LANG_DEPS = {
+  html: ["javascript", "css"],
+  xml: ["java"],
+  graphql: ["javascript", "typescript", "jsx", "tsx"],
+};
+
+const TSX_ALIASES = {
+  javascript: { name: "javascript", scopeName: "source.js" },
+  typescript: { name: "typescript", scopeName: "source.ts" },
+  jsx: { name: "jsx", scopeName: "source.js.jsx" },
+};
+
+const KEEP_THEME_COLOR_RE =
+  /^(?:editor\.(?:background|foreground|selectionBackground|lineHighlightBackground)|foreground|diffEditor\.|gitDecoration\.(?:added|deleted|modified)ResourceForeground|terminal\.ansi(?:Green|Red|Blue))/;
+
+function deflateBase64(data) {
+  const buf = typeof data === "string" ? Buffer.from(data) : data;
+  return deflateRawSync(buf, { level: 9 }).toString("base64");
+}
+
+function minifyCssText(css) {
+  return css
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\s+/g, " ")
+    .replace(/\s*([{:;,>~+])\s*/g, "$1")
+    .replace(/;}/g, "}")
+    .trim();
+}
+
+async function buildCompressedLangsModule() {
+  const payloads = {};
+  for (const id of LANG_IDS) {
+    const mod = await import(`@shikijs/langs/${id}`);
+    const list = Array.isArray(mod.default) ? mod.default : [mod.default];
+    const primary = list.find((g) => g.name === id) || list[list.length - 1];
+    payloads[id] = deflateBase64(JSON.stringify(primary));
+  }
+  return `
+    import { inflateJson } from "./src/inflate.js";
+    const PAYLOADS = ${JSON.stringify(payloads)};
+    const DEPS = ${JSON.stringify(LANG_DEPS)};
+    const ALIASES = ${JSON.stringify(TSX_ALIASES)};
+    const cache = new Map();
+    function loadOne(id) {
+      if (ALIASES[id]) {
+        return loadOne("tsx").then((g) => ({ ...g, ...ALIASES[id] }));
+      }
+      let p = cache.get(id);
+      if (!p) {
+        p = inflateJson(PAYLOADS[id]);
+        cache.set(id, p);
+      }
+      return p;
+    }
+    function makeLoader(id) {
+      return async () => {
+        const deps = DEPS[id];
+        const grammars = deps
+          ? await Promise.all([...deps.map(loadOne), loadOne(id)])
+          : [await loadOne(id)];
+        return { default: grammars };
+      };
+    }
+    export const bundledLanguages = Object.fromEntries(
+      Object.keys(PAYLOADS).map((id) => [id, makeLoader(id)]),
+    );
+  `;
+}
+
+async function buildCompressedPierreThemesModule(pierreCollectionPath) {
+  const themingRequire = createRequire(pierreCollectionPath);
+  const modulesDir = resolve(dirname(pierreCollectionPath), "../modules");
+  const encodeTheme = async (name) => {
+    const file = themingRequire.resolve(`@pierre/theme/${name}`);
+    const mod = await import(file);
+    const raw = mod.default;
+    const colors = {};
+    for (const [k, v] of Object.entries(raw.colors || {})) {
+      if (KEEP_THEME_COLOR_RE.test(k)) colors[k] = v;
+    }
+    return deflateBase64(
+      JSON.stringify({
+        name: raw.name,
+        type: raw.type,
+        colors,
+        tokenColors: raw.tokenColors,
+      }),
+    );
+  };
+  const [darkB64, lightB64] = await Promise.all([encodeTheme("pierre-dark"), encodeTheme("pierre-light")]);
+  return `
+    import { createThemeCollection } from ${JSON.stringify(resolve(modulesDir, "createThemeCollection.js"))};
+    import { createTheme } from ${JSON.stringify(resolve(modulesDir, "createTheme.js"))};
+    import { inflateJson } from "./src/inflate.js";
+    const THEMES = {
+      "pierre-dark": { scheme: "dark", display: "Pierre Dark", b64: ${JSON.stringify(darkB64)} },
+      "pierre-light": { scheme: "light", display: "Pierre Light", b64: ${JSON.stringify(lightB64)} },
+    };
+    const cache = new Map();
+    export const pierreThemes = createThemeCollection({
+      themes: Object.entries(THEMES).map(([name, cfg]) =>
+        createTheme({
+          name,
+          collection: "pierre",
+          colorScheme: cfg.scheme,
+          displayName: cfg.display,
+          load: () => {
+            let p = cache.get(name);
+            if (!p) {
+              p = inflateJson(cfg.b64).then((t) => ({ default: t }));
+              cache.set(name, p);
+            }
+            return p;
+          },
+        }),
+      ),
+    });
+  `;
+}
+
+async function compressPdfModule(specifier) {
+  const filePath = require.resolve(specifier);
+  const raw = readFileSync(filePath, "utf8");
+  const { code } = await esbuild.transform(raw, {
+    minify: true,
+    legalComments: "none",
+    target: ["safari16", "chrome115"],
+  });
+  const b64 = deflateBase64(code);
+  return `
+    import { importCompressedModule } from "./src/inflate.js";
+    export const __load = () => importCompressedModule(${JSON.stringify(b64)});
+  `;
+}
 
 const trimShikiPlugin = {
   name: "trim-shiki",
   setup(build) {
-    // Only ship Pierre's base light/dark themes, not 60+ unused Shiki themes or extra Pierre variants.
-    build.onResolve(
-      { filter: /(?:^@shikijs\/themes\/.+|pierre-(?:light|dark)-.+)/ },
-      () => ({
-        path: "virtual:noop-theme",
-        namespace: "viewer-virtual",
-      }),
-    );
+    // Only ship Pierre's base light/dark themes, compressed lazily.
+    build.onResolve({ filter: /(?:^@shikijs\/themes\/.+|pierre-(?:light|dark)-.+)/ }, () => ({
+      path: "virtual:noop-theme",
+      namespace: "viewer-virtual",
+    }));
     build.onLoad({ filter: /^virtual:noop-theme$/, namespace: "viewer-virtual" }, () => ({
       contents: "export default {};",
     }));
 
-    // Deduplicate javascript/typescript/jsx grammars (pulled in by html.mjs and graphql.mjs) via the bundled tsx grammar.
-    const tsxAliasSpecs = {
-      javascript: { name: "javascript", scopeName: "source.js" },
-      typescript: { name: "typescript", scopeName: "source.ts" },
-      jsx: { name: "jsx", scopeName: "source.js.jsx" },
-    };
-    build.onResolve(
-      { filter: /(?:^@shikijs\/langs\/(javascript|typescript|jsx)$|\/(javascript|typescript|jsx)\.mjs$)/ },
-      (args) => {
-        if (args.resolveDir.includes("@shikijs") || args.path.includes("@shikijs/langs")) {
-          const match = args.path.match(/(javascript|typescript|jsx)(?:\.mjs)?$/);
-          if (match) {
-            return { path: `virtual:tsx-alias:${match[1]}`, namespace: "viewer-virtual" };
-          }
-        }
-        return undefined;
-      },
-    );
-    build.onLoad({ filter: /^virtual:tsx-alias:/, namespace: "viewer-virtual" }, (args) => {
-      const key = args.path.slice("virtual:tsx-alias:".length);
-      const spec = tsxAliasSpecs[key] || tsxAliasSpecs.javascript;
+    // Replace @pierre/theming/dist/collections/pierre.js with compressed 2-theme collection.
+    build.onResolve({ filter: /(?:^|\.|\/)collections\/pierre\.js$/ }, async (args) => {
+      if (args.pluginData?.bypass || !args.resolveDir.includes("@pierre")) return undefined;
+      const resolved = await build.resolve(args.path, {
+        resolveDir: args.resolveDir,
+        kind: args.kind,
+        pluginData: { bypass: true },
+      });
+      return { path: `virtual:pierre-themes:${resolved.path}`, namespace: "viewer-virtual" };
+    });
+    build.onLoad({ filter: /^virtual:pierre-themes:/, namespace: "viewer-virtual" }, async (args) => {
+      const realPath = args.path.slice("virtual:pierre-themes:".length);
       return {
-        contents: `
-          import tsx from "@shikijs/langs/tsx";
-          export default tsx.map((g, i) => (i === 0 ? { ...g, name: ${JSON.stringify(spec.name)}, scopeName: ${JSON.stringify(spec.scopeName)} } : g));
-        `,
+        contents: await buildCompressedPierreThemesModule(realPath),
         resolveDir: process.cwd(),
       };
     });
 
-    // Lazy single-file language loaders (esbuild emits in-bundle __esm closures, deferring JSON.parse off startup).
-    // Canonical grammar IDs match src/pierre.js CANONICAL_LANG.
+    // Compress lazy pdfjs-dist modules (~1.54 MiB -> ~630 KiB, zero startup JS parse).
+    build.onResolve({ filter: /^pdfjs-dist\/build\/pdf(?:\.worker)?\.min\.mjs$/ }, (args) => ({
+      path: `virtual:pdfjs:${args.path}`,
+      namespace: "viewer-virtual",
+    }));
+    build.onLoad({ filter: /^virtual:pdfjs:/, namespace: "viewer-virtual" }, async (args) => ({
+      contents: await compressPdfModule(args.path.slice("virtual:pdfjs:".length)),
+      resolveDir: process.cwd(),
+    }));
+
+    // Compressed, deduplicated lazy Shiki grammars (~683 KiB -> ~165 KiB).
     build.onResolve({ filter: /^shiki\/langs$/ }, () => ({
       path: "virtual:langs",
       namespace: "viewer-virtual",
     }));
-    build.onLoad({ filter: /^virtual:langs$/, namespace: "viewer-virtual" }, () => ({
-      contents: `
-        const loadTsx = () => import("@shikijs/langs/tsx");
-        const loadJson = () => import("@shikijs/langs/json");
-        const loadJsonc = () => import("@shikijs/langs/jsonc");
-        const loadCss = () => import("@shikijs/langs/css");
-        const loadHtml = () => import("@shikijs/langs/html");
-        const loadXml = () => import("@shikijs/langs/xml");
-        const loadPython = () => import("@shikijs/langs/python");
-        const loadRust = () => import("@shikijs/langs/rust");
-        const loadGo = () => import("@shikijs/langs/go");
-        const loadShell = () => import("@shikijs/langs/shellscript");
-        const loadYaml = () => import("@shikijs/langs/yaml");
-        const loadToml = () => import("@shikijs/langs/toml");
-        const loadSql = () => import("@shikijs/langs/sql");
-        const loadDiff = () => import("@shikijs/langs/diff");
-        const loadSwift = () => import("@shikijs/langs/swift");
-        const loadDocker = () => import("@shikijs/langs/docker");
-        const loadMake = () => import("@shikijs/langs/make");
-        const loadIni = () => import("@shikijs/langs/ini");
-        const loadDotenv = () => import("@shikijs/langs/dotenv");
-        const loadLog = () => import("@shikijs/langs/log");
-        const loadProto = () => import("@shikijs/langs/proto");
-        const loadPrisma = () => import("@shikijs/langs/prisma");
-        const loadKotlin = () => import("@shikijs/langs/kotlin");
-        const loadHcl = () => import("@shikijs/langs/hcl");
-        const loadGraphql = () => import("@shikijs/langs/graphql");
-        const loadJava = () => import("@shikijs/langs/java");
-        export const bundledLanguages = {
-          tsx: loadTsx,
-          json: loadJson,
-          jsonc: loadJsonc,
-          css: loadCss,
-          html: loadHtml,
-          xml: loadXml,
-          python: loadPython,
-          rust: loadRust,
-          go: loadGo,
-          shellscript: loadShell,
-          yaml: loadYaml,
-          toml: loadToml,
-          sql: loadSql,
-          diff: loadDiff,
-          swift: loadSwift,
-          docker: loadDocker,
-          make: loadMake,
-          ini: loadIni,
-          dotenv: loadDotenv,
-          log: loadLog,
-          proto: loadProto,
-          prisma: loadPrisma,
-          kotlin: loadKotlin,
-          hcl: loadHcl,
-          graphql: loadGraphql,
-          java: loadJava,
-        };
-      `,
+    build.onLoad({ filter: /^virtual:langs$/, namespace: "viewer-virtual" }, async () => ({
+      contents: await buildCompressedLangsModule(),
       resolveDir: process.cwd(),
     }));
 
@@ -145,6 +254,19 @@ const trimShikiPlugin = {
       contents:
         "export const LiveTokenizer = undefined; export const codeToTokens = undefined; export const isSupportedLanguage = undefined; export const ShikiStreamTokenizer = undefined; export const ShikiEditorTokenizer = undefined; export const HighlightsEditorTokenizer = undefined; export const HighlightsStreamTokenizer = undefined; export const shikiThemes = { getThemes: () => [] }; export default {}; export class HighlightsHighlighter { constructor() { throw new Error('highlights backend disabled'); } }",
     }));
+
+    // Minify @pierre/diffs SVG sprite whitespace and our inline CSS templates.
+    build.onLoad({ filter: /@pierre\/diffs\/dist\/sprite\.js$/ }, (args) => ({
+      contents: readFileSync(args.path, "utf8").replace(/>\s+</g, "><").replace(/\s{2,}/g, " "),
+      loader: "js",
+    }));
+    build.onLoad({ filter: /src\/ui\/(?:styles|comments)\.js$/ }, (args) => {
+      const source = readFileSync(args.path, "utf8").replace(
+        /(export const (?:VIEWER_CSS|COMMENT_CSS)\s*=\s*`)([\s\S]*?)(`;)/g,
+        (_, pre, css, post) => `${pre}${minifyCssText(css)}${post}`,
+      );
+      return { contents: source, loader: "js" };
+    });
   },
 };
 

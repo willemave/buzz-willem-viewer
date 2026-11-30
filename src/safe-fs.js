@@ -4,6 +4,7 @@ import {
   dirName,
   isAbsoluteLocalPath,
   isPathInsideRoot,
+  normalizePosixPath,
   opaqueRepoId,
   resolveInsideRoot,
 } from "./targets.js";
@@ -39,15 +40,22 @@ export async function resolveDirCached(host, rawDir, { allowMissing = false } = 
 
 /** Resolves a relative file path inside `rootDir` and rejects path-traversal and parent-symlink escapes. */
 export async function resolveSafeFilePath(host, rootDir, relPath) {
-  const canonicalRoot = await resolveDirDirect(host, rootDir);
+  // If the freshly resolved parent equals the requested path byte for byte,
+  // every directory in it, including the root, is already canonical.
+  const root = String(rootDir || "").trim();
+  const literalRoot = root.startsWith("/") && root === normalizePosixPath(root) && !isAbsoluteLocalPath(relPath);
+  let canonicalRoot = literalRoot ? root : await resolveDirDirect(host, root);
   const safeJoined = resolveInsideRoot(canonicalRoot, relPath);
   if (!safeJoined) {
     throw new Error(`Blocked path outside workspace root: ${relPath}`);
   }
-  const canonicalParent = await resolveDirDirect(host, dirName(safeJoined));
+  const parent = dirName(safeJoined);
+  const canonicalParent = !literalRoot && parent === canonicalRoot ? canonicalRoot : await resolveDirDirect(host, parent);
   if (!canonicalParent) {
     throw new Error(`File directory not found: ${relPath}`);
   }
+  // A root configured through an alias can have a different physical path.
+  if (literalRoot && canonicalParent !== parent) canonicalRoot = await resolveDirDirect(host, root);
   if (!isPathInsideRoot(canonicalParent, canonicalRoot)) {
     throw new Error(`Blocked symlink directory outside approved root: ${relPath}`);
   }
@@ -145,7 +153,7 @@ export async function resolveTrustedChannelFolders({
 
 /**
  * Resolves candidate workspace folders once in parallel, discovers git worktrees inside
- * approved or trusted repository folders, canonicalizes worktree dirs + upgrades candidate
+ * approved or trusted repository folders, upgrades candidate
  * labels, and optionally resolves an explicit opaque `wt_…` ref against them.
  */
 export async function discoverWorkspaceRoots({
@@ -171,55 +179,33 @@ export async function discoverWorkspaceRoots({
   const approvedFolders = [];
 
   for (const dir of canonicalFolders) {
-    if (!byDir.has(dir)) {
-      byDir.set(dir, { dir, name: baseName(dir), branch: "", label: baseName(dir), isMain: true });
-    }
+    const name = baseName(dir);
+    byDir.set(dir, { dir, name, branch: "", label: name, isMain: true });
     if (discoveryAllowed.some((root) => isPathInsideRoot(dir, root))) {
       approvedFolders.push(dir);
     }
   }
 
-  const worktrees = [];
-  if (git && discoverWorktrees && approvedFolders.length > 0) {
-    const rawWts = await discoverWorktrees(git, approvedFolders);
-    const canonicalWtDirs = await Promise.all(
-      rawWts.map((wt) => resolveDirCached(host, wt.dir, { allowMissing: true }).then((d) => d || wt.dir)),
-    );
-    const seenWt = new Set();
-    for (let i = 0; i < rawWts.length; i++) {
-      const dir = canonicalWtDirs[i] || rawWts[i].dir;
-      if (!dir || seenWt.has(dir)) continue;
-      seenWt.add(dir);
-      const entry = {
-        ...rawWts[i],
-        dir,
-        name: rawWts[i].name || baseName(dir),
-        label: rawWts[i].label || baseName(dir),
-      };
-      worktrees.push(entry);
-      // Upgrade existing folder entry with worktree branch label & metadata, or append if new.
-      byDir.set(dir, entry);
-    }
+  // Git supplies absolute worktree paths and discoverWorktrees deduplicates them.
+  // Selecting one still resolves it for approval before any file read or diff.
+  let worktrees = git && discoverWorktrees && approvedFolders.length
+    ? await discoverWorktrees(git, approvedFolders) : [];
+  const matches = (dir) => opaqueRepoId(dir) === requestedRef;
+  let matchedRefDir = requestedRef && (repoRegistry?.lookup(requestedRef) || canonicalFolders.find(matches) ||
+    worktrees.find((wt) => matches(wt.dir))?.dir || "");
+  if (requestedRef && !matchedRefDir) {
+    // Older links can name the physical location of a checkout Git lists via an alias.
+    worktrees = await Promise.all(worktrees.map(async (wt) => {
+      const physical = await resolveDirCached(host, wt.dir, { allowMissing: true });
+      return physical && physical !== wt.dir ? { ...wt, dir: physical } : wt;
+    }));
+    matchedRefDir = worktrees.find((wt) => matches(wt.dir))?.dir || "";
   }
-
-  const candidates = [...byDir.values()];
-
-  let matchedRefDir = "";
-  if (requestedRef) {
-    const fromRegistry = repoRegistry?.lookup(requestedRef);
-    if (fromRegistry) {
-      matchedRefDir = fromRegistry;
-    } else {
-      const matched = candidates.find((c) => opaqueRepoId(c.dir) === requestedRef);
-      if (matched) {
-        matchedRefDir = matched.dir;
-        repoRegistry?.remember(requestedRef, matched.dir);
-      }
-    }
-  }
+  if (matchedRefDir) repoRegistry?.remember(requestedRef, matchedRefDir);
+  for (const wt of worktrees) byDir.set(wt.dir, wt);
 
   return {
-    roots: candidates,
+    roots: [...byDir.values()],
     worktrees,
     approvedRoots: canonicalApproved,
     matchedRefDir,
@@ -246,7 +232,7 @@ export async function assertRegularFile(git, finalPath, { rejectExecutable = fal
       "--no-textconv",
       "--",
       "/dev/null",
-      baseName(finalPath),
+      `./${baseName(finalPath)}`,
     ],
     { acceptExitCodes: [0, 1], limit: 4096 },
   );

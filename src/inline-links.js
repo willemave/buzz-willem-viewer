@@ -1,3 +1,4 @@
+import { createHostLookupCache } from "./host-cache.js";
 import {
   buildFileTarget,
   classifyPath,
@@ -135,6 +136,38 @@ export function githubRepoUrl(candidate, { beforeText = "", afterText = "", repo
 
 const PR_REF_RE = /^PR\s*#(\d+)$/i;
 
+const numberedReferences = createHostLookupCache(3_600_000, 256);
+
+// GitHub shares numbers between issues and PRs. The bundled panel uses the URL
+// to select its view, so ask for the canonical kind only when a shorthand is opened.
+export async function resolveGitHubNumber(issueUrl, githubPulls, host) {
+  const pullUrl = issueUrl.replace(/\/issues\/(\d+)$/, "/pull/$1");
+  if (githubPulls?.prState(pullUrl)) return pullUrl;
+  if (!githubPulls || !host?.spawn) return issueUrl;
+  const canonical = await numberedReferences(host, issueUrl, () => new Promise((resolve) => {
+    let child;
+    let expired = false;
+    let output = "";
+    const deadline = setTimeout(() => {
+      expired = true;
+      resolve("");
+      void child?.kill().catch(() => {});
+    }, 3000);
+    const lookup = async () => {
+      child = await host.spawn("github-reference", {
+        args: [issueUrl], cwd: "~", env: { GH_PROMPT_DISABLED: "1" },
+        onStdout: (text) => { output += text; },
+      });
+      if (expired) { void child.kill().catch(() => {}); return ""; }
+      if (await child.exited !== 0) return "";
+      const url = output.trim().toLowerCase();
+      return [pullUrl, issueUrl].find((candidate) => candidate.toLowerCase() === url) || "";
+    };
+    lookup().then(resolve, () => resolve("")).finally(() => clearTimeout(deadline));
+  }));
+  return canonical || issueUrl;
+}
+
 /**
  * Resolves the text inside an inline `code` span into a clickable viewer target
  * (raw web/GitHub URL so specialized Buzz panels win, viewer:// link, or local/relative file path).
@@ -165,7 +198,7 @@ export function resolveBacktickTarget(
   // Resolve backticked `owner/repo` to raw GitHub URL so buzz.github handles it natively.
   const github = githubRepoUrl(candidate, { beforeText, afterText, repoIndex });
   if (github) {
-    return { kind: "browser", target: github, title: github };
+    return { kind: "browser", target: github, title: github, numberedReference: candidate.includes("#") };
   }
 
   const parsed = parseViewerTarget(candidate, { allowWeb: false, allowLocal });

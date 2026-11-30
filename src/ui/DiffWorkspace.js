@@ -1,8 +1,8 @@
-import { formatCommentBlock, writeClipboard } from "../composer-bridge.js";
+import { formatCommentBlock } from "../composer-bridge.js";
 import { createPierreDiffView } from "../pierre.js";
 import { createCommentKit, diffAnnotations, lineRangeLabel, renderDiffAnnotation, useComments } from "./comments.js";
+import { useCopyFeedback, useDeferredFilter } from "./hooks.js";
 import { createIcons } from "./icons.js";
-import { useDeferredFilter } from "./StructuredViews.js";
 
 const SPLIT_BREAKPOINT_PX = 760;
 const RAIL_BREAKPOINT_PX = 880;
@@ -259,7 +259,6 @@ export function createDiffWorkspace(React, sharedIcons) {
     const scrollRef = React.useRef(null);
     const stackRef = React.useRef(null);
     const fileRefs = React.useRef(new Map());
-    const copiedTimerRef = React.useRef(null);
     const scrollRafRef = React.useRef(0);
     const pendingScrollRef = React.useRef(null);
     const scrolledInitialRef = React.useRef("");
@@ -270,7 +269,7 @@ export function createDiffWorkspace(React, sharedIcons) {
     const [drawerOpen, setDrawerOpen] = React.useState(false);
     const [treeQuery, setTreeQuery] = React.useState("");
     const deferredTreeQuery = useDeferredFilter(React, treeQuery);
-    const [copiedLink, setCopiedLink] = React.useState(false);
+    const [copiedLink, copyLink] = useCopyFeedback(React, 1800);
     const [collapsedPaths, setCollapsedPaths] = React.useState(() => new Set());
     const collapsedPathsRef = React.useRef(collapsedPaths);
     collapsedPathsRef.current = collapsedPaths;
@@ -294,7 +293,6 @@ export function createDiffWorkspace(React, sharedIcons) {
 
     React.useEffect(
       () => () => {
-        if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
         if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
       },
       [],
@@ -491,17 +489,7 @@ export function createDiffWorkspace(React, sharedIcons) {
       [files, onRequestPatch, onSelectFile, scrollFileIntoView],
     );
 
-    const handleCopyLink = async () => {
-      if (!shareableLink) return;
-      if (await writeClipboard(host, `[View diff](${shareableLink})`)) {
-        setCopiedLink(true);
-        if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
-        copiedTimerRef.current = setTimeout(() => {
-          copiedTimerRef.current = null;
-          setCopiedLink(false);
-        }, 1800);
-      }
-    };
+    const handleCopyLink = () => shareableLink && copyLink(host, `[View diff](${shareableLink})`);
 
     // Scope comments to the whole comparison so reviewers can comment across multiple files at once.
     const commentKey = `diff:${commentScope || shareableLink || compareLabel}`;

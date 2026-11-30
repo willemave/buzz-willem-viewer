@@ -1,7 +1,7 @@
 import { parseArchiveBytes, parseDocxPreview, parseXlsxSheets } from "../archive.js";
 import { classifyPath, mimeForPath } from "../targets.js";
 import { formatBytes, sanitizeHtmlForSandbox, UTF8_DECODER } from "./DocumentView.js";
-import { useDeferredFilter } from "./StructuredViews.js";
+import { useDeferredFilter } from "./hooks.js";
 
 const ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
 
@@ -35,7 +35,7 @@ export function createImageStage(React) {
 
     return h(
       "div",
-      { style: { display: "flex", flexDirection: "column", flex: 1, minHeight: 0, width: "100%" } },
+      { className: "bwv-col" },
       h(
         "div",
         { className: "bwv-subbar" },
@@ -174,7 +174,7 @@ export function createKvView(React, icons) {
 
     return h(
       "div",
-      { style: { display: "flex", flexDirection: "column", flex: 1, minHeight: 0, width: "100%" } },
+      { className: "bwv-col" },
       h(
         "div",
         { className: "bwv-subbar" },
@@ -269,7 +269,7 @@ export function createLogView(React, icons) {
         const clean = line.replace(ANSI_RE, "");
         const trimmed = clean.trim();
         const maybeJson = trimmed.length >= 2 && trimmed[0] === "{" && trimmed[trimmed.length - 1] === "}";
-        return { lineNo: i + 1, text: clean, trimmed, level: detectLogLevel(clean), maybeJson };
+        return { lineNo: i + 1, text: clean, lower: clean.toLowerCase(), trimmed, level: detectLogLevel(clean), maybeJson };
       });
     }, [text]);
 
@@ -289,7 +289,7 @@ export function createLogView(React, icons) {
       const q = deferredQuery.toLowerCase();
       return parsedLines.filter((item) => {
         if (level !== "all" && item.level !== level) return false;
-        if (q && !item.text.toLowerCase().includes(q)) return false;
+        if (q && !item.lower.includes(q)) return false;
         return true;
       });
     }, [parsedLines, level, deferredQuery]);
@@ -314,7 +314,7 @@ export function createLogView(React, icons) {
 
     return h(
       "div",
-      { style: { display: "flex", flexDirection: "column", flex: 1, minHeight: 0, width: "100%" } },
+      { className: "bwv-col" },
       h(
         "div",
         { className: "bwv-subbar bwv-subbar-wrap" },
@@ -636,7 +636,7 @@ export function createArchiveView(React, icons) {
 
     return h(
       "div",
-      { style: { display: "flex", flexDirection: "column", flex: 1, minHeight: 0, width: "100%" } },
+      { className: "bwv-col" },
       h(
         "div",
         { className: "bwv-subbar" },
@@ -793,7 +793,7 @@ export function createXlsxView(React, { CsvView }) {
     const current = sheets[activeIdx] || sheets[0];
     return h(
       "div",
-      { style: { display: "flex", flexDirection: "column", flex: 1, minHeight: 0, width: "100%" } },
+      { className: "bwv-col" },
       sheets.length > 1
         ? h(
             "div",

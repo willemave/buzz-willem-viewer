@@ -20,6 +20,11 @@
       {
         "id": "open",
         "program": "open"
+      },
+      {
+        "id": "github-reference",
+        "program": "gh",
+        "args": ["issue", "view", "--json", "url", "--jq", ".url", "--"]
       }
     ]
   }

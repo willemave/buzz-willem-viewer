@@ -45,7 +45,12 @@ function toPatchState(res) {
  * Bounded per-comparison patch loader with microtask-coalesced batch git diffs,
  * AbortController cancellation, priority promotion, and immutable-range LRU caching.
  */
-export function createPatchQueue({ maxConcurrent = DEFAULT_MAX_CONCURRENT, onState, loadPatch = loadFilePatch } = {}) {
+export function createPatchQueue({
+  maxConcurrent = DEFAULT_MAX_CONCURRENT,
+  onState,
+  onBatchState,
+  loadPatch = loadFilePatch,
+} = {}) {
   const cache = createByteLruCache({
     maxEntries: MAX_CACHE_ENTRIES,
     maxTotalBytes: MAX_CACHE_BYTES,
@@ -93,13 +98,20 @@ export function createPatchQueue({ maxConcurrent = DEFAULT_MAX_CONCURRENT, onSta
     });
   };
 
-  const finishJob = (job, nextState, cacheable) => {
+  const emitUpdates = (updates) => {
+    if (updates.length === 0) return;
+    if (onBatchState) onBatchState(updates);
+    else if (onState) for (const [filePath, nextState] of updates) onState(filePath, nextState);
+  };
+
+  const finishJob = (job, nextState, cacheable, updates) => {
     if (cacheable && nextState.kind === "ready") {
       cache.put(`${job.comparison.dir}|${job.comparison.refArgs[0]}|${job.file.path}`, nextState);
     }
     inFlight.delete(job.file.path);
     loaded.add(job.file.path);
-    onState?.(job.file.path, nextState);
+    if (updates) updates.push([job.file.path, nextState]);
+    else emitUpdates([[job.file.path, nextState]]);
   };
 
   // Single unified execution lifecycle for both 1-file and batched multi-file git diff jobs.
@@ -142,18 +154,19 @@ export function createPatchQueue({ maxConcurrent = DEFAULT_MAX_CONCURRENT, onSta
       .then(({ patches, fallbackPaths }) => {
         if (disposed || jobGen !== generation || controller.signal.aborted) return;
         const retryJobs = [];
+        const updates = [];
         for (const job of jobs) {
           if (cancelledPaths.has(job.file.path)) continue;
           const res = patches.get(job.file.path);
           if (res) {
-            const nextState = toPatchState(res);
-            finishJob(job, nextState, cacheable && !res.truncated);
+            finishJob(job, toPatchState(res), cacheable && !res.truncated, updates);
           } else if (fallbackPaths.has(job.file.path)) {
             // Route unresolved/truncated files once through the single-file loader (never re-batched).
             inFlight.set(job.file.path, null);
             retryJobs.push({ ...job, batchEligible: false });
           }
         }
+        emitUpdates(updates);
         if (retryJobs.length > 0) queue.unshift(...retryJobs);
       })
       .catch((err) => {
@@ -161,10 +174,12 @@ export function createPatchQueue({ maxConcurrent = DEFAULT_MAX_CONCURRENT, onSta
           return;
         }
         const message = err instanceof Error ? err.message : String(err);
+        const updates = [];
         for (const job of jobs) {
           if (cancelledPaths.has(job.file.path)) continue;
-          finishJob(job, { kind: "error", patch: "", error: message }, false);
+          finishJob(job, { kind: "error", patch: "", error: message }, false, updates);
         }
+        emitUpdates(updates);
       })
       .finally(() => {
         runningControllers.delete(controller);
@@ -222,14 +237,14 @@ export function createPatchQueue({ maxConcurrent = DEFAULT_MAX_CONCURRENT, onSta
       const cached = cache.get(cacheKey);
       if (cached) {
         loaded.add(file.path);
-        onState?.(file.path, cached);
+        emitUpdates([[file.path, cached]]);
         return;
       }
     }
 
     inFlight.set(file.path, null);
     loaded.delete(file.path);
-    onState?.(file.path, { kind: "loading", patch: "", error: "" });
+    emitUpdates([[file.path, { kind: "loading", patch: "", error: "" }]]);
 
     const job = {
       file,

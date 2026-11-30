@@ -96,7 +96,8 @@ export function createGitRunner(spawn) {
     if (stopped) child.kill().catch(() => {});
 
     const timer = setTimeout(() => stop("slow"), timeoutMs);
-    await child.end().catch(() => {});
+    // Only the empty-tree hash reads stdin. Closing it is a separate host IPC.
+    if (args.includes("--stdin")) await child.end().catch(() => {});
     let code;
     try {
       code = await child.exited;

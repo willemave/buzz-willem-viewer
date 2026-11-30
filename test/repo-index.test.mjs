@@ -2,8 +2,54 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { findFileInRepos, getRepositoryFolders, getWorkspaceFolders, watchWorkspaceFolders } from "../src/git.js";
 import { createChannelFolderTracker } from "../src/composer-bridge.js";
-import { resolveDirCached } from "../src/safe-fs.js";
+import { discoverWorkspaceRoots, resolveDirCached, resolveSafeFilePath } from "../src/safe-fs.js";
+import { opaqueRepoId } from "../src/targets.js";
+import { resolveBacktickTarget, resolveGitHubNumber } from "../src/inline-links.js";
 import { createRepoIndex } from "../src/repo-index.js";
+
+test("a shorthand opens the canonical GitHub object while explicit issue links keep their destination", async () => {
+  const shorthand = resolveBacktickTarget("squareup/java#520860");
+  const issue = "https://github.com/squareup/java/issues/520860";
+  const pull = "https://github.com/squareup/java/pull/520860";
+  assert.ok(shorthand.numberedReference);
+  assert.ok(!resolveBacktickTarget(issue).numberedReference);
+  assert.ok(!resolveBacktickTarget("squareup/java/issues/520860").numberedReference);
+  let calls = 0;
+  const host = { spawn: async (id, { args, onStdout }) => {
+    calls++;
+    assert.equal(id, "github-reference");
+    assert.deepEqual(args, [issue]);
+    onStdout(pull + "\n");
+    return { exited: Promise.resolve(0) };
+  }};
+  const github = { prState: () => undefined };
+  assert.equal(await resolveGitHubNumber(issue, null, host), issue);
+  assert.equal(await resolveGitHubNumber(issue, { prState: () => ({ state: "open" }) }, host), pull);
+  assert.equal(calls, 0);
+  assert.deepEqual(await Promise.all([1, 2].map(() => resolveGitHubNumber(issue, github, host))), [pull, pull]);
+  assert.equal(calls, 1);
+});
+
+test("the worktree picker uses Git's paths and can still open an older ref for an aliased checkout", async () => {
+  const calls = [];
+  const host = { resolveDirectory: async (dir) => {
+    calls.push(dir);
+    return dir.replace("/alias", "/physical");
+  }};
+  const worktrees = [{ dir: "/repo" }, { dir: "/alias" }];
+  const options = { host, git: {}, folders: ["/repo"], approvedRoots: ["/repo"], discoverWorktrees: async () => worktrees };
+  const picker = await discoverWorkspaceRoots(options);
+  assert.deepEqual(picker.worktrees, worktrees);
+  assert.deepEqual(calls, ["/repo"]);
+  const legacy = await discoverWorkspaceRoots({ ...options, requestedRef: opaqueRepoId("/physical") });
+  assert.equal(legacy.matchedRefDir, "/physical");
+  assert.ok(legacy.roots.some(({ dir }) => dir === "/physical"));
+
+  calls.length = 0;
+  assert.equal((await resolveSafeFilePath(host, "/repo", "src/index.js")).canonicalRoot, "/repo");
+  assert.deepEqual(calls, ["/repo/src"]);
+  assert.equal((await resolveSafeFilePath(host, "/alias", "src/index.js")).canonicalRoot, "/physical");
+});
 
 test("chat-open warming shares large checkout filenames and refreshes a switched branch", async () => {
   const dir = "/Users/test/Development/backend";

@@ -1,5 +1,7 @@
-import { writeClipboard } from "../composer-bridge.js";
+import { useCopyFeedback, useDeferredFilter } from "./hooks.js";
 import { createIcons } from "./icons.js";
+
+export { useDeferredFilter };
 
 const MAX_CSV_PARSE_ROWS = 2000;
 const CSV_PAGE_SIZE = 300;
@@ -365,12 +367,6 @@ function createJsonTree(React) {
   };
 }
 
-/** Uses React's useDeferredValue so typing stays responsive without adding timer lag on small lists. */
-export function useDeferredFilter(React, value) {
-  const trimmed = String(value || "").trim();
-  return typeof React.useDeferredValue === "function" ? React.useDeferredValue(trimmed) : trimmed;
-}
-
 /** Interactive JSON / JSONL viewer with deferred search filter, bounded expand/collapse, and Copy JSON. */
 export function createJsonViewer(React, sharedIcons) {
   const h = React.createElement;
@@ -381,17 +377,7 @@ export function createJsonViewer(React, sharedIcons) {
     const [query, setQuery] = React.useState("");
     const deferredQuery = useDeferredFilter(React, query);
     const [manualExpand, setManualExpand] = React.useState({ mode: "default", rev: 0 });
-    const [copied, setCopied] = React.useState(false);
-    const timerRef = React.useRef(null);
-    const mountedRef = React.useRef(true);
-
-    React.useEffect(() => {
-      mountedRef.current = true;
-      return () => {
-        mountedRef.current = false;
-        if (timerRef.current) clearTimeout(timerRef.current);
-      };
-    }, []);
+    const [copied, copyText] = useCopyFeedback(React, 1600);
 
     React.useEffect(() => {
       setManualExpand((prev) => ({ mode: deferredQuery ? "all" : "default", rev: prev.rev + 1 }));
@@ -399,19 +385,10 @@ export function createJsonViewer(React, sharedIcons) {
 
     const filtered = React.useMemo(() => filterJsonValue(data, deferredQuery), [data, deferredQuery]);
     const summaryLabel = React.useMemo(() => summarizeJsonRoot(data, format), [data, format]);
-    const effectiveExpand = manualExpand;
 
     const handleCopyJson = async () => {
       try {
-        const pretty = JSON.stringify(filtered.matched ? filtered.value : data, null, 2);
-        const ok = await writeClipboard(host, pretty);
-        if (!ok || !mountedRef.current) return;
-        setCopied(true);
-        if (timerRef.current) clearTimeout(timerRef.current);
-        timerRef.current = setTimeout(() => {
-          timerRef.current = null;
-          if (mountedRef.current) setCopied(false);
-        }, 1600);
+        await copyText(host, JSON.stringify(filtered.matched ? filtered.value : data, null, 2));
       } catch {
         // Ignore stringify errors.
       }
@@ -419,7 +396,7 @@ export function createJsonViewer(React, sharedIcons) {
 
     return h(
       "div",
-      { style: { display: "flex", flexDirection: "column", flex: 1, minHeight: 0, width: "100%" } },
+      { className: "bwv-col" },
       h(
         "div",
         { className: "bwv-subbar" },
@@ -482,9 +459,9 @@ export function createJsonViewer(React, sharedIcons) {
         ? h(
             "div",
             { className: "bwv-scroll bwv-json-tree" },
-            h(JsonRoot, { value: filtered.value, expandState: effectiveExpand }),
+            h(JsonRoot, { value: filtered.value, expandState: manualExpand }),
           )
-        : h("div", { className: "bwv-empty" }, `No JSON keys or values match “${debouncedQuery}”.`),
+        : h("div", { className: "bwv-empty" }, `No JSON keys or values match “${deferredQuery}”.`),
     );
   };
 }
@@ -547,7 +524,7 @@ export function createCsvView(React, sharedIcons) {
 
     return h(
       "div",
-      { style: { display: "flex", flexDirection: "column", flex: 1, minHeight: 0, width: "100%" } },
+      { className: "bwv-col" },
       h(
         "div",
         { className: "bwv-subbar" },

@@ -1,8 +1,9 @@
-import { formatCommentBlock, writeClipboard } from "../composer-bridge.js";
+import { formatCommentBlock } from "../composer-bridge.js";
 import { createPdfViewer } from "../pdf-viewer.js";
 import { createPierreDiffView, getCachedCodeTokens, highlightCodeLines, useColorMode } from "../pierre.js";
 import { mimeForPath } from "../targets.js";
 import { createCodeView } from "./CodeView.js";
+import { useCopyFeedback } from "./hooks.js";
 import {
   commentedLines,
   createCommentKit,
@@ -277,22 +278,14 @@ export function createDocumentStage(React, deps) {
     const themeType = useColorMode(React);
     const [rawMode, setRawMode] = React.useState(false);
     const [findOpen, setFindOpen] = React.useState(false);
-    const [copiedText, setCopiedText] = React.useState(false);
-    const copyTimerRef = React.useRef(null);
+    const [copiedText, copyText, resetCopy] = useCopyFeedback(React, 1600);
     const [mediaBlobUrl, setMediaBlobUrl] = React.useState("");
 
     React.useEffect(() => {
       setRawMode(false);
       setFindOpen(false);
-      setCopiedText(false);
-    }, [commentKey]);
-
-    React.useEffect(
-      () => () => {
-        if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-      },
-      [],
-    );
+      resetCopy();
+    }, [commentKey, resetCopy]);
 
     const needsMediaBlob =
       Boolean(bytes && bytes.byteLength > 0) &&
@@ -365,17 +358,7 @@ export function createDocumentStage(React, deps) {
         getLines: () => (lines.length > 0 ? lines : text ? text.replace(/\r\n/g, "\n").split("\n") : []),
       });
 
-    const handleCopyText = React.useCallback(async () => {
-      if (!text) return;
-      if (await writeClipboard(host, text)) {
-        setCopiedText(true);
-        if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = setTimeout(() => {
-          copyTimerRef.current = null;
-          setCopiedText(false);
-        }, 1600);
-      }
-    }, [host, text]);
+    const handleCopyText = React.useCallback(() => copyText(host, text), [copyText, host, text]);
 
     const commentedMap = React.useMemo(() => commentedLines(comments, activeId), [comments, activeId]);
 

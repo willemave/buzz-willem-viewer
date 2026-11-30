@@ -1,4 +1,16 @@
-import { useDeferredFilter } from "./StructuredViews.js";
+import { useDeferredFilter } from "./hooks.js";
+
+const COLOR_STYLE_CACHE = new Map();
+function styleForColor(color) {
+  if (!color) return undefined;
+  let style = COLOR_STYLE_CACHE.get(color);
+  if (!style) {
+    if (COLOR_STYLE_CACHE.size > 128) COLOR_STYLE_CACHE.clear();
+    style = Object.freeze({ color });
+    COLOR_STYLE_CACHE.set(color, style);
+  }
+  return style;
+}
 
 export const CODE_ROW_HEIGHT_PX = 20;
 export const CODE_OVERSCAN_ROWS = 30;
@@ -244,9 +256,7 @@ export function createCodeView(React, sharedIcons) {
             "td",
             { className: "bwv-line-code" },
             lineTokens
-              ? lineTokens.map((tok, ti) =>
-                  h("span", { key: ti, style: tok.color ? { color: tok.color } : undefined }, tok.content),
-                )
+              ? lineTokens.map((tok, ti) => h("span", { key: ti, style: styleForColor(tok.color) }, tok.content))
               : lineText || " ",
           ),
         ),
@@ -266,7 +276,7 @@ export function createCodeView(React, sharedIcons) {
     return h(
       "div",
       {
-        style: { display: "flex", flexDirection: "column", flex: 1, minHeight: 0, width: "100%" },
+        className: "bwv-col",
         tabIndex: -1,
         onKeyDown: (e) => {
           if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {

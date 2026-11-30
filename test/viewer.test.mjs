@@ -1761,8 +1761,12 @@ test("patch-queue: batches modified diffs, preserves trailing blank context line
       truncated: false,
     };
   };
+  let readyBatchCalls = 0;
   const queue = createPatchQueue({
-    onState: (p, st) => states.set(p, st),
+    onBatchState: (entries) => {
+      if (entries.every(([, st]) => st.kind === "ready")) readyBatchCalls++;
+      for (const [p, st] of entries) states.set(p, st);
+    },
   });
   queue.setRuntime(fakeGit, {});
   queue.reset({
@@ -1780,6 +1784,7 @@ test("patch-queue: batches modified diffs, preserves trailing blank context line
 
   await new Promise((r) => setTimeout(r, 25));
   assert.equal(calls.length, 1, "4 queued modified files should coalesce into 1 git spawn");
+  assert.equal(readyBatchCalls, 1, "batched completions should flush in 1 onBatchState call");
   assert.ok(calls[0].args.includes("--no-renames"), "batch diff must disable rename folding");
   assert.deepEqual(
     ["a.js", "b.js", "c.js", "d.js"].map((p) => states.get(p)?.kind),
@@ -1887,6 +1892,11 @@ test("pierre + code-view: caches syntax tokens across reopens and finds matching
   });
   assert.strictEqual(second, first);
   assert.equal(secondProgress, 0);
+
+  // Verify Go comment rules remain intact (never stripped as metadata).
+  const goTokens = await highlightCodeLines("package main\n// func return 42\n", "main.go", "dark");
+  assert.equal(goTokens[1].length, 1, "Go line comment must tokenize as a single comment token");
+  assert.equal(goTokens[1][0].content, "// func return 42");
 
   // disposeHighlighter clears the token cache.
   disposeHighlighter();
