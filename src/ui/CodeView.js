@@ -1,3 +1,5 @@
+import { useDeferredFilter } from "./StructuredViews.js";
+
 export const CODE_ROW_HEIGHT_PX = 20;
 export const CODE_OVERSCAN_ROWS = 30;
 export const DEFAULT_VIEWPORT_HEIGHT_PX = 600;
@@ -38,19 +40,53 @@ export function computeCodeWindow({
   };
 }
 
-/** Virtualized code table with clickable line numbers (shift-click for a range) and instant far #L jumps. */
-export function createCodeView(React) {
+/** Pure helper: finds 1-based line numbers matching a case-insensitive substring (bounded). */
+export function findMatchingLines(lines, query, maxMatches = 2000) {
+  const q = String(query || "").trim().toLowerCase();
+  if (!q || !Array.isArray(lines) || lines.length === 0) return [];
+  const hits = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (String(lines[i] || "").toLowerCase().includes(q)) {
+      hits.push(i + 1);
+      if (hits.length >= maxMatches) break;
+    }
+  }
+  return hits;
+}
+
+/** Virtualized code table with clickable line numbers (shift-click for a range), in-file Find, and instant far #L jumps. */
+export function createCodeView(React, sharedIcons) {
   const h = React.createElement;
 
-  function CodeViewInner({ lines, tokens, anchorLine, anchorEndLine, onSelectLines, commented }) {
+  function CodeViewInner({
+    lines,
+    tokens,
+    anchorLine,
+    anchorEndLine,
+    onSelectLines,
+    commented,
+    findOpen = false,
+    onFindOpenChange,
+  }) {
     const scrollRef = React.useRef(null);
+    const findInputRef = React.useRef(null);
     const scrollRafRef = React.useRef(0);
     const lastClickedLineRef = React.useRef(0);
     const pendingAnchorRef = React.useRef(null);
+    const [findQuery, setFindQuery] = React.useState("");
+    const deferredFindQuery = useDeferredFilter(React, findQuery);
+    const [matchIndex, setMatchIndex] = React.useState(0);
 
     React.useEffect(() => {
       lastClickedLineRef.current = 0;
     }, [lines]);
+
+    React.useEffect(() => {
+      if (findOpen) {
+        findInputRef.current?.focus?.();
+        findInputRef.current?.select?.();
+      }
+    }, [findOpen]);
 
     React.useEffect(
       () => () => {
@@ -128,6 +164,29 @@ export function createCodeView(React) {
       applyAnchorScroll(el, anchorLine, lines.length);
     }, [anchorLine, lines, applyAnchorScroll]);
 
+    const matchLines = React.useMemo(
+      () => (findOpen && deferredFindQuery ? findMatchingLines(lines, deferredFindQuery) : []),
+      [findOpen, deferredFindQuery, lines],
+    );
+    const matchLineSet = React.useMemo(() => new Set(matchLines), [matchLines]);
+    const clampedMatchIdx = matchLines.length > 0 ? matchIndex % matchLines.length : 0;
+    const activeMatchLine = matchLines.length > 0 ? matchLines[clampedMatchIdx] : 0;
+
+    React.useEffect(() => {
+      setMatchIndex(0);
+    }, [deferredFindQuery, lines]);
+
+    React.useEffect(() => {
+      if (activeMatchLine > 0 && scrollRef.current) {
+        applyAnchorScroll(scrollRef.current, activeMatchLine, lines.length);
+      }
+    }, [activeMatchLine, lines.length, applyAnchorScroll]);
+
+    const stepMatch = (delta) => {
+      if (matchLines.length === 0) return;
+      setMatchIndex((prev) => (prev + delta + matchLines.length) % matchLines.length);
+    };
+
     const win = computeCodeWindow({
       totalLines: lines.length,
       scrollTop: scrollState.scrollTop,
@@ -154,6 +213,8 @@ export function createCodeView(React) {
       const lineNo = idx + 1;
       const lineText = lines[idx];
       const highlighted = Boolean(highlightStart && lineNo >= highlightStart && lineNo <= highlightEnd);
+      const matchState =
+        activeMatchLine === lineNo ? "active" : matchLineSet.has(lineNo) ? "true" : undefined;
       const lineTokens = tokens?.[idx];
       rows.push(
         h(
@@ -163,6 +224,7 @@ export function createCodeView(React) {
             className: "bwv-code-row",
             "data-bwv-line": lineNo,
             "data-highlight": highlighted ? "true" : "false",
+            "data-match": matchState,
             "data-commented": commented?.has(lineNo) ? (commented.get(lineNo) ? "active" : "true") : undefined,
           },
           h(
@@ -204,24 +266,111 @@ export function createCodeView(React) {
     return h(
       "div",
       {
-        ref: scrollRef,
-        className: "bwv-scroll bwv-scroll-flush",
-        onScroll: (e) => {
-          pendingAnchorRef.current = null;
-          const target = e.currentTarget;
-          if (scrollRafRef.current) return;
-          scrollRafRef.current = requestAnimationFrame(() => {
-            scrollRafRef.current = 0;
-            const nextTop = target.scrollTop;
-            setScrollState((prev) =>
-              Math.abs(prev.scrollTop - nextTop) >= CODE_ROW_HEIGHT_PX
-                ? { scrollTop: nextTop, hasScrolled: true }
-                : prev,
-            );
-          });
+        style: { display: "flex", flexDirection: "column", flex: 1, minHeight: 0, width: "100%" },
+        tabIndex: -1,
+        onKeyDown: (e) => {
+          if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
+            e.preventDefault();
+            onFindOpenChange?.(true);
+            findInputRef.current?.focus?.();
+            findInputRef.current?.select?.();
+          } else if (e.key === "Escape" && findOpen) {
+            e.preventDefault();
+            onFindOpenChange?.(false);
+          }
         },
       },
-      h("table", { className: "bwv-code-table" }, h("tbody", null, rows)),
+      findOpen
+        ? h(
+            "div",
+            { className: "bwv-subbar" },
+            h(
+              "div",
+              { className: "bwv-search-wrap" },
+              sharedIcons?.search ? sharedIcons.search() : null,
+              h("input", {
+                ref: findInputRef,
+                type: "search",
+                className: "bwv-search-input",
+                placeholder: `Find in ${lines.length.toLocaleString()} lines…`,
+                value: findQuery,
+                onChange: (e) => setFindQuery(e.target.value),
+                onKeyDown: (e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    stepMatch(e.shiftKey ? -1 : 1);
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    onFindOpenChange?.(false);
+                  }
+                },
+              }),
+            ),
+            h(
+              "span",
+              { className: "bwv-meta" },
+              findQuery.trim()
+                ? matchLines.length > 0
+                  ? `${clampedMatchIdx + 1} / ${matchLines.length}`
+                  : "0 / 0"
+                : `${lines.length.toLocaleString()} lines`,
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                className: "bwv-btn",
+                disabled: matchLines.length === 0,
+                onClick: () => stepMatch(-1),
+                "aria-label": "Previous match",
+              },
+              "‹",
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                className: "bwv-btn",
+                disabled: matchLines.length === 0,
+                onClick: () => stepMatch(1),
+                "aria-label": "Next match",
+              },
+              "›",
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                className: "bwv-btn bwv-btn-ghost",
+                onClick: () => onFindOpenChange?.(false),
+                "aria-label": "Close find bar",
+              },
+              "×",
+            ),
+          )
+        : null,
+      h(
+        "div",
+        {
+          ref: scrollRef,
+          className: "bwv-scroll bwv-scroll-flush",
+          onScroll: (e) => {
+            pendingAnchorRef.current = null;
+            const target = e.currentTarget;
+            if (scrollRafRef.current) return;
+            scrollRafRef.current = requestAnimationFrame(() => {
+              scrollRafRef.current = 0;
+              const nextTop = target.scrollTop;
+              setScrollState((prev) =>
+                Math.abs(prev.scrollTop - nextTop) >= CODE_ROW_HEIGHT_PX
+                  ? { scrollTop: nextTop, hasScrolled: true }
+                  : prev,
+              );
+            });
+          },
+        },
+        h("table", { className: "bwv-code-table" }, h("tbody", null, rows)),
+      ),
     );
   }
 

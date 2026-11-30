@@ -1,6 +1,7 @@
 import { parseArchiveBytes, parseDocxPreview, parseXlsxSheets } from "../archive.js";
 import { classifyPath, mimeForPath } from "../targets.js";
 import { formatBytes, sanitizeHtmlForSandbox, UTF8_DECODER } from "./DocumentView.js";
+import { useDeferredFilter } from "./StructuredViews.js";
 
 const ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
 
@@ -249,7 +250,7 @@ function detectLogLevel(line) {
   return "other";
 }
 
-/** Filterable log viewer with severity chips, search, wrap toggle, and inline JSON-line expansion. */
+/** Filterable log viewer with severity chips, deferred search, wrap toggle, and lazy inline JSON expansion. */
 export function createLogView(React, icons) {
   const h = React.createElement;
   const LEVELS = ["all", "error", "warn", "info", "debug"];
@@ -257,8 +258,9 @@ export function createLogView(React, icons) {
   return function LogView({ text }) {
     const [level, setLevel] = React.useState("all");
     const [query, setQuery] = React.useState("");
+    const deferredQuery = useDeferredFilter(React, query);
     const [wrap, setWrap] = React.useState(false);
-    const [expanded, setExpanded] = React.useState(() => new Set());
+    const [expanded, setExpanded] = React.useState(() => new Map()); // lineNo -> formatted JSON string
     const [limit, setLimit] = React.useState(500);
 
     const parsedLines = React.useMemo(() => {
@@ -266,17 +268,14 @@ export function createLogView(React, icons) {
       return rawLines.map((line, i) => {
         const clean = line.replace(ANSI_RE, "");
         const trimmed = clean.trim();
-        let jsonObj = null;
-        if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-          try {
-            jsonObj = JSON.parse(trimmed);
-          } catch {
-            // Plain text line.
-          }
-        }
-        return { lineNo: i + 1, text: clean, level: detectLogLevel(clean), jsonObj };
+        const maybeJson = trimmed.length >= 2 && trimmed[0] === "{" && trimmed[trimmed.length - 1] === "}";
+        return { lineNo: i + 1, text: clean, trimmed, level: detectLogLevel(clean), maybeJson };
       });
     }, [text]);
+
+    React.useEffect(() => {
+      setExpanded(new Map());
+    }, [parsedLines]);
 
     const counts = React.useMemo(() => {
       const c = { all: parsedLines.length, error: 0, warn: 0, info: 0, debug: 0 };
@@ -287,13 +286,29 @@ export function createLogView(React, icons) {
     }, [parsedLines]);
 
     const filtered = React.useMemo(() => {
-      const q = query.trim().toLowerCase();
+      const q = deferredQuery.toLowerCase();
       return parsedLines.filter((item) => {
         if (level !== "all" && item.level !== level) return false;
         if (q && !item.text.toLowerCase().includes(q)) return false;
         return true;
       });
-    }, [parsedLines, level, query]);
+    }, [parsedLines, level, deferredQuery]);
+
+    const toggleJsonLine = (item) => {
+      setExpanded((prev) => {
+        const next = new Map(prev);
+        if (next.has(item.lineNo)) {
+          next.delete(item.lineNo);
+          return next;
+        }
+        try {
+          next.set(item.lineNo, JSON.stringify(JSON.parse(item.trimmed), null, 2));
+          return next;
+        } catch {
+          return prev;
+        }
+      });
+    };
 
     const visible = filtered.slice(0, limit);
 
@@ -348,7 +363,8 @@ export function createLogView(React, icons) {
         "div",
         { className: "bwv-scroll bwv-scroll-flush" },
         visible.map((item) => {
-          const isOpen = expanded.has(item.lineNo);
+          const prettyJson = expanded.get(item.lineNo);
+          const isOpen = prettyJson !== undefined;
           return h(
             "div",
             {
@@ -357,28 +373,18 @@ export function createLogView(React, icons) {
               style: { whiteSpace: wrap ? "pre-wrap" : "pre" },
             },
             h("span", { className: "bwv-log-num" }, item.lineNo),
-            item.jsonObj
+            item.maybeJson
               ? h(
                   "button",
                   {
                     type: "button",
                     className: "bwv-json-toggle",
-                    onClick: () =>
-                      setExpanded((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(item.lineNo)) next.delete(item.lineNo);
-                        else next.add(item.lineNo);
-                        return next;
-                      }),
+                    onClick: () => toggleJsonLine(item),
                   },
                   isOpen ? "▾" : "▸",
                 )
               : null,
-            h(
-              "span",
-              { className: "bwv-log-text" },
-              isOpen && item.jsonObj ? JSON.stringify(item.jsonObj, null, 2) : item.text || " ",
-            ),
+            h("span", { className: "bwv-log-text" }, isOpen ? prettyJson : item.text || " "),
           );
         }),
         filtered.length > limit

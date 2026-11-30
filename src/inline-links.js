@@ -281,8 +281,8 @@ export function findInlinePathRanges(text, { repoIndex = null } = {}) {
     }
   }
 
-  // Link `PR #123` in prose when the channel's GitHub remote is known.
-  if (repoIndex?.primaryGitHubRepo && ranges.length < 24 && text.includes("#")) {
+  // While the index is loading, the renderer keeps PR references as text until it has the remote.
+  if ((!repoIndex || repoIndex.primaryGitHubRepo) && ranges.length < 24 && text.includes("#")) {
     INLINE_PR_RE.lastIndex = 0;
     let match;
     while ((match = INLINE_PR_RE.exec(text)) !== null) {

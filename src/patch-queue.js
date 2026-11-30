@@ -1,9 +1,11 @@
 import { createByteLruCache } from "./composer-bridge.js";
-import { loadFilePatch } from "./git.js";
+import { loadBatchFilePatches, loadFilePatch, MAX_PATCH_BYTES } from "./git.js";
 
 const DEFAULT_MAX_CONCURRENT = 3;
 const MAX_CACHE_ENTRIES = 64;
 const MAX_CACHE_BYTES = 4 * 1024 * 1024;
+const MAX_BATCH_FILES = 6;
+const MAX_BATCH_PATCH_BYTES = 2 * MAX_PATCH_BYTES;
 
 /** Only commit-to-commit SHA ranges (branch/range) are immutable and safe to cache across file switches. */
 export function isImmutableComparison(comparison) {
@@ -13,9 +15,35 @@ export function isImmutableComparison(comparison) {
   );
 }
 
+function isBatchableJob(job) {
+  return Boolean(
+    job &&
+      job.batchEligible &&
+      !job.full &&
+      !job.priority &&
+      !job.file?.untracked &&
+      !job.file?.binary &&
+      job.file?.status === "modified",
+  );
+}
+
+function toPatchState(res) {
+  if (res.binary) return { kind: "binary", patch: "", error: "" };
+  if (res.truncated) {
+    return {
+      kind: "truncated",
+      patch: res.patch || "",
+      limitBytes: res.limitBytes,
+      full: Boolean(res.full),
+      error: "",
+    };
+  }
+  return { kind: "ready", patch: res.patch || "", error: "" };
+}
+
 /**
- * Bounded per-comparison patch loader with AbortController cancellation, priority promotion,
- * and cross-refresh LRU caching for immutable commit ranges.
+ * Bounded per-comparison patch loader with microtask-coalesced batch git diffs,
+ * AbortController cancellation, priority promotion, and immutable-range LRU caching.
  */
 export function createPatchQueue({ maxConcurrent = DEFAULT_MAX_CONCURRENT, onState, loadPatch = loadFilePatch } = {}) {
   const cache = createByteLruCache({
@@ -23,13 +51,15 @@ export function createPatchQueue({ maxConcurrent = DEFAULT_MAX_CONCURRENT, onSta
     maxTotalBytes: MAX_CACHE_BYTES,
   });
 
+  const canBatchGit = loadPatch === loadFilePatch;
   let generation = 0;
   let activeComparison = null;
   let queue = [];
-  const inFlight = new Map(); // path -> AbortController (only while running or queued)
+  const inFlight = new Map(); // path -> { abort() } | null (while queued)
   const loaded = new Set();
   const runningControllers = new Set();
   let runningCount = 0;
+  let pumpScheduled = false;
   let runtime = { git: null, host: null };
   let disposed = false;
 
@@ -46,6 +76,7 @@ export function createPatchQueue({ maxConcurrent = DEFAULT_MAX_CONCURRENT, onSta
     inFlight.clear();
     loaded.clear();
     runningCount = 0;
+    pumpScheduled = false;
   };
 
   const dispose = () => {
@@ -53,61 +84,116 @@ export function createPatchQueue({ maxConcurrent = DEFAULT_MAX_CONCURRENT, onSta
     reset(null);
   };
 
+  const schedulePump = () => {
+    if (pumpScheduled || disposed) return;
+    pumpScheduled = true;
+    queueMicrotask(() => {
+      pumpScheduled = false;
+      pump();
+    });
+  };
+
+  const finishJob = (job, nextState, cacheable) => {
+    if (cacheable && nextState.kind === "ready") {
+      cache.put(`${job.comparison.dir}|${job.comparison.refArgs[0]}|${job.file.path}`, nextState);
+    }
+    inFlight.delete(job.file.path);
+    loaded.add(job.file.path);
+    onState?.(job.file.path, nextState);
+  };
+
+  // Single unified execution lifecycle for both 1-file and batched multi-file git diff jobs.
+  const runJobs = (jobs) => {
+    const first = jobs[0];
+    const comparison = first.comparison;
+    const jobGen = first.gen;
+    const controller = new AbortController();
+    const cancelledPaths = new Set();
+    runningControllers.add(controller);
+    runningCount++;
+
+    for (const job of jobs) {
+      inFlight.set(job.file.path, {
+        abort: () => {
+          cancelledPaths.add(job.file.path);
+          if (cancelledPaths.size === jobs.length) controller.abort();
+        },
+      });
+    }
+
+    const cacheable = isImmutableComparison(comparison);
+    const work =
+      jobs.length === 1
+        ? loadPatch(runtime.git, runtime.host, comparison, first.file, {
+            full: Boolean(first.full),
+            signal: controller.signal,
+          }).then((res) => ({ patches: new Map([[first.file.path, res]]), fallbackPaths: new Set() }))
+        : loadBatchFilePatches(
+            runtime.git,
+            comparison,
+            jobs.map((job) => job.file),
+            {
+              limitBytes: Math.min(MAX_BATCH_PATCH_BYTES, MAX_PATCH_BYTES * jobs.length),
+              signal: controller.signal,
+            },
+          );
+
+    work
+      .then(({ patches, fallbackPaths }) => {
+        if (disposed || jobGen !== generation || controller.signal.aborted) return;
+        const retryJobs = [];
+        for (const job of jobs) {
+          if (cancelledPaths.has(job.file.path)) continue;
+          const res = patches.get(job.file.path);
+          if (res) {
+            const nextState = toPatchState(res);
+            finishJob(job, nextState, cacheable && !res.truncated);
+          } else if (fallbackPaths.has(job.file.path)) {
+            // Route unresolved/truncated files once through the single-file loader (never re-batched).
+            inFlight.set(job.file.path, null);
+            retryJobs.push({ ...job, batchEligible: false });
+          }
+        }
+        if (retryJobs.length > 0) queue.unshift(...retryJobs);
+      })
+      .catch((err) => {
+        if (disposed || jobGen !== generation || controller.signal.aborted || err?.name === "AbortError") {
+          return;
+        }
+        const message = err instanceof Error ? err.message : String(err);
+        for (const job of jobs) {
+          if (cancelledPaths.has(job.file.path)) continue;
+          finishJob(job, { kind: "error", patch: "", error: message }, false);
+        }
+      })
+      .finally(() => {
+        runningControllers.delete(controller);
+        if (jobGen === generation) {
+          runningCount = Math.max(0, runningCount - 1);
+          if (!disposed) pump();
+        }
+      });
+  };
+
   const pump = () => {
     if (disposed || !runtime.git || !activeComparison) return;
     while (runningCount < maxConcurrent && queue.length > 0) {
-      const job = queue.shift();
-      if (job.gen !== generation || job.comparison !== activeComparison) continue;
+      const first = queue.shift();
+      if (first.gen !== generation || first.comparison !== activeComparison) continue;
 
-      const controller = new AbortController();
-      runningControllers.add(controller);
-      inFlight.set(job.file.path, controller);
-      runningCount++;
-
-      const cacheable = isImmutableComparison(job.comparison);
-      const cacheKey = cacheable ? `${job.comparison.dir}|${job.comparison.refArgs[0]}|${job.file.path}` : "";
-
-      loadPatch(runtime.git, runtime.host, job.comparison, job.file, {
-        full: Boolean(job.full),
-        signal: controller.signal,
-      })
-        .then((res) => {
-          if (disposed || job.gen !== generation || controller.signal.aborted) return;
-          const nextState = res.binary
-            ? { kind: "binary", patch: "", error: "" }
-            : res.truncated
-              ? {
-                  kind: "truncated",
-                  patch: res.patch || "",
-                  limitBytes: res.limitBytes,
-                  full: Boolean(res.full),
-                  error: "",
-                }
-              : { kind: "ready", patch: res.patch || "", error: "" };
-          if (cacheable && !res.truncated) cache.put(cacheKey, nextState);
-          inFlight.delete(job.file.path);
-          loaded.add(job.file.path);
-          onState?.(job.file.path, nextState);
-        })
-        .catch((err) => {
-          if (disposed || job.gen !== generation || controller.signal.aborted || err?.name === "AbortError") {
-            return;
+      const jobs = [first];
+      if (canBatchGit && typeof runtime.git === "function" && isBatchableJob(first)) {
+        while (jobs.length < MAX_BATCH_FILES && queue.length > 0) {
+          const next = queue[0];
+          if (next.gen !== generation || next.comparison !== activeComparison) {
+            queue.shift();
+            continue;
           }
-          inFlight.delete(job.file.path);
-          loaded.add(job.file.path);
-          onState?.(job.file.path, {
-            kind: "error",
-            patch: "",
-            error: err instanceof Error ? err.message : String(err),
-          });
-        })
-        .finally(() => {
-          runningControllers.delete(controller);
-          if (job.gen === generation) {
-            runningCount = Math.max(0, runningCount - 1);
-            if (!disposed) pump();
-          }
-        });
+          if (!isBatchableJob(next)) break;
+          jobs.push(queue.shift());
+        }
+      }
+      runJobs(jobs);
     }
   };
 
@@ -117,10 +203,13 @@ export function createPatchQueue({ maxConcurrent = DEFAULT_MAX_CONCURRENT, onSta
     if (inFlight.has(file.path)) {
       if (priority) {
         const idx = queue.findIndex((job) => job.file.path === file.path && job.gen === generation);
-        if (idx > 0) {
+        if (idx >= 0) {
           const [job] = queue.splice(idx, 1);
+          job.priority = true;
+          job.batchEligible = false;
           if (full) job.full = true;
           queue.unshift(job);
+          pump();
         }
       }
       return;
@@ -142,10 +231,19 @@ export function createPatchQueue({ maxConcurrent = DEFAULT_MAX_CONCURRENT, onSta
     loaded.delete(file.path);
     onState?.(file.path, { kind: "loading", patch: "", error: "" });
 
-    const job = { file, comparison: activeComparison, gen: generation, full: Boolean(full) };
+    const job = {
+      file,
+      comparison: activeComparison,
+      gen: generation,
+      full: Boolean(full),
+      priority: Boolean(priority),
+      batchEligible: !priority && !full && !file.untracked && file.status === "modified",
+    };
     if (priority) queue.unshift(job);
     else queue.push(job);
-    pump();
+
+    if (canBatchGit && job.batchEligible) schedulePump();
+    else pump();
   };
 
   const cancel = (paths) => {

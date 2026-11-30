@@ -1,3 +1,4 @@
+import { createHostLookupCache } from "./host-cache.js";
 import {
   assertRegularFile,
   resolveDirCached,
@@ -135,42 +136,28 @@ async function mapBounded(items, concurrency, fn) {
 
 const MAX_SEARCH_REPOS = 24;
 export const MAX_REPOSITORY_FOLDERS = 256;
-const REPO_FOLDERS_CACHE_TTL_MS = 15_000;
+const repositoryFoldersLookup = createHostLookupCache(15_000, 32);
 const REPO_FOLDERS_TIMEOUT_MS = 3000;
-const repoFoldersCacheByHost = new WeakMap();
 
 /** Lists Buzz's configured community repositories folders (cached briefly per host + scope). */
 export async function getRepositoryFolders(host, scope, { timeoutMs = REPO_FOLDERS_TIMEOUT_MS } = {}) {
   if (!host?.repositoryFolders || !scope) return [];
-  let byScope = repoFoldersCacheByHost.get(host);
-  if (!byScope) {
-    byScope = new Map();
-    repoFoldersCacheByHost.set(host, byScope);
-  }
-  const hit = byScope.get(scope);
-  if (hit && Date.now() - hit.at < REPO_FOLDERS_CACHE_TTL_MS) return hit.paths;
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const folders = await host.repositoryFolders({ scope, viewer: "", incarnation: "" }, controller.signal);
-    const out = [];
-    const seen = new Set();
-    for (const folder of Array.isArray(folders) ? folders : []) {
-      const raw = typeof folder === "string" ? folder : folder?.path;
-      const trimmed = typeof raw === "string" ? raw.trim() : "";
-      if (!trimmed || seen.has(trimmed)) continue;
-      seen.add(trimmed);
-      out.push(trimmed);
-      if (out.length >= MAX_REPOSITORY_FOLDERS) break;
+  return repositoryFoldersLookup(host, `${timeoutMs}:${scope}`, async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const folders = await host.repositoryFolders({ scope, viewer: "", incarnation: "" }, controller.signal);
+      const paths = new Set();
+      for (const folder of Array.isArray(folders) ? folders : []) {
+        const path = typeof folder === "string" ? folder : folder?.path;
+        if (typeof path === "string" && path.trim()) paths.add(path.trim());
+        if (paths.size === MAX_REPOSITORY_FOLDERS) break;
+      }
+      return [...paths];
+    } finally {
+      clearTimeout(timer);
     }
-    byScope.set(scope, { paths: out, at: Date.now() });
-    return out;
-  } catch {
-    return [];
-  } finally {
-    clearTimeout(timer);
-  }
+  }).catch(() => []);
 }
 
 async function directoryExists(host, dir, subdir) {
@@ -431,37 +418,36 @@ export function parseWorktreePorcelainZ(output) {
 /** Discovers all git worktrees reachable from the given workspace folders (bounded parallel). */
 export async function discoverWorktrees(git, folders) {
   const cleanFolders = [...new Set((folders || []).filter(Boolean))];
+  const familyByDir = new Map();
   const batches = await mapBounded(cleanFolders, 4, async (folder) => {
+    let entries = familyByDir.get(folder);
+    let top = folder;
     try {
-      const top = (await git(["-C", gitDirArg(folder), "rev-parse", "--show-toplevel"])).trim();
-      if (!top) return [];
-      let entries = [];
-      try {
-        const raw = await git(["-C", top, "worktree", "list", "--porcelain", "-z"]);
+      if (!entries) {
+        const raw = await git(["-C", gitDirArg(folder), "worktree", "list", "--porcelain", "-z"]);
         entries = parseWorktreePorcelainZ(raw);
-      } catch {
-        const branch = (await git(["-C", top, "rev-parse", "--abbrev-ref", "HEAD"]).catch(() => "")).trim();
-        const name = baseName(top);
-        entries = [
-          {
-            dir: top,
-            head: "",
-            branch: branch === "HEAD" ? "" : branch,
-            detached: branch === "HEAD",
-            isMain: true,
-            name,
-            label: branch && branch !== "HEAD" ? `${name} (${branch})` : name,
-          },
-        ];
+        const repoName = baseName(entries[0]?.dir || folder);
+        for (const entry of entries) {
+          entry.repoName = repoName;
+          familyByDir.set(entry.dir, entries);
+        }
+        // Canvas entries may be subdirectories or aliases for the actual checkout.
+        if (!familyByDir.has(folder)) {
+          top = (await git(["-C", gitDirArg(folder), "rev-parse", "--show-toplevel"])).trim();
+        }
       }
-      const repoName = baseName(entries[0]?.dir || top);
-      const topIdx = entries.findIndex((entry) => entry.dir === top);
-      const ordered =
-        topIdx > 0 ? [entries[topIdx], ...entries.slice(0, topIdx), ...entries.slice(topIdx + 1)] : entries;
-      return ordered.map((entry) => ({ ...entry, repoName }));
     } catch {
-      return [];
+      top = (await git(["-C", gitDirArg(folder), "rev-parse", "--show-toplevel"]).catch(() => "")).trim();
+      if (!top) return [];
+      const branch = (await git(["-C", top, "rev-parse", "--abbrev-ref", "HEAD"]).catch(() => "")).trim();
+      const name = baseName(top);
+      return [{
+        dir: top, head: "", branch: branch === "HEAD" ? "" : branch, detached: branch === "HEAD",
+        isMain: true, name, repoName: name, label: branch && branch !== "HEAD" ? `${name} (${branch})` : name,
+      }];
     }
+    const index = entries.findIndex((entry) => entry.dir === top);
+    return index > 0 ? [entries[index], ...entries.slice(0, index), ...entries.slice(index + 1)] : entries;
   });
 
   const seenDirs = new Set();
@@ -665,6 +651,36 @@ export function buildUntrackedPatch(filePath, bytes, maxBytes = MAX_PATCH_BYTES)
   return { truncated: false, patch, additions: count };
 }
 
+const PATCH_DIFF_FLAGS = Object.freeze([
+  "diff",
+  "--patch",
+  "--src-prefix=a/",
+  "--dst-prefix=b/",
+  "--no-ext-diff",
+  "--no-textconv",
+  "--no-color",
+]);
+
+function splitRawGitDiffSections(stdout) {
+  if (!stdout) return [];
+  const starts = [];
+  if (stdout.startsWith("diff --git ")) starts.push(0);
+  let pos = 0;
+  while ((pos = stdout.indexOf("\ndiff --git ", pos)) !== -1) {
+    starts.push(pos + 1);
+    pos += 12;
+  }
+  const sections = [];
+  for (let i = 0; i < starts.length; i++) {
+    sections.push(stdout.slice(starts[i], i + 1 < starts.length ? starts[i + 1] : stdout.length));
+  }
+  return sections;
+}
+
+function isBinaryDiffSection(section) {
+  return /^(?:Binary files |GIT binary patch)/m.test(section);
+}
+
 /** Loads a single file's unified patch for the given worktree & comparison mode. */
 export async function loadFilePatch(git, host, { dir, refArgs }, file, { full = false, signal } = {}) {
   if (file.binary) return { binary: true, truncated: false, patch: "" };
@@ -687,23 +703,11 @@ export async function loadFilePatch(git, host, { dir, refArgs }, file, { full = 
     return { binary: false, truncated: false, patch: "" };
   }
 
-  const at = ["-C", dir];
-  const flags = [
-    "diff",
-    "--patch",
-    "--src-prefix=a/",
-    "--dst-prefix=b/",
-    "--no-ext-diff",
-    "--no-textconv",
-    "--no-color",
-    "-M",
-  ];
-
   const paths = [file.from, file.path]
     .filter(Boolean)
     .map((p) => `:(top,literal)${p}`);
 
-  const result = await git([...at, ...flags, ...refArgs, "--", ...paths], {
+  const result = await git(["-C", dir, ...PATCH_DIFF_FLAGS, "-M", ...refArgs, "--", ...paths], {
     limit: limitBytes,
     allowTruncate: true,
     signal,
@@ -718,6 +722,61 @@ export async function loadFilePatch(git, host, { dir, refArgs }, file, { full = 
     };
   }
   return { binary: false, truncated: false, patch: result.stdout };
+}
+
+/**
+ * Loads unified patches for a batch of tracked modified files in one git diff spawn.
+ * Preserves exact raw section bytes and reports any missing, ambiguous, or truncated paths
+ * in fallbackPaths so the caller routes them once through loadFilePatch.
+ */
+export async function loadBatchFilePatches(git, { dir, refArgs }, files, { limitBytes = 2 * MAX_PATCH_BYTES, signal } = {}) {
+  const pathspecs = files.map((file) => `:(top,literal)${file.path}`);
+  const result = await git(
+    ["-C", dir, "-c", "core.quotePath=false", ...PATCH_DIFF_FLAGS, "--no-renames", ...refArgs, "--", ...pathspecs],
+    { limit: limitBytes, allowTruncate: true, signal },
+  );
+
+  const rawSections = splitRawGitDiffSections(result.stdout);
+  // Drop the last potentially cut-off section when stdout hit the byte cap.
+  if (result.truncated && rawSections.length > 0) rawSections.pop();
+
+  const headerToPath = new Map();
+  for (const file of files) {
+    headerToPath.set(`diff --git a/${file.path} b/${file.path}`, file.path);
+  }
+
+  const patches = new Map();
+  const ambiguous = new Set();
+  for (const section of rawSections) {
+    const nl = section.indexOf("\n");
+    const firstLine = (nl === -1 ? section : section.slice(0, nl)).replace(/\r$/, "");
+    const matchedPath = headerToPath.get(firstLine);
+    if (!matchedPath) continue;
+    if (patches.has(matchedPath) || ambiguous.has(matchedPath)) {
+      patches.delete(matchedPath);
+      ambiguous.add(matchedPath);
+      continue;
+    }
+    if (isBinaryDiffSection(section)) {
+      patches.set(matchedPath, { binary: true, truncated: false, patch: "" });
+    } else if (section.length > MAX_PATCH_BYTES) {
+      patches.set(matchedPath, {
+        binary: false,
+        truncated: true,
+        patch: section.slice(0, TRUNCATED_PREVIEW_BYTES),
+        limitBytes: MAX_PATCH_BYTES,
+        full: false,
+      });
+    } else {
+      patches.set(matchedPath, { binary: false, truncated: false, patch: section });
+    }
+  }
+
+  const fallbackPaths = new Set();
+  for (const file of files) {
+    if (!patches.has(file.path)) fallbackPaths.add(file.path);
+  }
+  return { patches, fallbackPaths };
 }
 
 const canvasCaches = new WeakMap();

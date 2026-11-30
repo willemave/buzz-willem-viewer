@@ -365,7 +365,13 @@ function createJsonTree(React) {
   };
 }
 
-/** Interactive JSON / JSONL viewer with debounced search filter, bounded expand/collapse, and Copy JSON. */
+/** Uses React's useDeferredValue so typing stays responsive without adding timer lag on small lists. */
+export function useDeferredFilter(React, value) {
+  const trimmed = String(value || "").trim();
+  return typeof React.useDeferredValue === "function" ? React.useDeferredValue(trimmed) : trimmed;
+}
+
+/** Interactive JSON / JSONL viewer with deferred search filter, bounded expand/collapse, and Copy JSON. */
 export function createJsonViewer(React, sharedIcons) {
   const h = React.createElement;
   const icons = sharedIcons || createIcons(React);
@@ -373,7 +379,7 @@ export function createJsonViewer(React, sharedIcons) {
 
   return function JsonViewer({ data, format = "json", truncated = false, host }) {
     const [query, setQuery] = React.useState("");
-    const [debouncedQuery, setDebouncedQuery] = React.useState("");
+    const deferredQuery = useDeferredFilter(React, query);
     const [manualExpand, setManualExpand] = React.useState({ mode: "default", rev: 0 });
     const [copied, setCopied] = React.useState(false);
     const timerRef = React.useRef(null);
@@ -388,20 +394,10 @@ export function createJsonViewer(React, sharedIcons) {
     }, []);
 
     React.useEffect(() => {
-      const trimmed = query.trim();
-      if (!trimmed) {
-        setDebouncedQuery("");
-        return undefined;
-      }
-      const id = setTimeout(() => setDebouncedQuery(trimmed), 140);
-      return () => clearTimeout(id);
-    }, [query]);
+      setManualExpand((prev) => ({ mode: deferredQuery ? "all" : "default", rev: prev.rev + 1 }));
+    }, [deferredQuery]);
 
-    React.useEffect(() => {
-      setManualExpand((prev) => ({ mode: debouncedQuery ? "all" : "default", rev: prev.rev + 1 }));
-    }, [debouncedQuery]);
-
-    const filtered = React.useMemo(() => filterJsonValue(data, debouncedQuery), [data, debouncedQuery]);
+    const filtered = React.useMemo(() => filterJsonValue(data, deferredQuery), [data, deferredQuery]);
     const summaryLabel = React.useMemo(() => summarizeJsonRoot(data, format), [data, format]);
     const effectiveExpand = manualExpand;
 
@@ -512,6 +508,7 @@ export function createCsvView(React, sharedIcons) {
 
   return function CsvView({ text, delimiter = ",", rows: providedRows }) {
     const [filter, setFilter] = React.useState("");
+    const deferredFilter = useDeferredFilter(React, filter);
     const [sort, setSort] = React.useState({ col: -1, dir: 1 });
     const [pageLimit, setPageLimit] = React.useState(CSV_PAGE_SIZE);
 
@@ -529,11 +526,11 @@ export function createCsvView(React, sharedIcons) {
     const dataRows = React.useMemo(() => parsed.rows.slice(1), [parsed.rows]);
 
     const filteredRows = React.useMemo(() => {
-      const q = filter.trim().toLowerCase();
+      const q = deferredFilter.toLowerCase();
       const base = q ? dataRows.filter((r) => r.some((cell) => String(cell || "").toLowerCase().includes(q))) : dataRows;
       if (sort.col < 0) return base;
       return [...base].sort((a, b) => sort.dir * compareCells(a[sort.col], b[sort.col]));
-    }, [dataRows, filter, sort]);
+    }, [dataRows, deferredFilter, sort]);
 
     const toggleSort = (colIdx) => {
       setSort((prev) =>

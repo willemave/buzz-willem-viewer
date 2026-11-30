@@ -530,6 +530,14 @@ export const VIEWER_CSS = `
   background: rgba(234,179,8,0.18);
 }
 
+.bwv-code-row[data-match="true"] {
+  background: rgba(59,130,246,0.12);
+}
+
+.bwv-code-row[data-match="active"] {
+  background: rgba(59,130,246,0.28);
+}
+
 .bwv-code-row:hover .bwv-line-num {
   color: var(--affordance-prominent, #60a5fa);
 }

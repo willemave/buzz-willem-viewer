@@ -7,6 +7,63 @@ const PIERRE_THEME = Object.freeze({
 
 let pierreMod = null;
 let pierreModPromise = null;
+const preloadedDiffLangs = new Set();
+let preloadedDiffThemes = false;
+
+const MAX_TOKEN_CACHE_ENTRIES = 8;
+const MAX_TOKEN_CACHE_CHARS = 300_000;
+const MAX_TOKEN_CACHE_TOKENS = 40_000;
+const tokenCache = new Map(); // cacheKey -> { code, tokens, chars, tokenCount }
+let tokenCacheChars = 0;
+let tokenCacheTokens = 0;
+
+function countTokens(lines) {
+  let total = 0;
+  for (let i = 0; i < lines.length; i++) total += lines[i].length;
+  return total;
+}
+
+function tokenCacheKey(lang, themeName, code) {
+  return `${lang}\0${themeName}\0${code.length}\0${code.slice(0, 64)}\0${code.slice(-64)}`;
+}
+
+function getCachedTokensInternal(lang, themeName, code) {
+  const key = tokenCacheKey(lang, themeName, code);
+  const hit = tokenCache.get(key);
+  if (!hit || hit.code !== code) return null;
+  // Refresh LRU recency.
+  tokenCache.delete(key);
+  tokenCache.set(key, hit);
+  return hit.tokens;
+}
+
+function putCachedTokens(lang, themeName, code, tokens) {
+  const chars = code.length;
+  const tokenCount = countTokens(tokens);
+  if (chars > MAX_TOKEN_CACHE_CHARS || tokenCount > MAX_TOKEN_CACHE_TOKENS) return;
+  const key = tokenCacheKey(lang, themeName, code);
+  const existing = tokenCache.get(key);
+  if (existing) {
+    tokenCacheChars -= existing.chars;
+    tokenCacheTokens -= existing.tokenCount;
+    tokenCache.delete(key);
+  }
+  tokenCache.set(key, { code, tokens, chars, tokenCount });
+  tokenCacheChars += chars;
+  tokenCacheTokens += tokenCount;
+  while (
+    tokenCache.size > MAX_TOKEN_CACHE_ENTRIES ||
+    tokenCacheChars > MAX_TOKEN_CACHE_CHARS ||
+    tokenCacheTokens > MAX_TOKEN_CACHE_TOKENS
+  ) {
+    const oldestKey = tokenCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = tokenCache.get(oldestKey);
+    tokenCache.delete(oldestKey);
+    tokenCacheChars -= oldest?.chars || 0;
+    tokenCacheTokens -= oldest?.tokenCount || 0;
+  }
+}
 
 /** Lazy-loads @pierre/diffs on first diff/code highlight so Buzz startup skips ~320 KiB of eager module eval. */
 async function loadPierre() {
@@ -21,6 +78,11 @@ async function loadPierre() {
 }
 
 export function disposeHighlighter() {
+  tokenCache.clear();
+  tokenCacheChars = 0;
+  tokenCacheTokens = 0;
+  preloadedDiffLangs.clear();
+  preloadedDiffThemes = false;
   try {
     pierreMod?.disposeHighlighter?.();
   } catch {
@@ -213,21 +275,35 @@ export function useColorMode(React) {
 }
 
 const HIGHLIGHT_CHUNK_LINES = 120;
+const HIGHLIGHT_PROGRESS_LINES = 600;
+const HIGHLIGHT_PROGRESS_MS = 80;
+const MAX_HIGHLIGHT_CHARS = 300_000;
 
 const yieldFrame = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+/** Synchronous LRU lookup so recently viewed files paint highlighted on frame 1 without flashing. */
+export function getCachedCodeTokens(code, filePath, themeType) {
+  if (!code || code.length > MAX_HIGHLIGHT_CHARS) return null;
+  const lang = resolveSupportedLang(filePath);
+  if (lang === "text") return null;
+  const themeName = themeType === "light" ? PIERRE_THEME.light : PIERRE_THEME.dark;
+  return getCachedTokensInternal(lang, themeName, code);
+}
+
 /**
  * Highlights standalone code lines via Pierre's shared Shiki-JS highlighter.
- * Large files are tokenized in chunks while carrying `grammarState` across chunks
- * so first paint and scrolling stay responsive without breaking multiline tokens.
+ * Uses a bounded LRU cache for instant reopens and yields across chunks while
+ * carrying `grammarState`, emitting throttled progress updates to avoid render storms.
  */
 export async function highlightCodeLines(code, filePath, themeType, { onProgress, isCancelled } = {}) {
   const lang = resolveSupportedLang(filePath);
-  if (lang === "text" || code.length > 120_000) return null;
+  if (lang === "text" || !code || code.length > MAX_HIGHLIGHT_CHARS) return null;
+  const themeName = themeType === "light" ? PIERRE_THEME.light : PIERRE_THEME.dark;
+  const cached = getCachedTokensInternal(lang, themeName, code);
+  if (cached) return cached;
   try {
     const { getSharedHighlighter } = await loadPierre();
     if (isCancelled?.()) return null;
-    const themeName = themeType === "light" ? PIERRE_THEME.light : PIERRE_THEME.dark;
     const highlighter = await getSharedHighlighter({
       themes: [themeName],
       langs: [lang],
@@ -238,11 +314,14 @@ export async function highlightCodeLines(code, filePath, themeType, { onProgress
     const allLines = normalized.split("\n");
     if (allLines.length <= HIGHLIGHT_CHUNK_LINES) {
       const result = highlighter.codeToTokens(normalized, { lang, theme: themeName });
+      putCachedTokens(lang, themeName, code, result.tokens);
       return result.tokens;
     }
 
     const out = [];
     let grammarState;
+    let lastEmitLines = 0;
+    let lastEmitAt = typeof performance !== "undefined" ? performance.now() : Date.now();
     for (let start = 0; start < allLines.length; start += HIGHLIGHT_CHUNK_LINES) {
       if (isCancelled?.()) return null;
       const slice = allLines.slice(start, start + HIGHLIGHT_CHUNK_LINES).join("\n");
@@ -250,12 +329,20 @@ export async function highlightCodeLines(code, filePath, themeType, { onProgress
       const res = highlighter.codeToTokens(slice, opts);
       for (const lineTokens of res.tokens) out.push(lineTokens);
       grammarState = res.grammarState;
-      if (start + HIGHLIGHT_CHUNK_LINES < allLines.length) {
-        onProgress?.(out.slice());
+      const hasMore = start + HIGHLIGHT_CHUNK_LINES < allLines.length;
+      if (hasMore) {
+        const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+        if (start === 0 || out.length - lastEmitLines >= HIGHLIGHT_PROGRESS_LINES || now - lastEmitAt >= HIGHLIGHT_PROGRESS_MS) {
+          onProgress?.(out.slice());
+          lastEmitLines = out.length;
+          lastEmitAt = now;
+        }
         await yieldFrame();
       }
     }
-    return isCancelled?.() ? null : out;
+    if (isCancelled?.()) return null;
+    putCachedTokens(lang, themeName, code, out);
+    return out;
   } catch {
     return null;
   }
@@ -334,6 +421,8 @@ export function createPierreDiffView(React) {
     const themeType = useColorMode(React);
     const themeTypeRef = React.useRef(themeType);
     themeTypeRef.current = themeType;
+    const diffStyleRef = React.useRef(diffStyle);
+    diffStyleRef.current = diffStyle;
     const [failed, setFailed] = React.useState(false);
 
     React.useEffect(() => {
@@ -359,14 +448,21 @@ export function createPierreDiffView(React) {
           if (parsedFiles.length === 0) return;
 
           const langs = [...new Set(parsedFiles.map((f) => f.lang || "text"))];
-          await mod
-            .preloadHighlighter({
-              themes: [PIERRE_THEME.light, PIERRE_THEME.dark],
-              langs,
-              preferredHighlighter: "shiki-js",
-            })
-            .catch(() => {});
-          if (disposed || !containerRef.current) return;
+          const missingLangs = langs.filter((l) => !preloadedDiffLangs.has(l));
+          if (!preloadedDiffThemes || missingLangs.length > 0) {
+            await mod
+              .preloadHighlighter({
+                themes: [PIERRE_THEME.light, PIERRE_THEME.dark],
+                langs: missingLangs.length > 0 ? missingLangs : langs,
+                preferredHighlighter: "shiki-js",
+              })
+              .then(() => {
+                preloadedDiffThemes = true;
+                for (const l of langs) preloadedDiffLangs.add(l);
+              })
+              .catch(() => {});
+            if (disposed || !containerRef.current) return;
+          }
 
           for (const fileDiff of parsedFiles) {
             const slot = document.createElement("div");
@@ -393,7 +489,7 @@ export function createPierreDiffView(React) {
             const instance = new mod.FileDiff({
               theme: PIERRE_THEME,
               themeType: themeTypeRef.current,
-              diffStyle,
+              diffStyle: diffStyleRef.current,
               overflow: "scroll",
               disableFileHeader: parsedFiles.length === 1,
               enableLineSelection: hasSelectHandler,
@@ -435,7 +531,20 @@ export function createPierreDiffView(React) {
         }
         if (container) container.innerHTML = "";
       };
-    }, [patch, filePath, diffStyle, hasSelectHandler]);
+    }, [patch, filePath, hasSelectHandler]);
+
+    // Switch unified/split layout in place without re-parsing patches or discarding highlighted ASTs.
+    React.useEffect(() => {
+      for (const { instance } of instancesRef.current) {
+        try {
+          if (instance.options?.diffStyle === diffStyle) continue;
+          instance.setOptions?.({ ...instance.options, diffStyle });
+          instance.rerender?.();
+        } catch {
+          // Ignore layout updates on disposed diff instances.
+        }
+      }
+    }, [diffStyle]);
 
     // Switch light/dark theme in place without tearing down or re-highlighting mounted diffs.
     React.useEffect(() => {

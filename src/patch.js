@@ -65,16 +65,18 @@ export function summarizePatchFiles(patchText) {
 
 /** Splits a multi-file unified diff string into per-file sections with counts. */
 export function splitPatchByFile(patchText) {
-  const text = String(patchText || "").replace(/\r\n/g, "\n").trim();
+  const text = String(patchText || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/^\n+|\n+$/g, "");
   if (!text) return [];
   const lines = text.split("\n");
-  const chunks = [];
+  const chunkLineLists = [];
   let current = [];
   let hasHunk = false;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (line.startsWith("diff --git ") && current.length > 0) {
-      chunks.push(current.join("\n"));
+      chunkLineLists.push(current);
       current = [line];
       hasHunk = false;
     } else if (
@@ -84,7 +86,7 @@ export function splitPatchByFile(patchText) {
       !current[0].startsWith("diff --git ") &&
       hasHunk
     ) {
-      chunks.push(current.join("\n"));
+      chunkLineLists.push(current);
       current = [line];
       hasHunk = false;
     } else {
@@ -92,10 +94,9 @@ export function splitPatchByFile(patchText) {
       if (line.startsWith("@@ ")) hasHunk = true;
     }
   }
-  if (current.length > 0) chunks.push(current.join("\n"));
+  if (current.length > 0) chunkLineLists.push(current);
 
-  return chunks.map((chunk, idx) => {
-    const chunkLines = chunk.split("\n");
+  return chunkLineLists.map((chunkLines, idx) => {
     let oldPath = "";
     let newPath = "";
     let additions = 0;
@@ -118,6 +119,9 @@ export function splitPatchByFile(patchText) {
       } else if (line.startsWith("rename to ")) {
         status = "renamed";
         newPath = line.slice("rename to ".length).trim();
+      } else if (line.startsWith("copy to ")) {
+        status = "copied";
+        newPath = line.slice("copy to ".length).trim();
       } else if (line.startsWith("Binary files ")) {
         binary = true;
       } else if (!inHunk && line.startsWith("--- ")) {
@@ -136,6 +140,7 @@ export function splitPatchByFile(patchText) {
       }
     }
 
+    const chunk = chunkLines.join("\n");
     const path = newPath && newPath !== "/dev/null" ? newPath : oldPath || `patch-${idx + 1}.diff`;
     return { path, oldPath, status, additions, deletions, binary, patch: ensureGitHeader(chunk, path, status) };
   });

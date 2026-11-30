@@ -355,11 +355,11 @@ const MIME_PREFIX_RE = /^(?:application|text|image|audio|video|font|multipart|mo
 
 export function isRelativeLocalPath(raw) {
   const value = String(raw || "").trim();
-  if (!value || /\s/.test(stripLineAnchor(value).path)) return false;
+  if (!value) return false;
   if (/^[a-z][a-z0-9+.-]*:/i.test(value)) return false;
   if (value.startsWith("//") || value.startsWith("#")) return false;
   const clean = stripLineAnchor(value).path;
-  if (!clean || clean === "." || clean === "..") return false;
+  if (!clean || /\s/.test(clean) || clean === "." || clean === "..") return false;
   if (MIME_PREFIX_RE.test(clean) && classifyPath(clean) === "unknown") return false;
   if (/^(?:\.\/|\.\.\/)/.test(clean)) return true;
   if (clean.includes("/") && /^[A-Za-z0-9._@/+[\]()$-]+$/.test(clean)) {
@@ -383,8 +383,10 @@ export function isLocalFileTarget(raw) {
 
 /** Chooses a browser only for navigable web URLs. A wildcard matches subdomains of its suffix. */
 export function browserDestination(raw, systemBrowserHosts = []) {
+  const text = String(raw || "").trim();
+  if (!text.includes(":")) return null;
   try {
-    const parsed = new URL(String(raw || "").trim());
+    const parsed = new URL(text);
     const host = parsed.hostname.replace(/\.$/, "");
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
     if (parsed.username || parsed.password || host.endsWith(".invalid")) return null;

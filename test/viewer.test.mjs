@@ -73,9 +73,9 @@ import {
   openInSystemApp,
 } from "../src/composer-bridge.js";
 import { createSettingsStore, MAX_APPROVED_ROOTS } from "../src/settings.js";
-import { highlightCodeLines, resolveSupportedLang } from "../src/pierre.js";
+import { disposeHighlighter, getCachedCodeTokens, highlightCodeLines, resolveSupportedLang } from "../src/pierre.js";
 import { cleanupPdfWorker, createPdfPageTextController, loadPdfJs } from "../src/pdf-viewer.js";
-import { computeCodeWindow } from "../src/ui/CodeView.js";
+import { computeCodeWindow, findMatchingLines } from "../src/ui/CodeView.js";
 import { clearAllCommentStores, commentStore } from "../src/ui/comments.js";
 import { isImmutableComparison, resolveWorktreeSelector } from "../src/ui/DiffPanel.js";
 import { createDiffWorkspace } from "../src/ui/DiffWorkspace.js";
@@ -1741,4 +1741,160 @@ test("workspace discovery: finds >64 repository folders, linked worktree-only fi
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
+});
+
+test("patch-queue: batches modified diffs, preserves trailing blank context lines, isolates non-modified & truncated fallbacks", async () => {
+  const samplePatch = (p, body = "+line\n \n") =>
+    `diff --git a/${p} b/${p}\n--- a/${p}\n+++ b/${p}\n@@ -1,2 +1,3 @@\n old\n${body}`;
+
+  // 1. Coalesces 4 queued modified files into 1 git spawn and preserves trailing blank context lines byte-for-byte.
+  const calls = [];
+  const states = new Map();
+  const fakeGit = async (args, opts) => {
+    calls.push({ args, opts });
+    const sep = args.indexOf("--");
+    const reqPaths = (sep >= 0 ? args.slice(sep + 1) : []).map((s) => s.replace(/^:\(top,literal\)/, ""));
+    return {
+      exitCode: 0,
+      stdout: reqPaths.map((p) => samplePatch(p)).join(""),
+      stderr: "",
+      truncated: false,
+    };
+  };
+  const queue = createPatchQueue({
+    onState: (p, st) => states.set(p, st),
+  });
+  queue.setRuntime(fakeGit, {});
+  queue.reset({
+    dir: "/repo",
+    mode: "working",
+    cacheKey: "working|/repo|HEAD",
+    immutable: false,
+    refArgs: ["HEAD"],
+  });
+
+  queue.request({ path: "a.js", status: "modified", untracked: false, binary: false });
+  queue.request({ path: "b.js", status: "modified", untracked: false, binary: false });
+  queue.request({ path: "c.js", status: "modified", untracked: false, binary: false });
+  queue.request({ path: "d.js", status: "modified", untracked: false, binary: false });
+
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(calls.length, 1, "4 queued modified files should coalesce into 1 git spawn");
+  assert.ok(calls[0].args.includes("--no-renames"), "batch diff must disable rename folding");
+  assert.deepEqual(
+    ["a.js", "b.js", "c.js", "d.js"].map((p) => states.get(p)?.kind),
+    ["ready", "ready", "ready", "ready"],
+  );
+  assert.equal(states.get("d.js").patch, samplePatch("d.js"), "trailing blank context line must be preserved verbatim");
+
+  // splitPatchByFile must also preserve trailing blank context line.
+  const splitTrailing = splitPatchByFile(samplePatch("trail.js", "+added\n "));
+  assert.ok(splitTrailing[0].patch.endsWith("\n "), "splitPatchByFile must not trim trailing blank context line");
+
+  // 2. Truncated or quoted/missing batch section falls back ONCE per file without looping or caching empty.
+  const truncCalls = [];
+  const truncStates = new Map();
+  const truncGit = async (args) => {
+    const sep = args.indexOf("--");
+    const reqPaths = (sep >= 0 ? args.slice(sep + 1) : []).map((s) => s.replace(/^:\(top,literal\)/, ""));
+    truncCalls.push(reqPaths);
+    if (reqPaths.length > 1) {
+      return {
+        exitCode: 0,
+        stdout: `${samplePatch("small.js")}diff --git "a/tab\tname.js" "b/tab\tname.js"\n+truncated...`,
+        stderr: "",
+        truncated: true,
+      };
+    }
+    if (reqPaths[0] === "huge.js") {
+      return { exitCode: 0, stdout: "diff --git a/huge.js b/huge.js\n+huge", stderr: "", truncated: true };
+    }
+    return { exitCode: 0, stdout: samplePatch(reqPaths[0]), stderr: "", truncated: false };
+  };
+  const truncQueue = createPatchQueue({
+    onState: (p, st) => truncStates.set(p, st),
+  });
+  truncQueue.setRuntime(truncGit, {});
+  truncQueue.reset({
+    dir: "/repo",
+    mode: "working",
+    cacheKey: "working|/repo|HEAD",
+    immutable: false,
+    refArgs: ["HEAD"],
+  });
+  truncQueue.request({ path: "small.js", status: "modified", untracked: false, binary: false });
+  truncQueue.request({ path: "tab\tname.js", status: "modified", untracked: false, binary: false });
+  truncQueue.request({ path: "huge.js", status: "modified", untracked: false, binary: false });
+
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(truncStates.get("small.js")?.kind, "ready");
+  assert.equal(truncStates.get("tab\tname.js")?.kind, "ready");
+  assert.equal(truncStates.get("huge.js")?.kind, "truncated");
+  assert.equal(truncCalls.length, 3, "1 batch call + 2 single-file fallback calls (no retry loop)");
+
+  // 3. Added/deleted files never batch together, and priority on queue[0] marks urgent and runs immediately.
+  const statusCalls = [];
+  const statusGit = async (args) => {
+    const sep = args.indexOf("--");
+    const reqPaths = (sep >= 0 ? args.slice(sep + 1) : []).map((s) => s.replace(/^:\(top,literal\)/, ""));
+    statusCalls.push(reqPaths);
+    return { exitCode: 0, stdout: reqPaths.map((p) => samplePatch(p)).join(""), stderr: "", truncated: false };
+  };
+  const statusQueue = createPatchQueue({ onState: () => {} });
+  statusQueue.setRuntime(statusGit, {});
+  statusQueue.reset({
+    dir: "/repo",
+    mode: "working",
+    cacheKey: "working|/repo|HEAD",
+    immutable: false,
+    refArgs: ["HEAD"],
+  });
+  statusQueue.request({ path: "new.js", status: "added", untracked: false, binary: false });
+  statusQueue.request({ path: "old.js", status: "deleted", untracked: false, binary: false });
+  statusQueue.request({ path: "urgent.js", status: "modified", untracked: false, binary: false });
+  statusQueue.request({ path: "urgent.js", status: "modified", untracked: false, binary: false }, { priority: true });
+  statusQueue.request({ path: "normal.js", status: "modified", untracked: false, binary: false });
+
+  await new Promise((r) => setTimeout(r, 25));
+  assert.ok(
+    statusCalls.every((paths) => paths.length === 1),
+    `added, deleted, and promoted-urgent modified files should each run individually (got ${JSON.stringify(statusCalls)})`,
+  );
+
+  queue.dispose();
+  truncQueue.dispose();
+  statusQueue.dispose();
+});
+
+test("pierre + code-view: caches syntax tokens across reopens and finds matching lines", async () => {
+  disposeHighlighter();
+  const sample = "export function greet(name) {\n  return `Hello, ${name}!`;\n}\n";
+  assert.equal(getCachedCodeTokens(sample, "greet.ts", "light"), null);
+
+  const first = await highlightCodeLines(sample, "greet.ts", "light");
+  assert.ok(Array.isArray(first) && first.length === 4);
+
+  // Synchronous cache hit returns the exact cached token array.
+  const syncHit = getCachedCodeTokens(sample, "greet.ts", "light");
+  assert.strictEqual(syncHit, first);
+
+  // Async highlightCodeLines hits cache without re-highlighting.
+  let secondProgress = 0;
+  const second = await highlightCodeLines(sample, "greet.ts", "light", {
+    onProgress: () => {
+      secondProgress++;
+    },
+  });
+  assert.strictEqual(second, first);
+  assert.equal(secondProgress, 0);
+
+  // disposeHighlighter clears the token cache.
+  disposeHighlighter();
+  assert.equal(getCachedCodeTokens(sample, "greet.ts", "light"), null);
+
+  // findMatchingLines: case-insensitive, 1-based line numbers, bounded, and empty-safe.
+  const lines = ["Alpha beta", "gamma", "BETA delta", "beta epsilon"];
+  assert.deepEqual(findMatchingLines(lines, ""), []);
+  assert.deepEqual(findMatchingLines(lines, "beta"), [1, 3, 4]);
+  assert.deepEqual(findMatchingLines(lines, "BETA", 2), [1, 3]);
 });

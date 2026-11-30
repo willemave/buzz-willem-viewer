@@ -363,6 +363,7 @@ export function createDiffPanel(React, deps) {
     const explicitRef = parsed.ref || "";
     const rawRepoParam = parsed.repo || "";
     const filterKey = (parsed.files || []).join("\0");
+    const filterFiles = React.useMemo(() => (filterKey ? filterKey.split("\0") : []), [filterKey]);
 
     const initialRepoRef = React.useRef(null);
     if (initialRepoRef.current === null) {
@@ -372,9 +373,13 @@ export function createDiffPanel(React, deps) {
     const initialRepo = initialRepoRef.current;
 
     const [worktrees, setWorktrees] = React.useState([]);
+    const worktreesCountRef = React.useRef(0);
+    worktreesCountRef.current = worktrees.length;
     const [discovering, setDiscovering] = React.useState(true);
     const [selectedRepo, setSelectedRepo] = React.useState(initialRepo);
     const userPickedRepoRef = React.useRef(false);
+    const selfFolderVersionRef = React.useRef(-1);
+    const refsCacheRef = React.useRef(new Map());
     const [unresolvedRef, setUnresolvedRef] = React.useState(false);
     const [mode, setMode] = React.useState(parsed.mode || (parsed.base ? "branch" : "working"));
     const [baseRef, setBaseRef] = React.useState(parsed.base || "");
@@ -418,8 +423,11 @@ export function createDiffPanel(React, deps) {
     const selectRepoExplicitly = React.useCallback(
       (dir) => {
         userPickedRepoRef.current = true;
-        if (dir) {
-          channelFolders?.remember(conversation.channelId, dir, { trusted: true });
+        if (dir && channelFolders) {
+          const prevVersion = channelFolders.versionFor(conversation.channelId);
+          channelFolders.remember(conversation.channelId, dir, { trusted: true });
+          const nextVersion = channelFolders.versionFor(conversation.channelId);
+          if (nextVersion !== prevVersion) selfFolderVersionRef.current = nextVersion;
         }
         setSelectedRepo((prev) => {
           if (prev !== dir) {
@@ -437,8 +445,13 @@ export function createDiffPanel(React, deps) {
 
     // 1. Discover worktrees from Canvas + chat-mentioned paths, falling back to Buzz's repositories folder.
     React.useEffect(() => {
+      if (selfFolderVersionRef.current === channelFoldersVersion && worktreesCountRef.current > 0) {
+        selfFolderVersionRef.current = -1;
+        return undefined;
+      }
+      selfFolderVersionRef.current = -1;
       let cancelled = false;
-      setDiscovering(true);
+      setDiscovering((prev) => (worktreesCountRef.current === 0 ? true : prev));
       (async () => {
         const { canvasFolders, repoFolders, folders } = await collectChannelFolders({
           ctx,
@@ -538,6 +551,11 @@ export function createDiffPanel(React, deps) {
 
     const needsApproval = listState.kind === "needs-approval";
 
+    // Clear cached refs when host or approval policy changes so newly approved repos never reuse stale results.
+    React.useEffect(() => {
+      refsCacheRef.current.clear();
+    }, [git, host, approvedRoots, extraRoots]);
+
     // 2. Load git refs ONLY when mode displays ref pickers ("branch" or "range") and repo is approved.
     React.useEffect(() => {
       if (!git || !selectedRepo || (mode !== "branch" && mode !== "range")) {
@@ -549,8 +567,19 @@ export function createDiffPanel(React, deps) {
       let cancelled = false;
       setRefsLoaded(false);
       checkRootApproval({ host, candidateDir: selectedRepo, approvedRoots, extraRoots })
-        .then((res) => (res.approved ? listRefs(git, res.canonical) : []))
-        .then((found) => {
+        .then(async (res) => {
+          if (!res.approved) return { approved: false, found: [] };
+          const cacheKey = `${res.canonical}\0${refreshTick}`;
+          const cached = refsCacheRef.current.get(cacheKey);
+          if (cached) return { approved: true, found: cached };
+          const found = await listRefs(git, res.canonical);
+          if (found.length > 0) {
+            if (refsCacheRef.current.size > 16) refsCacheRef.current.clear();
+            refsCacheRef.current.set(cacheKey, found);
+          }
+          return { approved: true, found };
+        })
+        .then(({ found }) => {
           if (cancelled) return;
           setRefs(found);
           setRefsLoaded(true);
@@ -649,7 +678,7 @@ export function createDiffPanel(React, deps) {
           mode,
           base: mode === "branch" || mode === "range" ? baseRef || undefined : undefined,
           head: mode === "branch" || mode === "range" ? headRef || "HEAD" : undefined,
-          filterFiles: parsed.files || [],
+          filterFiles,
         });
         if (cancelled) return;
         queueRef.current.reset(result.comparison);
@@ -702,7 +731,7 @@ export function createDiffPanel(React, deps) {
       repoRegistry,
       settingsStore,
       parsed.file,
-      parsed.files,
+      filterFiles,
     ]);
 
     const currentFile = listState.files.find((f) => f.path === activeFile) || listState.files[0];
@@ -857,6 +886,8 @@ export function createDiffPanel(React, deps) {
           className: "bwv-btn",
           title: "Refresh diff",
           onClick: () => {
+            selfFolderVersionRef.current = -1;
+            refsCacheRef.current.clear();
             repoIndex?.invalidate(conversation.channelId);
             setRefreshTick((n) => n + 1);
           },

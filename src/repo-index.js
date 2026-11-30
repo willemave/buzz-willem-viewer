@@ -58,10 +58,11 @@ async function indexCheckout(git, top, head) {
   }
   const names = new Map();
   for (const path of paths) {
-    const name = baseName(path);
+    const name = path.slice(path.lastIndexOf("/") + 1);
     const matches = names.get(name);
-    if (matches) matches.push(path);
-    else names.set(name, [path]);
+    if (matches === undefined) names.set(name, path);
+    else if (typeof matches === "string") names.set(name, [matches, path]);
+    else matches.push(path);
   }
   return {
     top,
@@ -96,8 +97,9 @@ function createIndexSnapshot(dirs, checkouts, contextMetadata, allIncluded) {
     for (const dir of dirs) {
       const checkout = checkouts.get(dir);
       if (!checkout) return null;
-      const paths = checkout.names.get(name);
-      if (!paths) continue;
+      const matches = checkout.names.get(name);
+      if (!matches) continue;
+      const paths = typeof matches === "string" ? [matches] : matches;
       for (const file of paths) {
         if (file === path) return { dir, path: file };
         if (file === stripped && !diffMatch) diffMatch = { dir, path: file };
@@ -117,7 +119,12 @@ function createIndexSnapshot(dirs, checkouts, contextMetadata, allIncluded) {
       return allIncluded && dirs.length > 0 && dirs.every((dir) => checkouts.get(dir)?.complete);
     },
     resolveFile,
-    hasFile: (path) => Boolean(resolveFile(path)),
+    hasFile(candidate) {
+      // Message rendering only needs to know whether a bare filename exists.
+      const path = normalizePosixPath(candidate);
+      if (path.includes("/") || !dirs.every((dir) => checkouts.has(dir))) return Boolean(resolveFile(path));
+      return dirs.some((dir) => checkouts.get(dir).names.has(path));
+    },
     isLocalBranch: (name) => branches.has(String(name || "").trim().toLowerCase()),
   };
 }

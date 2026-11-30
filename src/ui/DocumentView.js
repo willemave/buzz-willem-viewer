@@ -1,6 +1,6 @@
-import { formatCommentBlock } from "../composer-bridge.js";
+import { formatCommentBlock, writeClipboard } from "../composer-bridge.js";
 import { createPdfViewer } from "../pdf-viewer.js";
-import { createPierreDiffView, highlightCodeLines, useColorMode } from "../pierre.js";
+import { createPierreDiffView, getCachedCodeTokens, highlightCodeLines, useColorMode } from "../pierre.js";
 import { mimeForPath } from "../targets.js";
 import { createCodeView } from "./CodeView.js";
 import {
@@ -106,9 +106,9 @@ export async function sendDocumentComments(
   return Boolean(result.ok);
 }
 
-/** Shared decoding, structured parsing, HTML CSP sanitization, and chunked Shiki highlighting. */
+/** Shared decoding, structured parsing, HTML CSP sanitization, and cached/chunked Shiki highlighting. */
 export function useDocumentContent(React, { bytes, fileKind, fileName, rawMode, themeType }) {
-  const [tokens, setTokens] = React.useState(null);
+  const [asyncTokens, setAsyncTokens] = React.useState(null);
 
   const text = React.useMemo(() => {
     if (!bytes || bytes.byteLength === 0 || BINARY_KINDS.has(fileKind)) return "";
@@ -145,6 +145,11 @@ export function useDocumentContent(React, { bytes, fileKind, fileName, rawMode, 
     [showsCode, text],
   );
 
+  const cachedTokens = React.useMemo(
+    () => (showsCode ? getCachedCodeTokens(text, fileName, themeType) : null),
+    [showsCode, text, fileName, themeType],
+  );
+
   const canToggleRaw =
     Boolean(text) &&
     (fileKind === "markdown" ||
@@ -159,24 +164,26 @@ export function useDocumentContent(React, { bytes, fileKind, fileName, rawMode, 
       (fileKind === "json" && parsedJson.ok));
 
   React.useEffect(() => {
-    if (!showsCode) {
-      setTokens(null);
+    if (!showsCode || cachedTokens) {
+      setAsyncTokens(null);
       return;
     }
     let cancelled = false;
-    setTokens(null);
+    setAsyncTokens(null);
     highlightCodeLines(text, fileName, themeType, {
       isCancelled: () => cancelled,
       onProgress: (partial) => {
-        if (!cancelled) setTokens(partial);
+        if (!cancelled) setAsyncTokens(partial);
       },
     }).then((res) => {
-      if (!cancelled) setTokens(res);
+      if (!cancelled) setAsyncTokens(res);
     });
     return () => {
       cancelled = true;
     };
-  }, [showsCode, text, fileName, themeType]);
+  }, [showsCode, cachedTokens, text, fileName, themeType]);
+
+  const tokens = cachedTokens || asyncTokens;
 
   return { text, lines, parsedJson, parsedXml, sanitizedHtml, showsCode, canToggleRaw, tokens };
 }
@@ -224,7 +231,7 @@ export function createDocumentStage(React, deps) {
   const h = React.createElement;
   const icons = deps.icons || createIcons(React);
   const PdfViewer = createPdfViewer(React);
-  const CodeView = createCodeView(React);
+  const CodeView = createCodeView(React, icons);
   const { CommentSurface, CommentSummary } = createCommentKit(React);
   const JsonViewer = createJsonViewer(React, icons);
   const CsvView = createCsvView(React, icons);
@@ -269,11 +276,23 @@ export function createDocumentStage(React, deps) {
     const { ctx, composerBridge } = deps;
     const themeType = useColorMode(React);
     const [rawMode, setRawMode] = React.useState(false);
+    const [findOpen, setFindOpen] = React.useState(false);
+    const [copiedText, setCopiedText] = React.useState(false);
+    const copyTimerRef = React.useRef(null);
     const [mediaBlobUrl, setMediaBlobUrl] = React.useState("");
 
     React.useEffect(() => {
       setRawMode(false);
+      setFindOpen(false);
+      setCopiedText(false);
     }, [commentKey]);
+
+    React.useEffect(
+      () => () => {
+        if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      },
+      [],
+    );
 
     const needsMediaBlob =
       Boolean(bytes && bytes.byteLength > 0) &&
@@ -346,6 +365,18 @@ export function createDocumentStage(React, deps) {
         getLines: () => (lines.length > 0 ? lines : text ? text.replace(/\r\n/g, "\n").split("\n") : []),
       });
 
+    const handleCopyText = React.useCallback(async () => {
+      if (!text) return;
+      if (await writeClipboard(host, text)) {
+        setCopiedText(true);
+        if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopiedText(false);
+        }, 1600);
+      }
+    }, [host, text]);
+
     const commentedMap = React.useMemo(() => commentedLines(comments, activeId), [comments, activeId]);
 
     const renderCodeView = () =>
@@ -356,6 +387,8 @@ export function createDocumentStage(React, deps) {
         anchorEndLine,
         onSelectLines: handleSelectCodeLines,
         commented: commentedMap,
+        findOpen,
+        onFindOpenChange: setFindOpen,
       });
 
     const renderBody = () => {
@@ -458,8 +491,36 @@ export function createDocumentStage(React, deps) {
           "div",
           { className: "bwv-header-actions" },
           headerLeadingActions,
+          contentReady && showsCode
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  className: `bwv-btn bwv-btn-icon ${findOpen ? "bwv-btn-active" : ""}`,
+                  title: "Find in file (⌘F)",
+                  "aria-label": "Find in file",
+                  onClick: () => setFindOpen((v) => !v),
+                },
+                icons.search(),
+              )
+            : null,
+          contentReady && text
+            ? h(
+                "button",
+                {
+                  type: "button",
+                  className: `bwv-btn bwv-btn-icon ${copiedText ? "bwv-btn-success" : ""}`,
+                  title: copiedText ? "Copied" : "Copy file contents",
+                  "aria-label": "Copy file contents",
+                  onClick: () => void handleCopyText(),
+                },
+                copiedText ? icons.check() : icons.copy(),
+              )
+            : null,
           canToggleRaw ? h(ViewModeToggle, { rawMode, onChange: setRawMode }) : null,
-          canToggleRaw && headerTrailingActions ? h("span", { className: "bwv-sep", "aria-hidden": "true" }) : null,
+          (canToggleRaw || (contentReady && text)) && headerTrailingActions
+            ? h("span", { className: "bwv-sep", "aria-hidden": "true" })
+            : null,
           headerTrailingActions,
         ),
       ),

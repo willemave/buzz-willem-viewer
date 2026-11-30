@@ -112,17 +112,38 @@ const trimShikiPlugin = {
       resolveDir: process.cwd(),
     }));
 
+    // Deduplicate hast-util-to-html across @pierre/diffs (9.0.5) and @shikijs/core (9.0.7).
+    let canonicalHastToHtml = null;
+    build.onResolve({ filter: /^hast-util-to-html$/ }, async (args) => {
+      if (args.pluginData?.deduped) return undefined;
+      if (!canonicalHastToHtml) {
+        const resolved = await build.resolve(args.path, {
+          resolveDir: args.resolveDir,
+          kind: args.kind,
+          pluginData: { deduped: true },
+        });
+        if (resolved.path) canonicalHastToHtml = resolved.path;
+        return resolved;
+      }
+      return { path: canonicalHastToHtml };
+    });
+
     // Never ship Oniguruma WASM, @pierre/highlights, unused streaming/editor highlighters, or Shiki theme lists.
     build.onResolve(
       {
         filter:
-          /^(?:shiki\/(?:engine\/oniguruma|wasm)|@pierre\/highlights(?:\/themes\/loader)?)$|\/(?:backends\/highlights|highlights-editor|highlights-stream|shiki-editor|shiki-stream)\.js$|@pierre\/theming\/dist\/collections\/shiki\.js$/,
+          /^(?:shiki\/(?:engine\/oniguruma|wasm)|@pierre\/highlights(?:\/themes\/loader)?)$|\/(?:backends\/highlights|highlights-editor|highlights-stream|shiki-editor|shiki-stream)\.js$|(?:^|\.|\/)collections\/shiki\.js$/,
       },
-      () => ({ path: "virtual:unused-highlighter", namespace: "viewer-virtual" }),
+      (args) => {
+        if (args.path.endsWith("collections/shiki.js") && !args.resolveDir.includes("@pierre")) {
+          return undefined;
+        }
+        return { path: "virtual:unused-highlighter", namespace: "viewer-virtual" };
+      },
     );
     build.onLoad({ filter: /^virtual:unused-highlighter$/, namespace: "viewer-virtual" }, () => ({
       contents:
-        "export const LiveTokenizer = undefined; export const codeToTokens = undefined; export const isSupportedLanguage = undefined; export const ShikiStreamTokenizer = undefined; export const ShikiEditorTokenizer = undefined; export const HighlightsEditorTokenizer = undefined; export const HighlightsStreamTokenizer = undefined; export const shikiThemes = {}; export default {}; export class HighlightsHighlighter { constructor() { throw new Error('highlights backend disabled'); } }",
+        "export const LiveTokenizer = undefined; export const codeToTokens = undefined; export const isSupportedLanguage = undefined; export const ShikiStreamTokenizer = undefined; export const ShikiEditorTokenizer = undefined; export const HighlightsEditorTokenizer = undefined; export const HighlightsStreamTokenizer = undefined; export const shikiThemes = { getThemes: () => [] }; export default {}; export class HighlightsHighlighter { constructor() { throw new Error('highlights backend disabled'); } }",
     }));
   },
 };

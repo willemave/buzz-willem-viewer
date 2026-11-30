@@ -2,6 +2,7 @@ import { formatCommentBlock, writeClipboard } from "../composer-bridge.js";
 import { createPierreDiffView } from "../pierre.js";
 import { createCommentKit, diffAnnotations, lineRangeLabel, renderDiffAnnotation, useComments } from "./comments.js";
 import { createIcons } from "./icons.js";
+import { useDeferredFilter } from "./StructuredViews.js";
 
 const SPLIT_BREAKPOINT_PX = 760;
 const RAIL_BREAKPOINT_PX = 880;
@@ -268,10 +269,13 @@ export function createDiffWorkspace(React, sharedIcons) {
     const [styleOverride, setStyleOverride] = React.useState(null);
     const [drawerOpen, setDrawerOpen] = React.useState(false);
     const [treeQuery, setTreeQuery] = React.useState("");
+    const deferredTreeQuery = useDeferredFilter(React, treeQuery);
     const [copiedLink, setCopiedLink] = React.useState(false);
     const [collapsedPaths, setCollapsedPaths] = React.useState(() => new Set());
     const collapsedPathsRef = React.useRef(collapsedPaths);
     collapsedPathsRef.current = collapsedPaths;
+    const patchesByPathRef = React.useRef(patchesByPath);
+    patchesByPathRef.current = patchesByPath;
 
     React.useEffect(() => {
       const el = panelRef.current;
@@ -436,10 +440,10 @@ export function createDiffWorkspace(React, sharedIcons) {
     }, [files]);
 
     const filteredFiles = React.useMemo(() => {
-      const q = treeQuery.trim().toLowerCase();
+      const q = deferredTreeQuery.toLowerCase();
       if (!q) return files;
       return files.filter((f) => f.path.toLowerCase().includes(q));
-    }, [files, treeQuery]);
+    }, [files, deferredTreeQuery]);
 
     const allExpanded = files.length === 0 || files.every((f) => !collapsedPaths.has(f.path));
     const allCollapsed = files.length > 0 && files.every((f) => collapsedPaths.has(f.path));
@@ -473,7 +477,7 @@ export function createDiffWorkspace(React, sharedIcons) {
       (path) => {
         onSelectFile(path);
         const match = files.find((f) => f.path === path);
-        if (match && !match.binary && !patchesByPath?.get(path)) {
+        if (match && !match.binary && !patchesByPathRef.current?.get(path)) {
           onRequestPatch?.(match, { priority: true });
         }
         setCollapsedPaths((prev) => {
@@ -484,7 +488,7 @@ export function createDiffWorkspace(React, sharedIcons) {
         });
         scrollFileIntoView(path);
       },
-      [files, onRequestPatch, onSelectFile, patchesByPath, scrollFileIntoView],
+      [files, onRequestPatch, onSelectFile, scrollFileIntoView],
     );
 
     const handleCopyLink = async () => {

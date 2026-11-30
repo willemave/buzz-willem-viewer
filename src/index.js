@@ -24,6 +24,7 @@ import {
   extractChatDiffs,
   findInlinePathRanges,
   isAbsoluteLocalPath,
+  isBrowsableWebUrl,
   isViewableAttachment,
   parseViewerTarget,
   resolveBacktickTarget,
@@ -236,7 +237,7 @@ export function apply(ctx) {
     // One delegated click/keydown handler for all enhanced inline backtick links (zero per-element listeners).
     const openBoundTarget = (binding) => {
       if (binding.open?.(binding.target) !== false) return;
-      if (browserDestination(binding.target, settingsStore.snapshot().systemBrowserHosts) !== "system") return;
+      if (!isBrowsableWebUrl(binding.target)) return;
       // Programmatic panel opens return false for external URLs. Use the same anchor as ordinary chat links.
       const link = document.createElement("a");
       link.href = binding.target;
@@ -520,27 +521,41 @@ export function apply(ctx) {
 
   // 4. Inline bare-path & contextual PR #123 detector in plain prose (native inline <a> for WKWebView geometry).
   // Must be a plain function (not a React.memo object) because Buzz requires typeof entry.component === "function".
-  function InlinePathLink({ text, message, open }) {
+  function InlinePathLink({ text, content, open }) {
     const prMatch = /^PR\s*#(\d+)$/i.exec(text);
-    const ghRepo = prMatch ? repoIndex.lookup(message?.channelId)?.primaryGitHubRepo : "";
-    const target = prMatch && ghRepo ? `https://github.com/${ghRepo}/pull/${prMatch[1]}` : text;
-    const href = prMatch && ghRepo ? target : buildFileTarget({ path: text });
+    if (prMatch) return h(InlinePullRequest, { text, number: prMatch[1], channelId: content.message?.channelId, open });
+    return inlineAnchor(text, open);
+  }
+
+  function InlinePullRequest({ text, number, channelId, open }) {
+    const repo = React.useSyncExternalStore(
+      repoIndex.subscribe, () => repoIndex.lookup(channelId)?.primaryGitHubRepo || "", () => "",
+    );
+    if (!repo) return text;
+    const url = `https://github.com/${repo}/pull/${number}`;
+    return inlineAnchor(text, open, url);
+  }
+
+  function inlineAnchor(text, open, url) {
     return h(
       "a",
       {
-        href,
+        href: url || buildFileTarget({ path: text }),
+        target: url ? "_blank" : undefined,
+        rel: url ? "noopener noreferrer" : undefined,
         className: "bwv-inline-path",
-        title: prMatch && ghRepo ? `Open ${target}` : `Open ${text} in side viewer`,
+        title: url ? `Open ${url}` : `Open ${text} in side viewer`,
         onClick: (e) => {
+          if (url && (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)) return;
+          if (open(url || text) === false && url) return;
           e.preventDefault();
           e.stopPropagation();
-          open(target);
         },
         onKeyDown: (e) => {
           if (e.key === " ") {
             e.preventDefault();
             e.stopPropagation();
-            open(target);
+            e.currentTarget.click();
           }
         },
       },
@@ -621,15 +636,15 @@ export function apply(ctx) {
         },
         () => "1:1",
       );
-      const indexVersion = React.useSyncExternalStore(
-        repoIndex.subscribe,
-        () => repoIndex.versionFor(message?.channelId),
-        () => 0,
-      );
       const enabled = flagKey[0] === "1";
       const allowLocal = flagKey[2] === "1";
       const content = typeof message?.content === "string" ? message.content : "";
       const hasBackticks = enabled && content.includes("`");
+      const indexVersion = React.useSyncExternalStore(
+        repoIndex.subscribe,
+        () => hasBackticks ? repoIndex.versionFor(message?.channelId) : 0,
+        () => 0,
+      );
 
       React.useEffect(() => {
         channelFolders.observeMessage(message);

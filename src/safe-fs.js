@@ -1,3 +1,4 @@
+import { createHostLookupCache } from "./host-cache.js";
 import {
   baseName,
   dirName,
@@ -7,14 +8,12 @@ import {
   resolveInsideRoot,
 } from "./targets.js";
 
-const MAX_DIR_CACHE_ENTRIES = 512;
-const dirCacheByHost = new WeakMap();
+const directoryLookup = createHostLookupCache(10_000, 512);
 
 function joinChild(parent, leaf) {
   return parent === "/" ? `/${leaf}` : `${parent}/${leaf}`;
 }
 
-const DIR_CACHE_TTL_MS = 10_000;
 
 async function resolveDirDirect(host, rawDir) {
   const key = String(rawDir || "").trim();
@@ -30,25 +29,8 @@ export async function resolveDirCached(host, rawDir, { allowMissing = false } = 
   if (!key) return "";
   if (!host?.resolveDirectory) return key;
 
-  let cache = dirCacheByHost.get(host);
-  if (!cache) {
-    cache = new Map();
-    dirCacheByHost.set(host, cache);
-  }
-  const hit = cache.get(key);
-  if (hit && Date.now() - hit.at < DIR_CACHE_TTL_MS) return hit.value;
-
   try {
-    const resolved = await host.resolveDirectory(key, { create: false });
-    if (resolved) {
-      cache.set(key, { value: resolved, at: Date.now() });
-      if (cache.size > MAX_DIR_CACHE_ENTRIES) {
-        const oldest = cache.keys().next().value;
-        if (oldest !== undefined) cache.delete(oldest);
-      }
-      return resolved;
-    }
-    return "";
+    return await directoryLookup(host, key, () => resolveDirDirect(host, key));
   } catch (err) {
     if (allowMissing) return "";
     throw err;
@@ -78,28 +60,11 @@ export async function resolveSafeFilePath(host, rootDir, relPath) {
 
 /** Canonicalizes a list of root paths in parallel while preserving deduplicated order. */
 export async function canonicalizeRoots(host, roots) {
-  const uniqueRaw = [];
-  const seenRaw = new Set();
-  for (const raw of roots || []) {
-    const trimmed = String(raw || "").trim();
-    if (!trimmed || seenRaw.has(trimmed)) continue;
-    seenRaw.add(trimmed);
-    uniqueRaw.push(trimmed);
-  }
-  if (uniqueRaw.length === 0) return [];
-
+  const uniqueRaw = new Set((roots || []).map((raw) => String(raw || "").trim()).filter(Boolean));
   const resolvedList = await Promise.all(
-    uniqueRaw.map((item) => resolveDirCached(host, item, { allowMissing: true })),
+    Array.from(uniqueRaw, (item) => resolveDirCached(host, item, { allowMissing: true })),
   );
-
-  const out = [];
-  const seen = new Set();
-  for (const resolved of resolvedList) {
-    if (!resolved || seen.has(resolved)) continue;
-    seen.add(resolved);
-    out.push(resolved);
-  }
-  return out;
+  return [...new Set(resolvedList.filter(Boolean))];
 }
 
 /** Checks whether candidateDir sits inside any user-approved root. */
@@ -175,14 +140,7 @@ export async function resolveTrustedChannelFolders({
     }),
   );
 
-  const out = [];
-  const seen = new Set();
-  for (const dir of resolvedList) {
-    if (!dir || seen.has(dir)) continue;
-    seen.add(dir);
-    out.push(dir);
-  }
-  return out;
+  return [...new Set(resolvedList.filter(Boolean))];
 }
 
 /**
@@ -338,21 +296,24 @@ export async function readApprovedLocalFile({
     approvalRoot = resolved.canonicalRoot;
   } else {
     canonicalParent = await resolveDirDirect(host, dirName(rawPath));
+    if (!canonicalParent) throw new Error(`File directory not found: ${rawPath}`);
     finalPath = joinChild(canonicalParent, baseName(rawPath));
     const matchingRoot = roots.find((r) => isPathInsideRoot(canonicalParent, r.dir));
-    approvalRoot = matchingRoot ? matchingRoot.dir : canonicalParent;
+    approvalRoot = matchingRoot && matchingRoot.dir !== canonicalParent
+      ? await resolveDirDirect(host, matchingRoot.dir) : canonicalParent;
   }
 
-  const approval = await checkRootApproval({
-    host,
-    candidateDir: approvalRoot,
-    approvedRoots,
-    extraRoots,
-  });
-  if (!approval.approved) {
+  if (!approvalRoot || !isPathInsideRoot(canonicalParent, approvalRoot)) {
+    throw new Error(`Blocked file directory outside workspace root: ${rawPath}`);
+  }
+  const configured = [...approvedRoots, ...extraRoots];
+  // Both paths above already resolved the approval root on disk for this read.
+  const approved = configured.includes(approvalRoot) ||
+    (await canonicalizeRoots(host, configured)).some((root) => isPathInsideRoot(approvalRoot, root));
+  if (!approved) {
     return {
       status: "needs-approval",
-      approvalRoot: approval.canonical,
+      approvalRoot,
       path: finalPath,
     };
   }
@@ -362,7 +323,7 @@ export async function readApprovedLocalFile({
   return {
     status: "ok",
     path: finalPath,
-    approvalRoot: approval.canonical,
+    approvalRoot,
     bytes,
   };
 }

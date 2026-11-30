@@ -330,27 +330,22 @@ export function createFilePanel(React, deps) {
 
         // Strict target: explicit wt_ ref, parsed.root, or user's dropdown selection.
         if (isStrictTarget) {
-          const strictRoot = userSelectedRoot;
+          let path = parsed.path;
+          let result;
           try {
-            const res = await tryReadPath(parsed.path, strictRoot);
-            if (!cancelled && res.status === "ok" && userPickedRootRef.current) {
-              rememberCheckout(res.approvalRoot || strictRoot);
-            }
-            applyReadResult(res, { dir: strictRoot, path: parsed.path });
-            return;
+            result = await tryReadPath(path, userSelectedRoot);
           } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (explicitRef || /^Blocked\b/i.test(msg)) throw err;
-            if (strippedDiffPath && strictRoot) {
-              const res = await tryReadPath(strippedDiffPath, strictRoot);
-              if (!cancelled && res.status === "ok" && userPickedRootRef.current) {
-                rememberCheckout(res.approvalRoot || strictRoot);
-              }
-              applyReadResult(res, { dir: strictRoot, path: strippedDiffPath });
-              return;
+            if (explicitRef || !userSelectedRoot || !strippedDiffPath || /^Blocked\b/i.test(err?.message || String(err))) {
+              throw err;
             }
-            throw err;
+            path = strippedDiffPath;
+            result = await tryReadPath(path, userSelectedRoot);
           }
+          if (!cancelled && result.status === "ok" && userPickedRootRef.current) {
+            rememberCheckout(result.approvalRoot || userSelectedRoot);
+          }
+          applyReadResult(result, { dir: userSelectedRoot, path });
+          return;
         }
 
         // Relative path precedence: Canvas/extraRoots first, then trusted remembered checkouts.
@@ -394,13 +389,8 @@ export function createFilePanel(React, deps) {
         if (await tryDirectInRoots(fastRoots)) return;
 
         // Try trusted paths mentioned in channel messages before falling back to repo searches.
-        let repoFoldersCache = null;
-        const loadRepoFolders = async () => {
-          if (repoFoldersCache === null) {
-            repoFoldersCache = await getRepositoryFolders(host, conversation.scope);
-          }
-          return repoFoldersCache;
-        };
+        let repoFolders;
+        const loadRepoFolders = () => repoFolders ??= getRepositoryFolders(host, conversation.scope);
 
         let observedDirs = [];
         if (observedEntries.length > 0 && !cancelled) {
