@@ -4,6 +4,7 @@ export const MAX_APPROVED_ROOTS = 200;
 
 export const DEFAULT_SETTINGS = Object.freeze({
   openWebLinksInViewer: true,
+  systemBrowserHosts: ["blockcell.sqprod.co"],
   openLocalLinksInViewer: true,
   openBacktickTargets: true,
   addAgentDiffInstructions: true,
@@ -32,6 +33,21 @@ function cleanRoots(value, maxCount) {
   return out;
 }
 
+function normalizeBrowserHost(entry) {
+  if (typeof entry !== "string") return "";
+  const pattern = entry.trim().replace(/\.$/, "");
+  const wildcard = pattern.startsWith("*.");
+  const name = wildcard ? pattern.slice(2) : pattern;
+  if (!name || /[\s/\\@?#%*]/.test(name)) return "";
+  if (name.includes(":") && !(name.startsWith("[") && name.endsWith("]"))) return "";
+  try {
+    const { hostname } = new URL(`https://${name}`);
+    return wildcard ? `*.${hostname}` : hostname;
+  } catch {
+    return "";
+  }
+}
+
 export function normalizeSettings(raw) {
   const input = raw && typeof raw === "object" ? raw : {};
   const style =
@@ -40,7 +56,10 @@ export function normalizeSettings(raw) {
       : "auto";
   const extraRoots = cleanRoots(input.extraRoots, MAX_EXTRA_ROOTS);
   const approvedRoots = cleanRoots(input.approvedRoots, MAX_APPROVED_ROOTS);
+  const hosts = Array.isArray(input.systemBrowserHosts) ? input.systemBrowserHosts : DEFAULT_SETTINGS.systemBrowserHosts;
+  const systemBrowserHosts = [...new Set(hosts.map(normalizeBrowserHost).filter(Boolean))];
   return {
+    systemBrowserHosts,
     openWebLinksInViewer:
       typeof input.openWebLinksInViewer === "boolean"
         ? input.openWebLinksInViewer
@@ -85,6 +104,9 @@ export function createSettingsStore(storage = typeof localStorage !== "undefined
   function save(next) {
     const normalized = normalizeSettings(next);
     // Preserve array references when unchanged so open panels don't reload on unrelated settings changes.
+    if (sameStringArray(normalized.systemBrowserHosts, current.systemBrowserHosts)) {
+      normalized.systemBrowserHosts = current.systemBrowserHosts;
+    }
     if (sameStringArray(normalized.extraRoots, current.extraRoots)) {
       normalized.extraRoots = current.extraRoots;
     }

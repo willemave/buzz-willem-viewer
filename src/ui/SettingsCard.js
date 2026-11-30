@@ -40,6 +40,24 @@ export function createSettingsCard(React, settingsStore) {
         "Open web links in side browser",
         "Opens ordinary http(s) chat links in the native Wry side panel (Docs, GitHub, and Builderlab keep their own panels).",
       ),
+      h(
+        "label",
+        { className: "bwv-settings-col" },
+        h("span", { className: "bwv-settings-label" }, "Sites to open in your system browser"),
+        h("span", { className: "bwv-muted" }, "Applies to links opened from Buzz. Enter one hostname per line, or *.example.com for subdomains."),
+        h("textarea", {
+          key: settings.systemBrowserHosts.join("\n"),
+          defaultValue: settings.systemBrowserHosts.join("\n"),
+          className: "bwv-textarea",
+          rows: 2,
+          spellCheck: false,
+          onBlur: (e) => {
+            const input = e.currentTarget;
+            const saved = settingsStore.update({ systemBrowserHosts: input.value.split(/\r?\n/) });
+            input.value = saved.systemBrowserHosts.join("\n");
+          },
+        }),
+      ),
       toggleRow(
         "openLocalLinksInViewer",
         "Open local & relative file links in viewer",
@@ -48,7 +66,7 @@ export function createSettingsCard(React, settingsStore) {
       toggleRow(
         "openBacktickTargets",
         "Make backticked URLs & file paths clickable inline",
-        "Turns URLs, viewer:// links, and file paths inside inline `backticks` into clickable links that open directly in Willem Viewer.",
+        "Makes URLs and file paths inside inline code clickable.",
       ),
       toggleRow(
         "addAgentDiffInstructions",

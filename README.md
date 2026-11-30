@@ -15,6 +15,7 @@ One resizable side-panel viewer for Buzz that combines a **Pierre worktree diff 
 2. **Built-in Wry Browser (`ctx.browser.View`)**
    - Reuses Buzz's native macOS Tauri `wry` (`WKWebView`) with private storage, address bar, and navigation controls.
    - Registered as a catch-all at `order: 100` so Docs, GitHub, Builderlab, and specialized Buzz panels keep winning.
+   - Blockcell chat links open in your system browser for managed sign-in. Under **Willem Viewer → Sites to open in your system browser**, you can add a hostname or a wildcard such as `*.example.com`.
 
 3. **Markdown Link Decoration & Universal File Viewer**
    - Decorates relative/local Markdown links (`[file](./src/app.ts#L10-L25)`), `file://` URLs, bare prose file paths, diff links, and web URLs with subtle type badges.

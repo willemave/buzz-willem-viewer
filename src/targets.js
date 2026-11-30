@@ -381,17 +381,24 @@ export function isLocalFileTarget(raw) {
   return isRelativeLocalPath(value);
 }
 
-/** Strict URL check for browser navigation: only http(s), excluding Buzz synthetic changeset URLs. */
-export function isBrowsableWebUrl(raw) {
+/** Chooses a browser only for navigable web URLs. A wildcard matches subdomains of its suffix. */
+export function browserDestination(raw, systemBrowserHosts = []) {
   try {
     const parsed = new URL(String(raw || "").trim());
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-    if (parsed.username || parsed.password) return false;
-    if (parsed.hostname.endsWith(".invalid")) return false;
-    return true;
+    const host = parsed.hostname.replace(/\.$/, "");
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password || host.endsWith(".invalid")) return null;
+    const external = systemBrowserHosts.some((pattern) =>
+      pattern.startsWith("*.") ? host.endsWith(pattern.slice(1)) : host === pattern,
+    );
+    return external ? "system" : "viewer";
   } catch {
-    return false;
+    return null;
   }
+}
+
+export function isBrowsableWebUrl(raw) {
+  return browserDestination(raw) !== null;
 }
 
 /** Removes embedded userinfo (user:pass@) before rendering or sharing a web URL. */

@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { spawn as nodeSpawn } from "node:child_process";
 
 import {
+  browserDestination,
   buildAttachmentTarget,
   buildBrowserTarget,
   buildDiffTarget,
@@ -215,6 +216,8 @@ test("targets: resolves inline backtick targets without false positives on MIME 
   assert.equal(jsonHit?.parsed?.fileKind, "json");
 
   const webHit = resolveBacktickTarget("https://github.com/willemave/buzz-willem-viewer");
+  const literal = "https://blockcell.sqprod.co/sites/report/?v=2#results!";
+  assert.equal(resolveBacktickTarget(literal)?.target, literal);
   assert.equal(webHit?.kind, "browser");
   assert.equal(webHit?.target, "https://github.com/willemave/buzz-willem-viewer");
 
@@ -776,11 +779,26 @@ test("settings: persists, normalizes, and resets defaults", () => {
   };
   const store = createSettingsStore(storage);
   assert.equal(store.snapshot().openWebLinksInViewer, true);
+  assert.deepEqual(store.snapshot().systemBrowserHosts, ["blockcell.sqprod.co"]);
+  store.update({ systemBrowserHosts: [" *.EXAMPLE.com. ", "internal.test", "internal.test", ""] });
+  const hosts = createSettingsStore(storage).snapshot().systemBrowserHosts;
+  assert.deepEqual(hosts, ["*.example.com", "internal.test"]);
+  assert.equal(browserDestination("https://www.example.com./page#section", hosts), "system");
+  assert.equal(browserDestination("https://example.com", hosts), "viewer");
+  assert.equal(browserDestination("https://notexample.com", hosts), "viewer");
+  store.update({ systemBrowserHosts: ["*.münich.example"] });
+  assert.equal(browserDestination("https://www.münich.example/page", store.snapshot().systemBrowserHosts), "system");
+  assert.equal(browserDestination("https://internal.test", hosts), "system");
+  assert.equal(browserDestination("https://user:pass@internal.test", hosts), null);
+  assert.equal(browserDestination("file://internal.test/path", hosts), null);
+  store.update({ systemBrowserHosts: [] });
+  assert.deepEqual(createSettingsStore(storage).snapshot().systemBrowserHosts, []);
   store.update({ openWebLinksInViewer: false, defaultDiffStyle: "split", extraRoots: ["  ~/repo  ", ""] });
   assert.equal(store.snapshot().openWebLinksInViewer, false);
   assert.equal(store.snapshot().defaultDiffStyle, "split");
   assert.deepEqual(store.snapshot().extraRoots, ["~/repo"]);
   store.reset();
+  assert.deepEqual(store.snapshot().systemBrowserHosts, ["blockcell.sqprod.co"]);
   assert.equal(store.snapshot().openWebLinksInViewer, true);
   assert.equal(store.snapshot().defaultDiffStyle, "auto");
 });
@@ -898,6 +916,10 @@ test("built plugin.js: loads cleanly as ESM and registers all Buzz contributions
   assert.equal(browserPanel.order, 100);
   assert.equal(browserPanel.inline, false);
   assert.equal(browserPanel.matches("https://diffs.com"), true);
+  const blockcellReport = "https://blockcell.sqprod.co/sites/report/?v=2#results";
+  assert.equal(browserPanel.matches(blockcellReport), false);
+  assert.equal(browserPanel.matches("https://blockcell.sqprod.co.example.org/"), true);
+  assert.equal(viewerPanel.matches(buildBrowserTarget(blockcellReport)), true);
   assert.equal(browserPanel.matches("https://changeset.buzz.changesets.invalid/?turn=1"), false);
   assert.equal(browserPanel.matches(buildBrowserTarget("https://diffs.com")), false);
 

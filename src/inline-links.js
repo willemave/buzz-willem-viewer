@@ -28,8 +28,7 @@ export function clearLocalBranches() {
   knownLocalBranches.clear();
 }
 
-function cleanInlineCandidate(raw) {
-  let value = String(raw || "").trim().replace(/^<|>$/g, "");
+function cleanInlineCandidate(value) {
   while (/[.,;:!?'"`]$/.test(value)) value = value.slice(0, -1);
   while (value.endsWith(")")) {
     const opens = (value.match(/\(/g) || []).length;
@@ -146,14 +145,15 @@ export function resolveBacktickTarget(
 ) {
   if (typeof rawText !== "string") return null;
   if (rawText.includes("\n") || rawText.includes("\r")) return null;
-  const candidate = cleanInlineCandidate(rawText);
-  if (!candidate || candidate.length < 3 || candidate.length > 1024) return null;
-
-  if (isBrowsableWebUrl(candidate) && !isMediaEmbedUrl(candidate)) {
-    const cleanUrl = stripUrlCredentials(candidate);
+  const literal = rawText.trim().replace(/^<|>$/g, "");
+  if (literal.length < 3 || literal.length > 1024) return null;
+  if (isBrowsableWebUrl(literal)) {
+    if (isMediaEmbedUrl(literal)) return null;
+    const cleanUrl = stripUrlCredentials(literal);
     // Pass raw URL so buzz.github / Docs / Builderlab win at order 0 and Wry Browser catches at order 100.
     return { kind: "browser", target: cleanUrl, title: cleanUrl };
   }
+  const candidate = cleanInlineCandidate(literal);
 
   // Contextual `PR #123` resolves against the channel's GitHub remote.
   const prMatch = PR_REF_RE.exec(candidate);

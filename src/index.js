@@ -12,6 +12,7 @@ import { createRepoIndex } from "./repo-index.js";
 import { createSettingsStore } from "./settings.js";
 import {
   baseName,
+  browserDestination,
   buildAttachmentTarget,
   buildBrowserTarget,
   buildChatDiffTarget,
@@ -23,7 +24,6 @@ import {
   extractChatDiffs,
   findInlinePathRanges,
   isAbsoluteLocalPath,
-  isBrowsableWebUrl,
   isViewableAttachment,
   parseViewerTarget,
   resolveBacktickTarget,
@@ -234,6 +234,18 @@ export function apply(ctx) {
     const unsubRelay = ctx.relay?.subscribe?.(syncRelayScope);
 
     // One delegated click/keydown handler for all enhanced inline backtick links (zero per-element listeners).
+    const openBoundTarget = (binding) => {
+      if (binding.open?.(binding.target) !== false) return;
+      if (browserDestination(binding.target, settingsStore.snapshot().systemBrowserHosts) !== "system") return;
+      // Programmatic panel opens return false for external URLs. Use the same anchor as ordinary chat links.
+      const link = document.createElement("a");
+      link.href = binding.target;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    };
     const onDelegatedClick = (event) => {
       if (event.defaultPrevented) return;
       const codeEl = event.target?.closest?.("code.bwv-inline-code-link");
@@ -244,7 +256,7 @@ export function apply(ctx) {
       if (selection && !selection.isCollapsed) return;
       event.preventDefault();
       event.stopPropagation();
-      binding.open?.(binding.target);
+      openBoundTarget(binding);
     };
     const onDelegatedKeyDown = (event) => {
       if (event.key !== "Enter" && event.key !== " ") return;
@@ -254,7 +266,7 @@ export function apply(ctx) {
       if (!binding) return;
       event.preventDefault();
       event.stopPropagation();
-      binding.open?.(binding.target);
+      openBoundTarget(binding);
     };
     if (typeof document !== "undefined") {
       document.addEventListener("click", onDelegatedClick);
@@ -456,8 +468,8 @@ export function apply(ctx) {
       inline: false,
       matches: (url) => {
         if (!scope.browser.available) return false;
-        if (!settingsStore.snapshot().openWebLinksInViewer) return false;
-        return isBrowsableWebUrl(url);
+        const { openWebLinksInViewer, systemBrowserHosts } = settingsStore.snapshot();
+        return openWebLinksInViewer && browserDestination(url, systemBrowserHosts) === "viewer";
       },
       component: ViewerRouter,
     });
@@ -683,7 +695,7 @@ export function apply(ctx) {
                 codeEl.classList.add("bwv-inline-code-link");
                 codeEl.setAttribute("role", "button");
                 codeEl.setAttribute("tabindex", "0");
-                codeEl.setAttribute("title", `Open ${existing.title} in Willem Viewer`);
+                codeEl.setAttribute("title", `Open ${existing.title}`);
               }
               backtickBindings.set(codeEl, { target: existing.target, open: openRef.current });
               continue;
@@ -705,7 +717,7 @@ export function apply(ctx) {
             codeEl.classList.add("bwv-inline-code-link");
             codeEl.setAttribute("role", "button");
             codeEl.setAttribute("tabindex", "0");
-            codeEl.setAttribute("title", `Open ${hit.title} in Willem Viewer`);
+            codeEl.setAttribute("title", `Open ${hit.title}`);
             backtickBindings.set(codeEl, { target: hit.target, open: openRef.current });
 
             bound.set(codeEl, {

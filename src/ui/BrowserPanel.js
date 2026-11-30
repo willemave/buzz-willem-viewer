@@ -1,4 +1,4 @@
-import { isBrowsableWebUrl, stripUrlCredentials } from "../targets.js";
+import { browserDestination, isBrowsableWebUrl, stripUrlCredentials } from "../targets.js";
 import { createCommentStrip } from "./CommentStrip.js";
 import { createIcons } from "./icons.js";
 
@@ -18,7 +18,7 @@ export function createBrowserPanel(React, deps) {
   const CommentStrip = createCommentStrip(React);
 
   return function BrowserPanel({ parsed, conversation, browser, host }) {
-    const { composerBridge } = deps;
+    const { composerBridge, settingsStore } = deps;
     const initialUrl = parsed.url || "";
     const [activeUrl, setActiveUrl] = React.useState(initialUrl);
     const [urlInput, setUrlInput] = React.useState(initialUrl);
@@ -32,7 +32,12 @@ export function createBrowserPanel(React, deps) {
 
     const BrowserView = browser?.View;
     const browserAvailable = Boolean(browser?.available && BrowserView);
-    const canBrowse = isBrowsableWebUrl(activeUrl);
+    // A settings edit applies on the next navigation. Keep a running webpage and its history mounted.
+    const destination = React.useMemo(
+      () => browserDestination(activeUrl, settingsStore.snapshot().systemBrowserHosts),
+      [activeUrl, settingsStore],
+    );
+    const embed = destination === "viewer" && browserAvailable;
     const externalHref = stripUrlCredentials(activeUrl);
 
     const submitUrl = (e) => {
@@ -46,7 +51,7 @@ export function createBrowserPanel(React, deps) {
     return h(
       "div",
       { className: "bwv-panel" },
-      !canBrowse
+      !destination
         ? h(
             "div",
             { className: "bwv-scroll" },
@@ -74,7 +79,7 @@ export function createBrowserPanel(React, deps) {
               ),
             ),
           )
-        : browserAvailable
+        : embed
           ? h(
               "div",
               { className: "bwv-browser-stage" },
@@ -86,7 +91,13 @@ export function createBrowserPanel(React, deps) {
               h(
                 "div",
                 { className: "bwv-card" },
-                h("div", { className: "bwv-title" }, "Native browser unavailable on this client"),
+                h(
+                  "div",
+                  { className: "bwv-title" },
+                  destination === "system"
+                    ? "This site opens in your system browser"
+                    : "Native browser unavailable on this client",
+                ),
                 h("div", { className: "bwv-muted", style: { wordBreak: "break-all" } }, activeUrl),
                 h(
                   "a",
@@ -110,7 +121,7 @@ export function createBrowserPanel(React, deps) {
         threadRootId: conversation.threadRootId,
         composerBridge,
         host,
-        extraActions: canBrowse
+        extraActions: embed
           ? h(
               "a",
               {
