@@ -2279,6 +2279,9 @@ test("commit loader: local Git root + normal commits (with rename/delete) and Gi
           GIT_AUTHOR_EMAIL: "willem@example.com",
           GIT_COMMITTER_NAME: "Willem Ave",
           GIT_COMMITTER_EMAIL: "willem@example.com",
+          // Fixed dates keep SHAs stable; an all-digit short SHA would not link without commit context.
+          GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
+          GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
         },
       }).trim();
 
@@ -3891,6 +3894,9 @@ test("commit attribution: bare chat SHAs derive repo and links from matched chec
           GIT_AUTHOR_EMAIL: "willem@example.com",
           GIT_COMMITTER_NAME: "Willem Ave",
           GIT_COMMITTER_EMAIL: "willem@example.com",
+          // Fixed dates keep SHAs stable; an all-digit short SHA would not link without commit context.
+          GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
+          GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
         },
       }).trim();
     run("init", "-b", "main");
