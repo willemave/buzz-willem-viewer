@@ -1,7 +1,6 @@
+import { externalLinkProps } from "../link-activation.js";
 import {
-  buildFileTarget,
   classifyAttachment,
-  isAbsoluteLocalPath,
   isBrowsableWebUrl,
   stripUrlCredentials,
 } from "../targets.js";
@@ -170,18 +169,6 @@ export function createAttachmentPanel(React, deps) {
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     }, [bytes, fileName]);
 
-    const openAttachmentLink = React.useCallback(
-      (href) => {
-        if (!open || !href) return false;
-        const trimmed = String(href).trim();
-        if (!trimmed || trimmed.startsWith("#")) return false;
-        if (isBrowsableWebUrl(trimmed)) return open(trimmed);
-        if (isAbsoluteLocalPath(trimmed)) return open(buildFileTarget({ path: trimmed }));
-        return false;
-      },
-      [open],
-    );
-
     const externalHref = entry?.url && isBrowsableWebUrl(entry.url) ? stripUrlCredentials(entry.url) : "";
     const buildCommentUrl = React.useCallback(() => externalHref, [externalHref]);
 
@@ -211,9 +198,7 @@ export function createAttachmentPanel(React, deps) {
               ? h(
                   "a",
                   {
-                    href: externalHref,
-                    target: "_blank",
-                    rel: "noopener noreferrer",
+                    ...externalLinkProps(externalHref),
                     className: "bwv-btn bwv-btn-ghost",
                     title: "Open in system browser",
                   },
@@ -240,7 +225,7 @@ export function createAttachmentPanel(React, deps) {
       commentTitle: fileName,
       commentFilePath: fileName,
       buildCommentUrl,
-      openLink: openAttachmentLink,
+      openLink: open,
       conversation,
       host,
     });

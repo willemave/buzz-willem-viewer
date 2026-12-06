@@ -9,8 +9,11 @@ export function createCommentStrip(React) {
     scope,
     channelId,
     threadRootId,
+    explicitThread = false,
     composerBridge,
     host,
+    actionLabel = "Comment on page",
+    actionTitle,
     extraActions,
   }) {
     const [open, setOpen] = React.useState(false);
@@ -31,7 +34,7 @@ export function createCommentStrip(React) {
 
     const destinationKind = React.useSyncExternalStore(
       composerBridge.subscribe,
-      () => composerBridge.destinationKind(scope, channelId, threadRootId),
+      () => composerBridge.destinationKind(scope, channelId, threadRootId, { explicitThread }),
       () => "clipboard",
     );
     const deliveryLabel =
@@ -55,7 +58,7 @@ export function createCommentStrip(React) {
       setSending(true);
       try {
         const text = formatCommentBlock({ kind: "browser", url, quote, note });
-        const result = await composerBridge.deliver({ scope, channelId, threadRootId, text, host });
+        const result = await composerBridge.deliver({ scope, channelId, threadRootId, explicitThread, text, host });
         if (!mountedRef.current) return;
         if (result.ok && result.mode === "composer") {
           setNote("");
@@ -83,9 +86,10 @@ export function createCommentStrip(React) {
           {
             type: "button",
             className: `bwv-btn ${open ? "bwv-btn-active" : ""}`,
+            title: actionTitle,
             onClick: () => setOpen((v) => !v),
           },
-          open ? "Hide comment" : "Comment on page",
+          open ? "Hide comment" : actionLabel,
         ),
         extraActions || null,
         status

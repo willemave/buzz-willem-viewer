@@ -32,8 +32,8 @@ export async function openInSystemApp(host, canonicalPath, { git } = {}) {
   let timer = null;
   let timedOut = false;
   try {
-    const proc = await host.spawn("open", {
-      args: [canonicalPath],
+    const proc = await host.spawn("open-local", {
+      args: ["file", canonicalPath],
       cwd: dirName(canonicalPath) || "/",
       onStderr: (chunk) => {
         if (stderr.length < 1024) stderr += chunk;
@@ -126,33 +126,41 @@ export function createByteLruCache({ maxEntries = 50, maxTotalBytes = 10 * 1024 
 
 /**
  * Tracks mounted conversation composers scoped by (scope, channelId, threadRootId).
- * Keeps closed thread composers isolated from the channel draft while allowing links
- * opened from top-level channel/Solo messages (whose `context.rootId` is the message's own ID)
- * to deliver straight into the mounted channel/Solo composer.
+ * Keeps thread composers isolated from the channel draft while allowing links opened
+ * from positively observed top-level channel/Solo messages to deliver into the mounted
+ * channel/Solo composer.
  */
 export function createComposerBridge() {
   const handles = new Map();
   const seenThreads = new Set();
+  const channelMessageOrigins = new Set();
   const listeners = new Set();
   const MAX_SEEN_THREADS = 2000;
+  const MAX_CHANNEL_ORIGINS = 2000;
 
   const keyFor = (scope, channelId, threadRootId) =>
     `${scope || ""}::${channelId || ""}::${threadRootId || ""}`;
   const notify = () => {
     for (const listener of listeners) listener();
   };
+  const touchBounded = (set, key, limit) => {
+    const had = set.has(key);
+    set.delete(key);
+    set.add(key);
+    while (set.size > limit) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+      else break;
+    }
+    return !had;
+  };
 
   function register(scope, channelId, threadRootId, handle) {
     const key = keyFor(scope, channelId, threadRootId);
     handles.set(key, handle);
     if (threadRootId) {
-      seenThreads.delete(key);
-      seenThreads.add(key);
-      while (seenThreads.size > MAX_SEEN_THREADS) {
-        const oldest = seenThreads.values().next().value;
-        if (oldest !== undefined) seenThreads.delete(oldest);
-        else break;
-      }
+      channelMessageOrigins.delete(key);
+      touchBounded(seenThreads, key, MAX_SEEN_THREADS);
     }
     notify();
     return () => {
@@ -164,21 +172,43 @@ export function createComposerBridge() {
   }
 
   /**
-   * Resolves a mounted composer within the exact (scope, channelId).
-   * - If an exact thread composer is mounted, delivers there.
-   * - If `threadRootId` was a mounted thread that has since closed (`seenThreads`), refuses
-   *   to fall back to the channel composer so closed thread comments never leak.
-   * - If `threadRootId` never had a thread composer (top-level channel/Solo message `row.id`),
-   *   delivers into the mounted channel/Solo composer.
+   * Records whether a rendered message row is a confirmed top-level channel/Solo message
+   * (never a thread reply or thread root with replies). Only positively confirmed origins
+   * may route a non-empty `context.rootId` into the channel composer.
    */
-  function resolve(scope, channelId, threadRootId) {
+  function observeMessage({ scope, channelId, threadRootId, messageLayout, message } = {}) {
+    const messageId = typeof message?.id === "string" ? message.id : "";
+    if (!scope || !channelId || !messageId) return;
+    const key = keyFor(scope, channelId, messageId);
+    const isThreadContext =
+      Boolean(threadRootId) ||
+      messageLayout === "thread" ||
+      Boolean(message?.threadRootId) ||
+      Number(message?.replyCount) > 0;
+    if (isThreadContext) {
+      if (channelMessageOrigins.delete(key)) notify();
+      return;
+    }
+    if (seenThreads.has(key)) return;
+    if (touchBounded(channelMessageOrigins, key, MAX_CHANNEL_ORIGINS)) notify();
+  }
+
+  /**
+   * Resolves a mounted composer within the exact (scope, channelId).
+   * - If an exact composer is mounted (thread composer, or channel composer when `threadRootId` is empty), delivers there.
+   * - If `threadRootId` is non-empty, routes to the channel composer ONLY when `explicitThread` is false,
+   *   `threadRootId` has never mounted a thread composer, and `observeMessage` positively confirmed it as a
+   *   top-level channel/Solo message.
+   * - Unresolved or never-mounted thread IDs fall back to clipboard instead of leaking into the channel draft.
+   */
+  function resolve(scope, channelId, threadRootId, { explicitThread = false } = {}) {
     if (!scope || !channelId) return undefined;
     const exactKey = keyFor(scope, channelId, threadRootId || "");
     const exact = handles.get(exactKey);
     if (exact && !exact.disabled) {
       return { handle: exact, destination: threadRootId ? "thread" : "channel" };
     }
-    if (threadRootId && !seenThreads.has(exactKey)) {
+    if (threadRootId && !explicitThread && !seenThreads.has(exactKey) && channelMessageOrigins.has(exactKey)) {
       const channel = handles.get(keyFor(scope, channelId, ""));
       if (channel && !channel.disabled) {
         return { handle: channel, destination: "channel" };
@@ -187,12 +217,12 @@ export function createComposerBridge() {
     return undefined;
   }
 
-  function destinationKind(scope, channelId, threadRootId) {
-    return resolve(scope, channelId, threadRootId)?.destination || "clipboard";
+  function destinationKind(scope, channelId, threadRootId, options) {
+    return resolve(scope, channelId, threadRootId, options)?.destination || "clipboard";
   }
 
-  async function deliver({ scope, channelId, threadRootId, text, host }) {
-    const resolved = resolve(scope, channelId, threadRootId);
+  async function deliver({ scope, channelId, threadRootId, explicitThread = false, text, host }) {
+    const resolved = resolve(scope, channelId, threadRootId, { explicitThread });
     if (resolved) {
       const inserted = resolved.handle.insertText(text);
       if (inserted) {
@@ -208,6 +238,7 @@ export function createComposerBridge() {
 
   return {
     register,
+    observeMessage,
     resolve,
     destinationKind,
     deliver,
@@ -221,6 +252,7 @@ export function createComposerBridge() {
 /** Local persistent opaque repo ID registry so chat links never expose machine paths. */
 export function createRepoRegistry(storage = typeof localStorage !== "undefined" ? localStorage : undefined) {
   const STORAGE_KEY = "buzz-willem-viewer.repo-refs.v1";
+  const MAX_ENTRIES = 500;
   const map = new Map();
 
   if (storage) {
@@ -248,15 +280,21 @@ export function createRepoRegistry(storage = typeof localStorage !== "undefined"
     }
   };
 
+  const evictOverflow = () => {
+    while (map.size > MAX_ENTRIES) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+      else break;
+    }
+  };
+
   function remember(id, canonicalDir) {
     if (!id || !canonicalDir) return;
-    if (map.get(id) !== canonicalDir) {
-      map.set(id, canonicalDir);
-      while (map.size > 100) {
-        const oldest = map.keys().next().value;
-        if (oldest !== undefined) map.delete(oldest);
-        else break;
-      }
+    const prev = map.get(id);
+    if (prev !== undefined) map.delete(id);
+    map.set(id, canonicalDir);
+    if (prev !== canonicalDir) {
+      evictOverflow();
       persist();
     }
   }
@@ -266,17 +304,13 @@ export function createRepoRegistry(storage = typeof localStorage !== "undefined"
     for (const canonicalDir of dirs || []) {
       if (!canonicalDir) continue;
       const id = opaqueRepoId(canonicalDir);
-      if (map.get(id) !== canonicalDir) {
-        map.set(id, canonicalDir);
-        changed = true;
-      }
+      const prev = map.get(id);
+      if (prev !== undefined) map.delete(id);
+      map.set(id, canonicalDir);
+      if (prev !== canonicalDir) changed = true;
     }
     if (changed) {
-      while (map.size > 100) {
-        const oldest = map.keys().next().value;
-        if (oldest !== undefined) map.delete(oldest);
-        else break;
-      }
+      evictOverflow();
       persist();
     }
   }
@@ -291,7 +325,14 @@ export function createRepoRegistry(storage = typeof localStorage !== "undefined"
       return ref;
     },
     lookup(id) {
-      return id ? map.get(id) : undefined;
+      if (!id) return undefined;
+      const dir = map.get(id);
+      if (dir !== undefined) {
+        // Refresh recency so actively opened refs are not evicted first.
+        map.delete(id);
+        map.set(id, dir);
+      }
+      return dir;
     },
     /** Every repository folder the viewer has opened, newest first. */
     dirs() {
@@ -302,6 +343,57 @@ export function createRepoRegistry(storage = typeof localStorage !== "undefined"
 
 const LOCAL_PATH_MENTION_RE =
   /(?:^|[\s(`"'[<{,])((?:\/(?:Users|home|tmp|var|opt|etc|Volumes|private)\/|~\/)[^\s`"'<>()[\]{},;]+)/g;
+const VIEWER_REF_MENTION_RE =
+  /viewer:\/\/(?:diff|file|commit)\?[^\s)"'`<>]*\bref=(wt_[0-9a-f]{12})(?=[&#\s)"'`<>]|$)/g;
+const MESSAGE_REL_PATH_RE =
+  /(?:^|[\s(`"'[<{,])((?:\.\/)?[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._@+[\]()$-]+)+)/g;
+
+/** Extracts deduplicated `wt_...` refs from `viewer://` links in a message. */
+export function extractViewerRefsFromText(text, maxRefs = 8) {
+  if (typeof text !== "string" || !text.includes("viewer://") || !text.includes("ref=wt_")) return [];
+  const out = [];
+  const seen = new Set();
+  VIEWER_REF_MENTION_RE.lastIndex = 0;
+  let match;
+  while ((match = VIEWER_REF_MENTION_RE.exec(text)) !== null) {
+    const ref = match[1];
+    if (!ref || seen.has(ref)) continue;
+    seen.add(ref);
+    out.push(ref);
+    if (out.length >= maxRefs) break;
+  }
+  return out;
+}
+
+/** Extracts message-local `wt_` refs and relative multi-segment file paths for link disambiguation. */
+export function extractMessageFileHints(text, maxPaths = 32) {
+  const refs = extractViewerRefsFromText(text);
+  const paths = [];
+  if (typeof text === "string" && text.includes("/")) {
+    const seen = new Set();
+    MESSAGE_REL_PATH_RE.lastIndex = 0;
+    let match;
+    while ((match = MESSAGE_REL_PATH_RE.exec(text)) !== null) {
+      const start = match.index + match[0].length - match[1].length;
+      const prefix = text.slice(Math.max(0, start - 8), start);
+      if (/(?:https?:|buzz:|nostr:|mailto:|viewer:|file:|\/\/|\/|@)$/i.test(prefix)) continue;
+      let raw = match[1].replace(/[.,;:!?)'"`>\]}]+$/, "");
+      if (!raw || raw.includes("\0") || /(?:^|\/)\.\.(?:\/|$)/.test(raw)) continue;
+      raw = stripLineAnchor(raw).path.replace(/^\.\//, "").replace(/\/+$/, "");
+      if (!raw || !raw.includes("/")) continue;
+      const firstSeg = raw.split("/")[0]?.toLowerCase() || "";
+      if (firstSeg === "localhost" || /\.(?:com|org|net|io|dev|app|ai|xyz|local|co|gov|edu)$/.test(firstSeg)) {
+        continue;
+      }
+      const norm = normalizePosixPath(raw);
+      if (!norm || !norm.includes("/") || seen.has(norm)) continue;
+      seen.add(norm);
+      paths.push(norm);
+      if (paths.length >= maxPaths) break;
+    }
+  }
+  return { refs, paths };
+}
 
 /** Extracts deduplicated absolute local paths mentioned in a chat message. */
 export function extractLocalPathsFromText(text, maxPaths = 16) {
@@ -359,11 +451,18 @@ export function createChannelFolderTracker() {
     if (selected) at = Math.max(Date.now() / 1000, entries[0]?.at || 0);
     const from = entries.findIndex((entry) => entry.path === path);
     const previous = entries[from];
+    const prevPubkeys = previous?.pubkeys || (previous?.pubkey ? [previous.pubkey] : []);
+    const pubkeys =
+      pubkey && !prevPubkeys.includes(pubkey)
+        ? prevPubkeys.length < 16
+          ? [...prevPubkeys, pubkey]
+          : prevPubkeys
+        : prevPubkeys;
     if (previous) {
       trusted ||= previous.trusted;
       pubkey = previous.pubkey || pubkey;
       at = Math.max(at, previous.at);
-      const sameMetadata = trusted === previous.trusted && pubkey === previous.pubkey;
+      const sameMetadata = trusted === previous.trusted && pubkeys.length === prevPubkeys.length;
       if (at === previous.at && sameMetadata && (!selected || from === 0)) return false;
       entries.splice(from, 1);
     }
@@ -371,9 +470,9 @@ export function createChannelFolderTracker() {
     const next = entries.findIndex((entry) => entry.at <= at);
     const to = next < 0 ? entries.length : next;
     if (to >= MAX_ENTRIES) return false;
-    entries.splice(to, 0, { path, pubkey, trusted, at });
+    entries.splice(to, 0, { path, pubkey, pubkeys, trusted, at });
     if (entries.length > MAX_ENTRIES) entries.pop();
-    if (previous && from === to && trusted === previous.trusted && pubkey === previous.pubkey) return false;
+    if (previous && from === to && trusted === previous.trusted && pubkeys.length === prevPubkeys.length) return false;
     state.version++;
     return true;
   }
@@ -383,18 +482,28 @@ export function createChannelFolderTracker() {
       getChannel(channelId).version++;
       notify();
     },
-    observeMessage(message) {
+    observeMessage(message, { repoRegistry } = {}) {
       const channelId = message?.channelId;
       const content = typeof message?.content === "string" ? message.content : "";
       if (!channelId || !content) return false;
       const paths = extractLocalPathsFromText(content);
-      if (paths.length === 0) return false;
+      const refDirs = [];
+      if (repoRegistry?.lookup) {
+        for (const ref of extractViewerRefsFromText(content)) {
+          const dir = repoRegistry.lookup(ref);
+          if (dir) refDirs.push(normalizePosixPath(dir));
+        }
+      }
+      if (paths.length === 0 && refDirs.length === 0) return false;
       const rawTs = Number(message?.createdAt ?? message?.created_at ?? 0) || 0;
       const at = rawTs > 1e12 ? rawTs / 1000 : rawTs;
       const pubkey = typeof message?.pubkey === "string" ? message.pubkey : "";
       let changed = false;
       for (let i = paths.length - 1; i >= 0; i--) {
         if (upsert(channelId, paths[i], { pubkey, at })) changed = true;
+      }
+      for (let i = refDirs.length - 1; i >= 0; i--) {
+        if (upsert(channelId, refDirs[i], { pubkey, trusted: true, at })) changed = true;
       }
       if (changed) notify();
       return changed;

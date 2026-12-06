@@ -1,18 +1,20 @@
 import { openInSystemApp } from "../composer-bridge.js";
 import {
   collectChannelFolders,
-  discoverWorktrees,
+  discoverChannelRoots,
   findFileBySuffix,
   findFileInRepos,
   findFileInRepositoryWorktrees,
   getRepositoryFolders,
   getWorkspaceFolders,
   MAX_REPOSITORY_FOLDERS,
+  probeRegularFiles,
 } from "../git.js";
 import {
   canonicalizeRoots,
-  discoverWorkspaceRoots,
-  readApprovedLocalFile,
+  openFolderInFinder,
+  readLocalFile,
+  resolveDirCached,
   resolveTrustedChannelFolders,
 } from "../safe-fs.js";
 import {
@@ -21,32 +23,151 @@ import {
   classifyPath,
   dirName,
   isAbsoluteLocalPath,
-  isBrowsableWebUrl,
-  isPathInsideRoot,
   mimeForPath,
+  normalizePosixPath,
   opaqueRepoId,
-  resolveInsideRoot,
+  stripLineAnchor,
 } from "../targets.js";
-import { createApprovalCards } from "./ApprovalCard.js";
+import { createUnresolvedRefCard } from "./UnresolvedRefCard.js";
 import { createDocumentStage, formatBytes } from "./DocumentView.js";
 import { useChannelFoldersVersion, useCopyFeedback, useViewerSettings } from "./hooks.js";
 import { createIcons } from "./icons.js";
 
 const LOAD_WORKTREES_OPTION = "__bwv_load_worktrees__";
+const RESOLUTION_CACHE_TTL_MS = 30_000;
+const RESOLUTION_CACHE_MAX = 256;
+const COLD_SCAN_MISS_TTL_MS = 60_000;
+const COLD_SCAN_MISS_MAX = 128;
+
+const hostResolutionCaches = new WeakMap();
+const hostColdScanMissCaches = new WeakMap();
+
+function getHostMap(store, host) {
+  if (!host || (typeof host !== "object" && typeof host !== "function")) return null;
+  let map = store.get(host);
+  if (!map) {
+    map = new Map();
+    store.set(host, map);
+  }
+  return map;
+}
+
+function readBoundedTtl(store, host, key, ttlMs) {
+  const map = getHostMap(store, host);
+  if (!map) return undefined;
+  const entry = map.get(key);
+  if (!entry) return undefined;
+  if (Date.now() - entry.at >= ttlMs) {
+    map.delete(key);
+    return undefined;
+  }
+  return entry.value;
+}
+
+function writeBoundedTtl(store, host, key, value, maxEntries) {
+  const map = getHostMap(store, host);
+  if (!map) return;
+  map.delete(key);
+  map.set(key, { value, at: Date.now() });
+  if (map.size > maxEntries) map.delete(map.keys().next().value);
+}
+
+function deleteBoundedTtl(store, host, key) {
+  getHostMap(store, host)?.delete(key);
+}
+
+/** Matches `<repo-dir-name>/rest/of/path` against candidate checkout directories. */
+export function repoPrefixMatches(rawPath, dirs) {
+  const clean = normalizePosixPath(rawPath).replace(/^\.\//, "");
+  const slash = clean.indexOf("/");
+  if (slash <= 0 || slash >= clean.length - 1) return [];
+  const firstSeg = clean.slice(0, slash);
+  const rest = clean.slice(slash + 1);
+  if (!rest) return [];
+  const out = [];
+  const seen = new Set();
+  for (const dir of dirs || []) {
+    if (!dir || seen.has(dir)) continue;
+    if (baseName(dir) === firstSeg) {
+      seen.add(dir);
+      out.push({ dir, path: rest });
+    }
+  }
+  return out;
+}
 
 function targetKey(root, relPath) {
   return `${root}\0${relPath}`;
+}
+
+const LINK_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
+
+/**
+ * Resolves a relative link clicked inside a displayed document against that document's
+ * directory and active checkout ref so navigation stays in the displayed checkout
+ * instead of re-entering Canvas-first lookup.
+ */
+export function resolveDocumentLink(
+  rawHref,
+  { activeRepoRoot = "", activeRelPath = "", isAbs = false, resolvedPath = "", repoRegistry } = {},
+) {
+  if (typeof rawHref !== "string") return rawHref;
+  const trimmed = rawHref.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith("#") ||
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("~/") ||
+    LINK_SCHEME_RE.test(trimmed)
+  ) {
+    return rawHref;
+  }
+
+  const lineParsed = stripLineAnchor(trimmed);
+  let targetPath = lineParsed.path;
+  // Drop non-line fragment/query suffixes (e.g. `GUIDE.md#install`) so file lookup resolves the target file.
+  const hashIdx = targetPath.indexOf("#");
+  if (hashIdx >= 0) targetPath = targetPath.slice(0, hashIdx);
+  const queryIdx = targetPath.indexOf("?");
+  if (queryIdx >= 0) targetPath = targetPath.slice(0, queryIdx);
+  try {
+    targetPath = decodeURIComponent(targetPath);
+  } catch {
+    // Keep raw target if percent-encoding is malformed.
+  }
+  if (!targetPath) return rawHref;
+
+  if (!isAbs && activeRepoRoot) {
+    const rawBase = dirName(activeRelPath || "");
+    const baseDir = rawBase && rawBase !== "." && rawBase !== "/" ? rawBase : "";
+    const joined = normalizePosixPath(baseDir ? `${baseDir}/${targetPath}` : targetPath);
+    if (!joined || joined === "." || joined === ".." || joined.startsWith("../") || joined.startsWith("/")) {
+      return rawHref;
+    }
+    const ref = repoRegistry?.refFor ? repoRegistry.refFor(activeRepoRoot) : opaqueRepoId(activeRepoRoot);
+    return buildFileTarget({ path: joined, ref, line: lineParsed.line, endLine: lineParsed.endLine });
+  }
+
+  if (isAbs && resolvedPath) {
+    const baseDir = dirName(resolvedPath);
+    if (!baseDir) return rawHref;
+    const joined = normalizePosixPath(`${baseDir}/${targetPath}`);
+    if (!joined || !joined.startsWith("/")) return rawHref;
+    return buildFileTarget({ path: joined, line: lineParsed.line, endLine: lineParsed.endLine });
+  }
+
+  return rawHref;
 }
 
 export function createFilePanel(React, deps) {
   const h = React.createElement;
   const icons = deps.icons || createIcons(React);
   const DocumentStage = deps.DocumentStage || createDocumentStage(React, deps);
-  const { ApprovalCard, UnresolvedRefCard } = createApprovalCards(React);
+  const UnresolvedRefCard = createUnresolvedRefCard(React);
 
   return function FilePanel({ parsed, conversation, host, git, open }) {
     const { ctx, settingsStore, repoRegistry, repoIndex, channelFolders } = deps;
-    const { approvedRoots, extraRoots } = useViewerSettings(React, settingsStore);
+    const { extraRoots } = useViewerSettings(React, settingsStore);
     const channelFoldersVersion = useChannelFoldersVersion(React, channelFolders, conversation.channelId);
     const channelFoldersVersionRef = React.useRef(channelFoldersVersion);
     channelFoldersVersionRef.current = channelFoldersVersion;
@@ -54,6 +175,7 @@ export function createFilePanel(React, deps) {
     const fileKind = parsed.fileKind || classifyPath(parsed.path);
     const isAbs = isAbsoluteLocalPath(parsed.path);
     const explicitRef = parsed.ref || "";
+    const hintRef = !explicitRef ? parsed.hintRef || "" : "";
 
     const initialRootRef = React.useRef(null);
     if (initialRootRef.current === null) {
@@ -72,8 +194,8 @@ export function createFilePanel(React, deps) {
     const [unresolvedRef, setUnresolvedRef] = React.useState(false);
     const [resolvedPath, setResolvedPath] = React.useState("");
     const [matchedFile, setMatchedFile] = React.useState(null);
-    const [pendingApproval, setPendingApproval] = React.useState(null);
     const [bytes, setBytes] = React.useState(null);
+    const [folder, setFolder] = React.useState(false);
     const [loading, setLoading] = React.useState(true);
     const [error, setError] = React.useState("");
     const [systemOpenError, setSystemOpenError] = React.useState("");
@@ -103,7 +225,7 @@ export function createFilePanel(React, deps) {
       discoveryRef.current = { key: "", host: null, git: null, promise: null };
       setRootsLoaded(false);
       setRootsLoading(false);
-    }, [conversation.channelId, conversation.scope, approvedRoots, extraRoots, host, git]);
+    }, [conversation.channelId, conversation.scope, extraRoots, host, git]);
 
     React.useEffect(() => {
       const failedAt = failedAtChannelVersionRef.current;
@@ -131,7 +253,6 @@ export function createFilePanel(React, deps) {
           conversation.scope,
           explicitRef,
           seedRoot,
-          approvedRoots,
           extraRoots,
           channelFoldersVersionRef.current,
         ]);
@@ -140,29 +261,10 @@ export function createFilePanel(React, deps) {
           return cur.promise;
         }
         setRootsLoading(true);
-        const promise = (async () => {
-          const { folders, repoFolders } = await collectChannelFolders({
-            ctx,
-            host,
-            channelId: conversation.channelId,
-            scope: conversation.scope,
-            approvedRoots,
-            extraRoots,
-            channelFolders,
-          });
-          return discoverWorkspaceRoots({
-            host,
-            git,
-            folders,
-            approvedRoots,
-            extraRoots,
-            trustedRoots: repoFolders,
-            initialRoot: seedRoot,
-            requestedRef: explicitRef,
-            discoverWorktrees,
-            repoRegistry,
-          });
-        })()
+        const promise = discoverChannelRoots({
+          ctx, host, git, channelId: conversation.channelId, scope: conversation.scope,
+          extraRoots, channelFolders, initialRoot: seedRoot, requestedRef: explicitRef, repoRegistry,
+        })
           .then((result) => {
             if (mountedRef.current && discoveryRef.current.promise === promise) {
               setRoots(result.roots);
@@ -187,7 +289,6 @@ export function createFilePanel(React, deps) {
         conversation.scope,
         explicitRef,
         initialRoot,
-        approvedRoots,
         extraRoots,
         host,
         git,
@@ -246,39 +347,31 @@ export function createFilePanel(React, deps) {
       setLoading(true);
       setError("");
       setSystemOpenError("");
-      setPendingApproval(null);
       setMatchedFile(null);
+      setFolder(false);
       setResolvedPath("");
       setBytes(null);
 
       const tryReadPath = async (rawPath, activeRoot, customRoots) =>
-        readApprovedLocalFile({
+        readLocalFile({
           host,
           git,
           roots: customRoots || rootsRef.current,
-          approvedRoots,
-          extraRoots,
           rawPath,
           activeRoot,
+          allowDirectory: !parsed.line,
         });
 
       const applyReadResult = (res, matched) => {
         if (cancelled) return;
-        if (res.status === "needs-approval") {
-          if (settingsStore.autoApprove(res.approvalRoot)) return;
-          setPendingApproval({ root: res.approvalRoot, path: res.path });
-          setResolvedPath("");
-          setBytes(null);
-          setLoading(false);
-          return;
-        }
         if (matched) {
-          const canonicalDir = res.approvalRoot || matched.dir;
+          const canonicalDir = res.rootDir || matched.dir;
           if (canonicalDir) repoRegistry.refFor(canonicalDir);
           setMatchedFile({ dir: canonicalDir, path: matched.path });
         }
         setResolvedPath(res.path);
-        setBytes(res.bytes);
+        setBytes(res.bytes || null);
+        setFolder(res.status === "folder");
         setLoading(false);
       };
 
@@ -307,7 +400,6 @@ export function createFilePanel(React, deps) {
             host,
             channelId: conversation.channelId,
             scope: conversation.scope,
-            approvedRoots,
             extraRoots,
             channelFolders,
           });
@@ -335,36 +427,51 @@ export function createFilePanel(React, deps) {
             result = await tryReadPath(path, userSelectedRoot);
           }
           if (!cancelled && result.status === "ok" && userPickedRootRef.current) {
-            rememberCheckout(result.approvalRoot || userSelectedRoot);
+            rememberCheckout(result.rootDir || userSelectedRoot);
           }
           applyReadResult(result, { dir: userSelectedRoot, path });
           return;
         }
 
-        // Relative path precedence: Canvas/extraRoots first, then trusted remembered checkouts.
+        // Relative path precedence: message-local hintRef, Canvas/extraRoots, then trusted remembered checkouts.
+        const hintDir = hintRef ? repoRegistry.lookup(hintRef) || "" : "";
         const canvasFolders = await getWorkspaceFolders(ctx, conversation.channelId, extraRoots);
         const channelEntries = channelFolders ? channelFolders.entries(conversation.channelId) : [];
-        const rememberedDirs = channelEntries.filter((entry) => entry?.trusted && entry.path).map((entry) => entry.path);
         const observedEntries = channelEntries.filter((entry) => !entry?.trusted && entry?.path);
+        const buildFastRoots = (entries = channelFolders ? channelFolders.entries(conversation.channelId) : []) => {
+          const trusted = entries.filter((entry) => entry?.trusted && entry.path).map((entry) => entry.path);
+          return [...new Set([hintDir, userSelectedRoot, ...canvasFolders, ...trusted].filter(Boolean))];
+        };
+        const resolutionKeyFor = (roots) =>
+          [conversation.channelId || "", conversation.scope || "", hintRef, parsed.path, ...roots].join("\0");
 
-        const fastRoots = [...new Set([userSelectedRoot, ...canvasFolders, ...rememberedDirs].filter(Boolean))];
+        const fastRoots = buildFastRoots(channelEntries);
+        const resCacheKey = resolutionKeyFor(fastRoots);
         syncQuickRoots(fastRoots);
         const triedTargets = new Set();
         let firstError = null;
 
-        const tryCandidate = async (dir, path, remember) => {
+        const cacheSuccess = (dir, path) => {
+          if (dir && path) {
+            writeBoundedTtl(hostResolutionCaches, host, resolutionKeyFor(buildFastRoots()), { dir, path }, RESOLUTION_CACHE_MAX);
+          }
+        };
+
+        const tryCandidate = async (dir, path, remember, { recordError = true, cache = true } = {}) => {
           const key = targetKey(dir, path);
           if (triedTargets.has(key)) return false;
           triedTargets.add(key);
           try {
             const res = await tryReadPath(path, dir);
             if (cancelled) return true;
-            if (remember && res.status === "ok") rememberCheckout(res.approvalRoot || dir);
+            const finalDir = res.rootDir || dir;
+            if (remember && res.status === "ok") rememberCheckout(finalDir);
+            if (res.status === "ok" && cache) cacheSuccess(finalDir, path);
             applyReadResult(res, { dir, path });
             return true;
           } catch (err) {
             if (/^Blocked\b/i.test(err?.message || String(err))) throw err;
-            firstError ??= err;
+            if (recordError) firstError ??= err;
             return false;
           }
         };
@@ -376,10 +483,26 @@ export function createFilePanel(React, deps) {
               if (cancelled || await tryCandidate(dir, path, remember)) return true;
             }
           }
+          for (const hit of repoPrefixMatches(parsed.path, dirs)) {
+            if (cancelled || await tryCandidate(hit.dir, hit.path, remember, { recordError: false })) return true;
+          }
           return false;
         };
 
+        // 0. Short-TTL resolution cache: reopen the same relative link in one read (fixed expiry, keyed by ordered roots).
+        const cachedHit = readBoundedTtl(hostResolutionCaches, host, resCacheKey, RESOLUTION_CACHE_TTL_MS);
+        if (cachedHit) {
+          if (await tryCandidate(cachedHit.dir, cachedHit.path, false, { recordError: false, cache: false })) return;
+          deleteBoundedTtl(hostResolutionCaches, host, resCacheKey);
+        }
+
+        // 1. Check ordered fastRoots directly before falling back to the repo index so higher-priority
+        // checkouts and exact paths always beat stale/incomplete index or suffix hits.
         if (await tryDirectInRoots(fastRoots)) return;
+
+        const snap = repoIndex?.lookup(conversation.channelId);
+        const indexed = snap?.resolveFile(parsed.path, { preferDir: hintDir || fastRoots[0] || "" });
+        if (indexed && !cancelled && await tryCandidate(indexed.dir, indexed.path, true)) return;
 
         // Try trusted paths mentioned in channel messages before falling back to repo searches.
         let repoFolders;
@@ -391,8 +514,7 @@ export function createFilePanel(React, deps) {
           observedDirs = await resolveTrustedChannelFolders({
             host,
             entries: observedEntries,
-            approvedRoots,
-            extraRoots,
+            extraRoots: canvasFolders,
             repoFolders: await loadRepoFolders(),
             ownerPubkey,
           });
@@ -400,8 +522,16 @@ export function createFilePanel(React, deps) {
           if (await tryDirectInRoots(observedDirs, true)) return;
         }
 
-        const indexed = repoIndex?.lookup(conversation.channelId)?.resolveFile(parsed.path);
-        if (indexed && !cancelled && await tryCandidate(indexed.dir, indexed.path, true)) return;
+        // Check Buzz's default agent workspace (~/.buzz) before cold-miss scans across all repositories.
+        if (!cancelled && host?.resolveDirectory) {
+          const buzzDir = await resolveDirCached(host, "~/.buzz", { allowMissing: true });
+          if (buzzDir && buzzDir.startsWith("/") && !cancelled) {
+            const paths = strippedDiffPath ? [parsed.path, strippedDiffPath] : [parsed.path];
+            for (const path of paths) {
+              if (cancelled || await tryCandidate(buzzDir, path, false, { recordError: false })) return;
+            }
+          }
+        }
 
         if (cancelled) return;
 
@@ -419,36 +549,72 @@ export function createFilePanel(React, deps) {
             [
               ...fastRoots,
               ...observedDirs,
-              ...discoveredDirs,
               ...repoRegistry.dirs(),
               ...extraRoots,
-              ...approvedRoots,
+              ...discoveredDirs,
             ].filter(Boolean),
           ),
         ];
         const multiSegment = candidatePath.includes("/");
-        let found = multiSegment
-          ? await findFileInRepos(git, knownDirs, candidatePath, { host, exactOnly: true })
-          : await findFileBySuffix(git, knownDirs, candidatePath);
+        let found = null;
+        if (multiSegment) {
+          const knownProbed = await probeRegularFiles(
+            git,
+            knownDirs.map((dir) => ({ dir, path: candidatePath })),
+          );
+          found =
+            knownProbed !== null
+              ? knownProbed[0] || null
+              : await findFileInRepos(git, knownDirs, candidatePath, { host, exactOnly: true });
+        } else {
+          found = await findFileBySuffix(git, knownDirs, candidatePath);
+        }
         if (!found && !cancelled) {
           const known = new Set(knownDirs);
           const allRepoDirs = await loadRepoFolders();
-          const repoDirs = allRepoDirs.filter((dir) => !known.has(dir));
-          if (multiSegment) {
-            found = await findFileInRepos(git, repoDirs, candidatePath, { host, exactOnly: true });
-            if (!found && !cancelled) {
-              const wtRepos = [...new Set([...chatDirs, ...allRepoDirs])];
-              found = await findFileInRepositoryWorktrees(git, host, wtRepos, candidatePath, {
-                excludeDirs: [...knownDirs, ...allRepoDirs],
-              });
+          // Cheap repo-name prefix match against all repo folders before any multi-repo git scan.
+          for (const hit of repoPrefixMatches(candidatePath, allRepoDirs)) {
+            if (cancelled || await tryCandidate(hit.dir, hit.path, true, { recordError: false })) return;
+          }
+          const missKey = `${conversation.scope || ""}|${candidatePath}`;
+          const skipAllRepoScan =
+            channelRetryTick > 0 ||
+            Boolean(readBoundedTtl(hostColdScanMissCaches, host, missKey, COLD_SCAN_MISS_TTL_MS));
+          if (!skipAllRepoScan) {
+            const repoDirs = allRepoDirs.filter((dir) => !known.has(dir));
+            const repoProbed = await probeRegularFiles(
+              git,
+              repoDirs.map((dir) => ({ dir, path: candidatePath })),
+            );
+            if (repoProbed && repoProbed.length > 0) {
+              found = repoProbed[0];
             }
-            if (!found && !cancelled) found = await findFileBySuffix(git, knownDirs, candidatePath);
-          }
-          if (!found && !cancelled) {
-            found = await findFileBySuffix(git, repoDirs, candidatePath, { maxRepos: MAX_REPOSITORY_FOLDERS });
-          }
-          if (!found && !cancelled) {
-            found = await findFileBySuffix(git, knownDirs, candidatePath, { includeUntracked: true });
+            if (!found && multiSegment && !cancelled) {
+              if (repoProbed === null) {
+                found = await findFileInRepos(git, repoDirs, candidatePath, { host, exactOnly: true });
+              }
+              if (!found && !cancelled) {
+                const wtRepos = [...new Set([...chatDirs, ...allRepoDirs])];
+                found = await findFileInRepositoryWorktrees(git, host, wtRepos, candidatePath, {
+                  excludeDirs: [...knownDirs, ...allRepoDirs],
+                });
+              }
+              if (!found && !cancelled) found = await findFileBySuffix(git, knownDirs, candidatePath);
+            }
+            if (!found && !cancelled) {
+              found = await findFileBySuffix(git, repoDirs, candidatePath, { maxRepos: MAX_REPOSITORY_FOLDERS });
+            }
+            if (!found && !cancelled) {
+              const untrackedDirs = [...new Set([...chatDirs, ...extraRoots].filter(Boolean))];
+              if (untrackedDirs.length > 0) {
+                found = await findFileBySuffix(git, untrackedDirs, candidatePath, { includeUntracked: true, maxRepos: 6 });
+              }
+            }
+            if (!found && !cancelled) {
+              writeBoundedTtl(hostColdScanMissCaches, host, missKey, true, COLD_SCAN_MISS_MAX);
+            }
+          } else if (multiSegment && !cancelled) {
+            found = await findFileBySuffix(git, knownDirs, candidatePath);
           }
         }
         if (cancelled) return;
@@ -459,7 +625,11 @@ export function createFilePanel(React, deps) {
           throw new Error(`Couldn't find ${parsed.path} in this chat's workspace or in your repositories folder.`);
         }
         const res = await tryReadPath(found.path, found.dir);
-        if (!cancelled && res.status === "ok") rememberCheckout(res.approvalRoot || found.dir);
+        if (!cancelled && res.status === "ok") {
+          const finalDir = res.rootDir || found.dir;
+          rememberCheckout(finalDir);
+          cacheSuccess(finalDir, found.path);
+        }
         applyReadResult(res, found);
       })().catch((err) => {
         if (!cancelled) {
@@ -478,16 +648,17 @@ export function createFilePanel(React, deps) {
       };
     }, [
       parsed.path,
+      parsed.line,
       parsed.root,
       isAbs,
       explicitRef,
+      hintRef,
       unresolvedRef,
       userSelectedRoot,
       channelRetryTick,
       ensureWorkspaceRoots,
       host,
       git,
-      approvedRoots,
       extraRoots,
       conversation.channelId,
       conversation.scope,
@@ -497,31 +668,6 @@ export function createFilePanel(React, deps) {
       settingsStore,
       ctx,
     ]);
-
-    const openDocumentLink = React.useCallback(
-      (href) => {
-        if (!open || !href) return false;
-        const trimmed = String(href).trim();
-        if (!trimmed || trimmed.startsWith("#")) return false;
-        if (isBrowsableWebUrl(trimmed)) return open(trimmed);
-        // Strip non-line #heading fragments on relative Markdown links while keeping #L10-L20 anchors.
-        const cleaned = /#L\d+/i.test(trimmed) ? trimmed : trimmed.replace(/#[^#]*$/, "");
-        if (!cleaned) return false;
-        if (isAbsoluteLocalPath(cleaned)) return open(buildFileTarget({ path: cleaned }));
-        const baseDir = dirName(resolvedPath || activeRelPath);
-        const root = activeRepoRoot || (isAbs ? "/" : baseDir);
-        const safePath = baseDir ? resolveInsideRoot(root, `${baseDir}/${cleaned}`) : resolveInsideRoot(root, cleaned);
-        if (!safePath) return false;
-        if (activeRepoRoot && isPathInsideRoot(safePath, activeRepoRoot)) {
-          const prefix = activeRepoRoot.endsWith("/") ? activeRepoRoot : `${activeRepoRoot}/`;
-          const relPath = safePath.startsWith(prefix) ? safePath.slice(prefix.length) : safePath;
-          const ref = repoRegistry.refFor(activeRepoRoot);
-          return open(buildFileTarget({ path: relPath, ref }));
-        }
-        return open(buildFileTarget({ path: safePath }));
-      },
-      [open, resolvedPath, activeRelPath, activeRepoRoot, isAbs, repoRegistry],
-    );
 
     const buildCommentUrl = React.useCallback(
       (comment) => {
@@ -538,16 +684,21 @@ export function createFilePanel(React, deps) {
     const handleOpenInSystemApp = React.useCallback(async () => {
       if (!resolvedPath) return;
       setSystemOpenError("");
+      if (folder) {
+        try { await openFolderInFinder(host, resolvedPath); }
+        catch (err) { setSystemOpenError(err.message || "Finder could not open this folder."); }
+        return;
+      }
       const res = await openInSystemApp(host, resolvedPath, { git });
       if (!res.ok) setSystemOpenError(res.error || "Could not open file in system app.");
-    }, [host, git, resolvedPath]);
+    }, [host, git, resolvedPath, folder]);
 
     const handleCopyPath = React.useCallback(
       () => copyPath(host, resolvedPath || parsed.path),
       [copyPath, host, resolvedPath, parsed.path],
     );
 
-    const canOpenInSystem = Boolean(resolvedPath && bytes && !pendingApproval && !error && host?.spawn);
+    const canOpenInSystem = Boolean(resolvedPath && (bytes || folder) && !error && host?.spawn);
 
     // Where the file lives, shown in grey under its name: repo/relative/path, or absolute path with ~.
     const displayPath = isAbs
@@ -566,16 +717,11 @@ export function createFilePanel(React, deps) {
               setUnresolvedRef(false);
             },
           })
-        : pendingApproval
-          ? h(ApprovalCard, {
-              title: "Approve folder before reading",
-              message: "Approve this folder once to view files inside it:",
-              root: pendingApproval.root,
-              detailLabel: "Requested file",
-              detail: pendingApproval.path,
-              actionLabel: "Approve folder & open",
-              onApprove: () => settingsStore.approveRoot(pendingApproval.root),
-            })
+        : folder
+          ? h("div", { className: "bwv-card" },
+              "Local folder",
+              h("div", { className: "bwv-muted", style: { overflowWrap: "anywhere" } }, resolvedPath),
+            )
           : null;
 
     const unknownFallback = h(
@@ -638,7 +784,7 @@ export function createFilePanel(React, deps) {
               ? h("option", { value: LOAD_WORKTREES_OPTION }, rootsLoading ? "Loading checkouts…" : "More checkouts…")
               : null,
           )
-        : activeRepoRoot && !rootsLoaded && !loading && !pendingApproval
+        : activeRepoRoot && !rootsLoaded && !loading
           ? h(
               "button",
               {
@@ -674,13 +820,28 @@ export function createFilePanel(React, deps) {
             {
               type: "button",
               className: "bwv-btn bwv-btn-ghost",
-              title: "Open in macOS default app",
+              title: folder ? "Open in Finder" : "Open in macOS default app",
               onClick: () => void handleOpenInSystemApp(),
             },
             icons.external(),
-            "Open",
+            folder ? "Open in Finder" : "Open",
           )
         : null,
+    );
+
+    const handleOpenDocumentLink = React.useCallback(
+      (href) => {
+        if (!open) return false;
+        const resolvedTarget = resolveDocumentLink(href, {
+          activeRepoRoot,
+          activeRelPath,
+          isAbs,
+          resolvedPath,
+          repoRegistry,
+        });
+        return open(resolvedTarget);
+      },
+      [open, activeRepoRoot, activeRelPath, isAbs, resolvedPath, repoRegistry],
     );
 
     return h(DocumentStage, {
@@ -689,7 +850,7 @@ export function createFilePanel(React, deps) {
       subtitle: displayPath,
       subtitleTooltip: resolvedPath || displayPath,
       fileName: activeRelPath,
-      fileKind,
+      fileKind: folder ? "folder" : fileKind,
       bytes,
       loading,
       loadingLabel: `Reading ${baseName(parsed.path)}…`,
@@ -705,7 +866,7 @@ export function createFilePanel(React, deps) {
       buildCommentUrl,
       anchorLine: parsed.line,
       anchorEndLine: parsed.endLine,
-      openLink: openDocumentLink,
+      openLink: open ? handleOpenDocumentLink : undefined,
       unknownFallback,
       conversation,
       host,

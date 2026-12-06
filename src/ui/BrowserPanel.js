@@ -1,3 +1,4 @@
+import { externalLinkProps } from "../link-activation.js";
 import { browserDestination, isBrowsableWebUrl, stripUrlCredentials } from "../targets.js";
 import { createCommentStrip } from "./CommentStrip.js";
 import { createIcons } from "./icons.js";
@@ -70,6 +71,7 @@ export function createBrowserPanel(React, deps) {
                 h("input", {
                   type: "text",
                   className: "bwv-input bwv-grow",
+                  "aria-label": "Website address",
                   placeholder: "Enter a website URL or localhost:3000",
                   value: urlInput,
                   onChange: (e) => setUrlInput(e.target.value),
@@ -102,9 +104,7 @@ export function createBrowserPanel(React, deps) {
                 h(
                   "a",
                   {
-                    href: externalHref,
-                    target: "_blank",
-                    rel: "noopener noreferrer",
+                    ...externalLinkProps(externalHref),
                     className: "bwv-btn bwv-btn-primary",
                     style: { textDecoration: "none" },
                   },
@@ -119,20 +119,23 @@ export function createBrowserPanel(React, deps) {
         scope: conversation.scope,
         channelId: conversation.channelId,
         threadRootId: conversation.threadRootId,
+        explicitThread: Boolean(conversation.explicitThread),
         composerBridge,
         host,
+        actionLabel: embed ? "Comment on original link" : "Comment on link",
+        actionTitle: embed
+          ? "Comment referencing the originally opened URL (in-page navigation is not tracked)"
+          : undefined,
         extraActions: embed
           ? h(
               "a",
               {
-                href: externalHref,
-                target: "_blank",
-                rel: "noopener noreferrer",
+                ...externalLinkProps(externalHref),
                 className: "bwv-btn bwv-btn-ghost",
-                title: "Open in system browser",
+                title: "Open originally opened URL in system browser (in-page navigation is not tracked)",
               },
               icons.external(),
-              "Open in browser",
+              "Open original link",
             )
           : null,
       }),

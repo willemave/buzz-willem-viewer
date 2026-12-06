@@ -38,7 +38,7 @@ export function createSettingsCard(React, settingsStore) {
       toggleRow(
         "openWebLinksInViewer",
         "Open web links in side browser",
-        "Opens ordinary http(s) chat links in the native Wry side panel (Docs, GitHub, and Builderlab keep their own panels).",
+        "Opens ordinary http(s) chat links in the native Wry side panel (Docs and GitHub keep their own panels).",
       ),
       h(
         "label",
@@ -99,6 +99,16 @@ export function createSettingsCard(React, settingsStore) {
           h("option", { value: "split" }, "Split"),
         ),
       ),
+      toggleRow(
+        "wrapDiffLines",
+        "Wrap long lines in diffs",
+        "Wraps long lines instead of horizontal scrolling in both Unified and Split diff views.",
+      ),
+      toggleRow(
+        "hideTestFiles",
+        "Hide test files in diffs",
+        "Hides test files (*_test.*, *.test.*, *.spec.*, *Test.*, test/, __tests__/, etc.) from the diff viewer.",
+      ),
       h(
         "div",
         { className: "bwv-settings-col", style: { gap: "6px", paddingTop: "4px" } },
@@ -120,35 +130,9 @@ export function createSettingsCard(React, settingsStore) {
                 .map((s) => s.trim())
                 .filter(Boolean),
             }),
-          placeholder: "/Users/willem/.buzz/REPOS/my-repo",
+          placeholder: "/Users/example/.buzz/REPOS/my-repo",
         }),
       ),
-      settings.approvedRoots?.length > 0
-        ? h(
-            "div",
-            { className: "bwv-settings-col", style: { gap: "4px", paddingTop: "4px" } },
-            h("span", { className: "bwv-settings-label" }, `Approved local folders (${settings.approvedRoots.length})`),
-            settings.approvedRoots.map((root) =>
-              h(
-                "div",
-                { key: root, className: "bwv-row" },
-                h("span", { className: "bwv-chip bwv-grow", title: root }, root),
-                h(
-                  "button",
-                  {
-                    type: "button",
-                    className: "bwv-btn",
-                    onClick: () =>
-                      settingsStore.update({
-                        approvedRoots: settings.approvedRoots.filter((r) => r !== root),
-                      }),
-                  },
-                  "Revoke",
-                ),
-              ),
-            ),
-          )
-        : null,
       h(
         "div",
         { className: "bwv-row", style: { paddingTop: "4px" } },

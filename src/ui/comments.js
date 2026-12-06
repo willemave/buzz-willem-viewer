@@ -120,6 +120,14 @@ export function clearAllCommentStores() {
   }
 }
 
+/** Scopes a retained comment-store key to one conversation so unsent drafts never leak across chats or threads. */
+export function conversationCommentKey(conversation, key) {
+  const scope = conversation?.scope || "";
+  const channelId = conversation?.channelId || "";
+  const threadRootId = conversation?.threadRootId || "";
+  return `${scope}::${channelId}::${threadRootId}::${key || ""}`;
+}
+
 export function useComments(React, fileKey) {
   const store = commentStore(fileKey);
   const state = React.useSyncExternalStore(store.subscribe, store.snapshot, store.snapshot);
@@ -580,7 +588,14 @@ export function createCommentKit(React) {
     React.useEffect(() => {
       mountedRef.current = true;
       deletedRef.current = false;
-      ref.current?.querySelector("textarea")?.focus();
+      const textarea = ref.current?.querySelector("textarea");
+      if (textarea) {
+        try {
+          textarea.focus({ preventScroll: true });
+        } catch {
+          textarea.focus();
+        }
+      }
       return () => {
         mountedRef.current = false;
         // Flush any unsaved typing when switching active comment or unmounting.
@@ -763,7 +778,10 @@ export function renderDiffAnnotation(annotation, onOpen) {
   el.dataset.bwvCommentId = id;
   el.dataset.status = status;
   if (active) el.dataset.active = "true";
-  el.textContent = `💬 ${note?.split("\n")[0] || "Writing a comment…"}`;
+  const text = document.createElement("span");
+  text.className = "bwv-diff-annotation-text";
+  text.textContent = `💬 ${note?.split("\n")[0] || "Writing a comment…"}`;
+  el.appendChild(text);
   el.addEventListener("click", () => onOpen(id));
   return el;
 }
@@ -772,53 +790,65 @@ export const COMMENT_CSS = `
 .bwv-comment-surface { position: relative; display: flex; flex: 1 1 auto; min-width: 0; min-height: 0; }
 .bwv-comment-content { display: flex; flex: 1 1 auto; min-width: 0; min-height: 0; }
 .bwv-comment-rail {
-  position: relative; flex: 0 0 14px; border-left: 1px solid var(--border-standard, rgba(128,128,128,0.2));
-  background: var(--surface-inset, rgba(128,128,128,0.06));
+  position: relative; flex: 0 0 14px; border-left: 1px solid var(--border-standard);
+  background: var(--surface-inset);
 }
 .bwv-comment-marker {
   position: absolute; left: 2px; width: 9px; height: 9px; padding: 0; border: 0; border-radius: 3px; cursor: pointer;
-  background: var(--icon-status-progress, #e3a008);
+  background: var(--icon-status-progress);
 }
-.bwv-comment-marker[data-status="sent"] { background: var(--icon-status-complete, #22a06b); }
-.bwv-comment-marker[data-active="true"] { outline: 2px solid var(--border-focus, #3b82f6); outline-offset: 1px; }
+.bwv-comment-marker[data-status="sent"] { background: var(--icon-status-complete); }
+.bwv-comment-marker[data-active="true"] { outline: 2px solid var(--border-focus); outline-offset: 1px; }
 .bwv-comment-pill {
-  position: absolute; z-index: 20; display: inline-flex; align-items: center; height: 26px; padding: 0 10px 0 8px;
-  border-radius: 999px; border: 1px solid var(--border-prominent, rgba(128,128,128,0.4));
-  background: var(--surface-popover, #1b1d24); color: var(--text-standard, inherit);
-  box-shadow: var(--shadow-panel, 0 8px 24px rgba(0,0,0,0.25)); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; white-space: nowrap;
+  position: absolute; z-index: 20; display: inline-flex; align-items: center; min-height: 1.625rem; padding: 0 10px 0 8px;
+  border-radius: var(--radius-capsule); border: 1px solid var(--border-prominent);
+  background: var(--surface-popover); color: var(--text-standard); box-shadow: var(--shadow-panel);
+  font-family: inherit; font-size: var(--text-caption); line-height: var(--text-caption--line-height);
+  font-weight: var(--font-weight-semibold); cursor: pointer; white-space: nowrap;
 }
 .bwv-comment-popover {
   position: absolute; z-index: 21; box-sizing: border-box; display: grid; gap: 8px; padding: 10px 12px;
-  background: var(--surface-popover, #1b1d24); border: 1px solid var(--border-standard, rgba(128,128,128,0.25));
-  border-radius: 14px; box-shadow: var(--shadow-panel, 0 8px 24px rgba(0,0,0,0.25)), var(--shadow-sm, none);
+  background: var(--surface-popover); border: 1px solid var(--border-standard);
+  border-radius: var(--radius-container); box-shadow: var(--shadow-panel);
 }
 .bwv-comment-quote {
-  font-size: 12px; color: var(--text-metadata, #8b93a1); border-left: 2px solid var(--icon-status-progress, #e3a008);
+  font-size: var(--text-caption); line-height: var(--text-caption--line-height);
+  color: var(--text-metadata); border-left: 2px solid var(--border-warning);
   padding-left: 8px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; white-space: pre-wrap;
 }
 ::highlight(bwv-comment) {
-  background-color: color-mix(in srgb, var(--icon-status-progress, #e3a008) 26%, transparent);
-  text-decoration: underline 2px color-mix(in srgb, var(--icon-status-progress, #e3a008) 75%, transparent);
+  background-color: var(--affordance-warning);
+  text-decoration: underline 2px var(--border-warning);
 }
 ::highlight(bwv-comment-active) {
-  background-color: color-mix(in srgb, var(--icon-status-progress, #e3a008) 42%, transparent);
-  text-decoration: underline 2px var(--icon-status-progress, #e3a008);
+  background-color: var(--amber-5);
+  text-decoration: underline 2px var(--border-warning);
 }
 ::highlight(bwv-comment-sent) {
-  background-color: color-mix(in srgb, var(--icon-status-complete, #22a06b) 18%, transparent);
+  background-color: var(--affordance-success);
 }
 .bwv-diff-annotation {
-  display: block; width: calc(100% - 16px); margin: 4px 8px; padding: 6px 10px; text-align: left; cursor: pointer;
-  font: inherit; font-size: 12px; color: var(--text-standard, inherit); border-radius: 8px;
-  border: 1px solid color-mix(in srgb, var(--icon-status-progress, #e3a008) 45%, transparent);
-  background: color-mix(in srgb, var(--icon-status-progress, #e3a008) 14%, var(--surface-panel, transparent));
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  display: block; box-sizing: border-box; width: calc(100% - 16px); max-width: calc(100% - 16px); min-width: 0;
+  margin: 4px 8px; padding: 6px 10px; text-align: left; cursor: pointer;
+  font-family: inherit; font-size: var(--text-caption); line-height: var(--text-caption--line-height);
+  color: var(--text-warning); border-radius: var(--radius-chip);
+  border: 1px solid var(--border-warning); background: var(--affordance-warning);
+  white-space: normal; overflow-wrap: anywhere; overflow: hidden;
 }
-.bwv-diff-annotation[data-active="true"] { border-color: var(--icon-status-progress, #e3a008); }
+.bwv-diff-annotation-text {
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.bwv-diff-annotation[data-active="true"] { box-shadow: 0 0 0 1px var(--border-warning); }
 .bwv-diff-annotation[data-status="sent"] {
-  border-color: color-mix(in srgb, var(--icon-status-complete, #22a06b) 45%, transparent);
-  background: color-mix(in srgb, var(--icon-status-complete, #22a06b) 12%, var(--surface-panel, transparent));
+  border-color: var(--icon-status-complete); background: var(--affordance-success); color: var(--text-success);
 }
-.bwv-code-row[data-commented] { background: color-mix(in srgb, var(--icon-status-progress, #e3a008) 16%, transparent); box-shadow: inset 3px 0 0 var(--icon-status-progress, #e3a008); }
-.bwv-code-row[data-commented="active"] { background: color-mix(in srgb, var(--icon-status-progress, #e3a008) 30%, transparent); }
+.bwv-diff-annotation[data-status="sent"][data-active="true"] { box-shadow: 0 0 0 1px var(--icon-status-complete); }
+.bwv-code-row[data-commented] {
+  background: var(--affordance-warning); box-shadow: inset 3px 0 0 var(--icon-status-progress);
+}
+.bwv-code-row[data-commented="active"] { background: var(--amber-5); }
+
+html[data-keyboard-navigation] *:is(.bwv-comment-marker, .bwv-comment-pill, .bwv-diff-annotation):focus-visible {
+  outline: 2px solid var(--border-focus); outline-offset: 1px;
+}
 `;

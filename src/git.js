@@ -1,11 +1,19 @@
 import { createHostLookupCache } from "./host-cache.js";
 import {
   assertRegularFile,
+  discoverWorkspaceRoots,
   resolveDirCached,
   resolveSafeFilePath,
   resolveTrustedChannelFolders,
 } from "./safe-fs.js";
-import { baseName, dirName, isPathInsideRoot, normalizePosixPath, rememberLocalBranch } from "./targets.js";
+import {
+  baseName,
+  dirName,
+  isPathInsideRoot,
+  normalizePosixPath,
+  opaqueRepoId,
+  rememberLocalBranch,
+} from "./targets.js";
 
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: false });
 export const MAX_PATCH_BYTES = 1_000_000;
@@ -13,14 +21,6 @@ export const MAX_FULL_PATCH_BYTES = 16 * 1024 * 1024;
 export const TRUNCATED_PREVIEW_BYTES = 64 * 1024;
 export const MAX_LIST_BYTES = 8 * 1024 * 1024;
 export const DEFAULT_TIMEOUT_MS = 20_000;
-
-const SAFE_GIT_FLAGS = [
-  "--no-pager",
-  "-c",
-  "core.fsmonitor=false",
-  "-c",
-  "core.quotepath=false",
-];
 
 const STATUS_MAP = {
   A: "added",
@@ -32,15 +32,65 @@ const STATUS_MAP = {
   U: "modified",
 };
 
-/** Safe git runner wrapping ctx.host.spawn("git", ...) with output, timeout, and AbortSignal caps. */
+const NON_GIT_TTL_MS = 300_000;
+const MAX_NON_GIT_DIRS = 512;
+const nonGitDirsByRunner = new WeakMap();
+
+function nonGitMapFor(git) {
+  if (typeof git !== "function") return null;
+  let map = nonGitDirsByRunner.get(git);
+  if (!map) {
+    map = new Map();
+    nonGitDirsByRunner.set(git, map);
+  }
+  return map;
+}
+
+/** Records a directory that git reported as not being a git repository (5 min TTL). */
+export function markNonGitDir(git, dir) {
+  const map = nonGitMapFor(git);
+  const key = gitDirArg(dir);
+  if (!map || !key) return;
+  map.delete(key);
+  map.set(key, Date.now());
+  if (map.size > MAX_NON_GIT_DIRS) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+}
+
+/** Returns true if this git runner recently confirmed `dir` is not a git repository. */
+export function isKnownNonGitDir(git, dir) {
+  const map = nonGitMapFor(git);
+  const key = gitDirArg(dir);
+  if (!map || !key) return false;
+  const at = map.get(key);
+  if (at === undefined) return false;
+  if (Date.now() - at >= NON_GIT_TTL_MS) {
+    map.delete(key);
+    return false;
+  }
+  return true;
+}
+
+/** Filters candidate directories to exclude ones recently confirmed not to be git repositories. */
+export function filterGitCandidateDirs(git, dirs) {
+  if (!Array.isArray(dirs) || dirs.length === 0) return [];
+  const map = nonGitMapFor(git);
+  if (!map || map.size === 0) return dirs;
+  return dirs.filter((dir) => !isKnownNonGitDir(git, dir));
+}
+
+/** Safe git runner using the manifest’s read-only operations with output, timeout, and AbortSignal caps. */
 export function createGitRunner(spawn) {
-  return async function git(
+  async function git(
     args,
     {
       limit = 2 * 1024 * 1024,
       timeoutMs = DEFAULT_TIMEOUT_MS,
       acceptExitCodes = [0],
       allowTruncate = false,
+      stdin,
       signal,
     } = {},
   ) {
@@ -63,14 +113,9 @@ export function createGitRunner(spawn) {
 
     let child;
     try {
-      child = await spawn("git", {
-        args: [...SAFE_GIT_FLAGS, ...args],
+      child = await spawn("git-read", {
+        args,
         cwd: "~",
-        env: {
-          GIT_OPTIONAL_LOCKS: "0",
-          GIT_TERMINAL_PROMPT: "0",
-          LC_ALL: "C",
-        },
         onStdout(data) {
           if (stopped) return;
           const remaining = limit - size;
@@ -96,8 +141,9 @@ export function createGitRunner(spawn) {
     if (stopped) child.kill().catch(() => {});
 
     const timer = setTimeout(() => stop("slow"), timeoutMs);
-    // Only the empty-tree hash reads stdin. Closing it is a separate host IPC.
-    if (args.includes("--stdin")) await child.end().catch(() => {});
+    // Write stdin when supplied (e.g. probe paths), or close empty stdin for --stdin ops.
+    if (typeof stdin === "string") await child.end?.(stdin).catch(() => {});
+    else if (args.includes("--stdin")) await child.end?.().catch(() => {});
     let code;
     try {
       code = await child.exited;
@@ -114,11 +160,15 @@ export function createGitRunner(spawn) {
     if (stopped === "slow") throw new Error("git command timed out.");
     if (!acceptExitCodes.includes(code)) {
       const msg = err.join("").trim().split("\n")[0];
+      if (code === 128 && args[0] === "-C" && args[1] && /not a git repository/i.test(msg)) {
+        markNonGitDir(git, args[1]);
+      }
       throw new Error(msg || `git exited with code ${code}`);
     }
     const stdout = out.join("");
     return allowTruncate ? { stdout, truncated: false } : stdout;
-  };
+  }
+  return git;
 }
 
 /** Runs an async mapper across items with bounded concurrency while preserving output order. */
@@ -137,8 +187,103 @@ async function mapBounded(items, concurrency, fn) {
 
 const MAX_SEARCH_REPOS = 24;
 export const MAX_REPOSITORY_FOLDERS = 256;
+const PROBE_BATCH_LIMIT = 256;
+const DEEP_ABS_DIR_RE = /^\/[^/]+\/[^/]+/;
 const repositoryFoldersLookup = createHostLookupCache(15_000, 32);
 const REPO_FOLDERS_TIMEOUT_MS = 3000;
+
+/**
+ * Checks whether `{ dir, path }` candidates exist as regular non-symlink files
+ * using bounded stdin batches to `git-read -C <baseDir> probe`.
+ * Groups candidates by parent directory when `dirName(dir)` is at least two
+ * segments deep, collapsing 100+ repository checks into one spawn. Returns
+ * matching `{ dir, path }` entries in input order, or `null` when `probe` is
+ * unavailable or a candidate cannot be probed safely.
+ */
+export async function probeRegularFiles(git, candidates, { signal } = {}) {
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+  if (!git || !Array.isArray(candidates) || candidates.length === 0) return [];
+  const groups = new Map();
+  const ordered = [];
+
+  for (const item of candidates) {
+    const dir = normalizePosixPath(String(item?.dir || "").trim());
+    const rel = String(item?.path || "").replace(/^\.\//, "");
+    if (
+      !dir ||
+      !rel ||
+      dir.includes("\0") ||
+      rel.includes("\0") ||
+      rel.includes("\n") ||
+      rel.includes("\r") ||
+      rel.startsWith("/") ||
+      /(?:^|\/)\.\.?(?:\/|$)/.test(rel)
+    ) {
+      return null;
+    }
+    const parent = dirName(dir);
+    let baseDir = "";
+    let probeRel = "";
+    if (DEEP_ABS_DIR_RE.test(parent)) {
+      const leaf = baseName(dir);
+      if (!leaf || leaf === "." || leaf === "..") return null;
+      baseDir = parent;
+      probeRel = `${leaf}/${rel}`;
+    } else if (DEEP_ABS_DIR_RE.test(dir)) {
+      baseDir = dir;
+      probeRel = rel;
+    } else {
+      return null;
+    }
+    const entry = { dir: item.dir, path: rel, baseDir, probeRel };
+    ordered.push(entry);
+    let bucket = groups.get(baseDir);
+    if (!bucket) {
+      bucket = [];
+      groups.set(baseDir, bucket);
+    }
+    bucket.push(entry);
+  }
+
+  const jobs = [];
+  for (const [baseDir, entries] of groups.entries()) {
+    for (let i = 0; i < entries.length; i += PROBE_BATCH_LIMIT) {
+      jobs.push({ baseDir, batch: entries.slice(i, i + PROBE_BATCH_LIMIT) });
+    }
+  }
+
+  let unsupported = false;
+  const matchedByBase = new Map();
+  await mapBounded(jobs, 4, async ({ baseDir, batch }) => {
+    if (unsupported || signal?.aborted) return;
+    const uniqueRels = [...new Set(batch.map((entry) => entry.probeRel))];
+    try {
+      const out = await git(["-C", baseDir, "probe"], {
+        stdin: `${uniqueRels.join("\n")}\n`,
+        limit: 256 * 1024,
+        timeoutMs: 4000,
+        signal,
+      });
+      let set = matchedByBase.get(baseDir);
+      if (!set) {
+        set = new Set();
+        matchedByBase.set(baseDir, set);
+      }
+      for (const line of out.split(/\r?\n/)) {
+        if (line) set.add(line);
+      }
+    } catch (err) {
+      if (err?.name === "AbortError") throw err;
+      unsupported = true;
+    }
+  });
+
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+  if (unsupported) return null;
+  return ordered
+    .filter((entry) => matchedByBase.get(entry.baseDir)?.has(entry.probeRel))
+    .map(({ dir, path }) => ({ dir, path }));
+}
 
 /** Lists Buzz's configured community repositories folders (cached briefly per host + scope). */
 export async function getRepositoryFolders(host, scope, { timeoutMs = REPO_FOLDERS_TIMEOUT_MS } = {}) {
@@ -168,13 +313,17 @@ async function directoryExists(host, dir, subdir) {
 }
 
 async function lsFilesMatch(git, candidates, pathspec, concurrency, { includeUntracked, host, exactPath } = {}) {
+  const gitDirs = filterGitCandidateDirs(git, candidates);
+  if (gitDirs.length === 0) return null;
   const flags = includeUntracked ? ["--cached", "--others", "--exclude-standard"] : ["--cached"];
   const parent = exactPath && dirName(exactPath);
+  const firstSeg = parent && parent.includes("/") ? parent.split("/")[0] : "";
   // Consume concurrent probes in checkout order. A later slow repository can
   // never outrank a hit already found in an earlier one.
-  for (let i = 0; i < candidates.length; i += concurrency) {
+  for (let i = 0; i < gitDirs.length; i += concurrency) {
     const controller = new AbortController();
-    const jobs = candidates.slice(i, i + concurrency).map(async (dir) => {
+    const jobs = gitDirs.slice(i, i + concurrency).map(async (dir) => {
+      if (firstSeg && firstSeg !== "." && !(await directoryExists(host, dir, firstSeg))) return null;
       if (parent && !(await directoryExists(host, dir, parent))) return null;
       if (controller.signal.aborted) return null;
       const out = await git(["-C", gitDirArg(dir), "ls-files", "-z", ...flags, "--", pathspec], {
@@ -267,13 +416,18 @@ export async function findFileInRepositoryWorktrees(git, host, repoDirs, relPath
   const worktrees = await discoverWorktrees(git, matchingRepos);
   const worktreeDirs = worktrees.map((wt) => wt.dir).filter((dir) => dir && !excluded.has(dir));
   if (worktreeDirs.length === 0) return null;
+  const probed = await probeRegularFiles(
+    git,
+    worktreeDirs.slice(0, 128).map((dir) => ({ dir, path: wanted })),
+  );
+  if (probed !== null) return probed[0] || null;
   return findFileInRepos(git, worktreeDirs, wanted, { host, exactOnly: true, maxRepos: 128 });
 }
 
 /** Lightweight probe that identifies top-level git repositories and their current branch. */
 export async function discoverGitRepos(git, folders, { maxRepos = MAX_REPOSITORY_FOLDERS } = {}) {
   if (!git) return [];
-  const candidates = [...new Set((folders || []).filter(Boolean))].slice(0, maxRepos);
+  const candidates = filterGitCandidateDirs(git, [...new Set((folders || []).filter(Boolean))].slice(0, maxRepos));
   if (candidates.length === 0) return [];
   const probed = await mapBounded(candidates, 8, async (folder) => {
     try {
@@ -464,6 +618,82 @@ export async function discoverWorktrees(git, folders) {
   return worktrees;
 }
 
+/**
+ * Probes trusted repository folders in bounded parallel to locate a checkout or linked worktree
+ * whose opaque ref ID matches `requestedRef`, aborting remaining probes on the first hit.
+ */
+export async function findWorktreeByRef(git, host, folders, requestedRef) {
+  if (!git || !requestedRef) return null;
+  const candidates = filterGitCandidateDirs(git, [...new Set((folders || []).filter(Boolean))].slice(0, MAX_REPOSITORY_FOLDERS));
+  if (candidates.length === 0) return null;
+
+  const directDir = candidates.find((dir) => opaqueRepoId(dir) === requestedRef);
+  if (directDir) {
+    const worktrees = await discoverWorktrees(git, [directDir]);
+    return { matchedRefDir: directDir, worktrees };
+  }
+
+  const controller = typeof AbortController === "function" ? new AbortController() : null;
+  let match = null;
+  const families = [];
+  let nextIndex = 0;
+  const concurrency = Math.min(8, candidates.length);
+  const reorderHit = (entries, hitIndex) =>
+    hitIndex > 0 ? [entries[hitIndex], ...entries.slice(0, hitIndex), ...entries.slice(hitIndex + 1)] : entries;
+
+  const workers = Array.from({ length: concurrency }, async () => {
+    while (!match) {
+      const i = nextIndex++;
+      if (i >= candidates.length) return;
+      const folder = candidates[i];
+      try {
+        const raw = await git(["-C", gitDirArg(folder), "worktree", "list", "--porcelain", "-z"], {
+          timeoutMs: 3000,
+          signal: controller?.signal,
+        });
+        if (match) return;
+        const entries = parseWorktreePorcelainZ(raw);
+        if (entries.length === 0) continue;
+        const repoName = baseName(entries[0]?.dir || folder);
+        for (const entry of entries) {
+          entry.repoName = repoName;
+          if (entry.branch) rememberLocalBranch(entry.branch);
+        }
+        const hitIndex = entries.findIndex((entry) => opaqueRepoId(entry.dir) === requestedRef);
+        if (hitIndex !== -1) {
+          match = { matchedRefDir: entries[hitIndex].dir, worktrees: reorderHit(entries, hitIndex) };
+          controller?.abort();
+          return;
+        }
+        if (host?.resolveDirectory) families.push(entries);
+      } catch {
+        // Non-git folder or aborted sibling probe — skip.
+      }
+    }
+  });
+
+  await Promise.all(workers);
+  if (match) return match;
+
+  // Fallback for symlinked aliases (e.g. /var vs /private/var) only when the fast pass missed.
+  if (host?.resolveDirectory && families.length > 0) {
+    for (const entries of families) {
+      const resolved = await Promise.all(
+        entries.map(async (entry) => {
+          const physical = await resolveDirCached(host, entry.dir, { allowMissing: true });
+          return physical && physical !== entry.dir ? { ...entry, dir: physical } : entry;
+        }),
+      );
+      const hitIndex = resolved.findIndex((entry) => opaqueRepoId(entry.dir) === requestedRef);
+      if (hitIndex !== -1) {
+        return { matchedRefDir: resolved[hitIndex].dir, worktrees: reorderHit(resolved, hitIndex) };
+      }
+    }
+  }
+
+  return null;
+}
+
 /** Resolves the repository's default base branch (origin/HEAD, main, master, or HEAD~1). */
 export async function resolveBaseRef(git, dir) {
   const at = ["-C", dir];
@@ -603,7 +833,7 @@ export async function listDiffFiles(git, dir, options = {}) {
     spec.includeUntracked
       ? git([...at, "ls-files", "--others", "--exclude-standard", "-z", ...pathspec], {
           limit: MAX_LIST_BYTES,
-        }).catch(() => "")
+        })
       : Promise.resolve(""),
   ]);
   const files = parseGitChangedFiles(raw);
@@ -615,8 +845,8 @@ export async function listDiffFiles(git, dir, options = {}) {
       files.push({
         path,
         status: "added",
-        additions: 0,
-        deletions: 0,
+        additions: null,
+        deletions: null,
         binary: false,
         untracked: true,
       });
@@ -624,6 +854,15 @@ export async function listDiffFiles(git, dir, options = {}) {
   }
 
   return { files, label: spec.label, comparison: { dir, refArgs: spec.refArgs } };
+}
+
+/** Lists changed files for explicit git diff refArgs (e.g. `parent..commit` or `[emptyTree, commit]`). */
+export async function listRefArgsDiffFiles(git, dir, refArgs, { signal } = {}) {
+  const raw = await git(
+    ["-C", dir, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M", "-z", ...refArgs, "--raw", "--numstat"],
+    { limit: MAX_LIST_BYTES * 2, signal },
+  );
+  return parseGitChangedFiles(raw);
 }
 
 /** Builds a synthetic unified patch for an untracked file from its UTF-8 content. */
@@ -699,7 +938,7 @@ export async function loadFilePatch(git, host, { dir, refArgs }, file, { full = 
       if (built.truncated) {
         return { binary: false, truncated: true, patch: built.text, limitBytes, full };
       }
-      return { binary: false, truncated: false, patch: built.patch };
+      return { binary: false, truncated: false, patch: built.patch, additions: built.additions };
     }
     return { binary: false, truncated: false, patch: "" };
   }
@@ -726,14 +965,14 @@ export async function loadFilePatch(git, host, { dir, refArgs }, file, { full = 
 }
 
 /**
- * Loads unified patches for a batch of tracked modified files in one git diff spawn.
+ * Loads unified patches for a batch of tracked modified, added, or deleted files in one git diff spawn.
  * Preserves exact raw section bytes and reports any missing, ambiguous, or truncated paths
  * in fallbackPaths so the caller routes them once through loadFilePatch.
  */
 export async function loadBatchFilePatches(git, { dir, refArgs }, files, { limitBytes = 2 * MAX_PATCH_BYTES, signal } = {}) {
   const pathspecs = files.map((file) => `:(top,literal)${file.path}`);
   const result = await git(
-    ["-C", dir, "-c", "core.quotePath=false", ...PATCH_DIFF_FLAGS, "--no-renames", ...refArgs, "--", ...pathspecs],
+    ["-C", dir, ...PATCH_DIFF_FLAGS, "--no-renames", ...refArgs, "--", ...pathspecs],
     { limit: limitBytes, allowTruncate: true, signal },
   );
 
@@ -839,7 +1078,6 @@ export async function collectChannelFolders({
   host,
   channelId,
   scope = "",
-  approvedRoots = [],
   extraRoots = [],
   channelFolders,
 }) {
@@ -852,12 +1090,26 @@ export async function collectChannelFolders({
     ? await resolveTrustedChannelFolders({
         host,
         entries: channelFolders.entries(channelId),
-        approvedRoots,
-        extraRoots,
+        extraRoots: canvasFolders,
         repoFolders,
         ownerPubkey,
       })
     : [];
   const folders = [...new Set([...canvasFolders, ...mentionedFolders])];
   return { canvasFolders, repoFolders, mentionedFolders, folders };
+}
+
+/** Use the same chat folders, trusted repository roots and explicit ref as the file picker. */
+export async function discoverChannelRoots(options) {
+  const { canvasFolders, mentionedFolders, folders, repoFolders } = await collectChannelFolders(options);
+  const discovered = await discoverWorkspaceRoots({
+    ...options,
+    folders,
+    extraRoots: canvasFolders,
+    trustedRoots: repoFolders,
+    exactDiscoveryFolders: mentionedFolders,
+    discoverWorktrees,
+    findWorktreeByRef,
+  });
+  return { ...discovered, repoFolders };
 }

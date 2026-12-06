@@ -1,6 +1,10 @@
 import { baseName, ensureGitHeader } from "./targets.js";
 
 const PIERRE_THEME = Object.freeze({ light: "pierre-light", dark: "pierre-dark" });
+// Pierre's split+wrap grid defaults to `1fr` (`minmax(auto, 1fr)`), so a wide annotation or token
+// on one side can crush the opposite side down to 1ch; `minmax(0, 1fr)` keeps split columns 50/50.
+const SPLIT_WRAP_GRID_CSS =
+  '[data-diff-type="split"][data-overflow="wrap"]{grid-template-columns:repeat(2, minmax(min-content, max-content) minmax(0, 1fr))}';
 const MAX_TOKEN_CACHE_ENTRIES = 8;
 const MAX_TOKEN_CACHE_CHARS = 300_000;
 const MAX_TOKEN_CACHE_TOKENS = 40_000;
@@ -320,11 +324,172 @@ function annotationsForFile(list, fileName, multiFile) {
   return multiFile ? list.filter((ann) => !ann?.metadata?.filePath || ann.metadata.filePath === fileName) : list;
 }
 
+/** Locates a rendered Pierre diff line element inside `root` (including open shadow roots), respecting deletion/addition side. */
+export function findDiffLineElement(root, line, side = "additions") {
+  const num = Number(line);
+  if (!root || !Number.isFinite(num) || num <= 0) return null;
+  const lineNum = Math.floor(num);
+  const selectors =
+    side === "deletions"
+      ? [
+          `[data-deletions] [data-line="${lineNum}"]`,
+          `[data-line="${lineNum}"][data-line-type="change-deletion"]`,
+          `[data-line="${lineNum}"]`,
+        ]
+      : [
+          `[data-additions] [data-line="${lineNum}"]`,
+          `[data-line="${lineNum}"]:not([data-line-type="change-deletion"])`,
+          `[data-line="${lineNum}"]`,
+        ];
+
+  const roots = [root];
+  if (typeof root.querySelectorAll === "function") {
+    for (const el of root.querySelectorAll("*")) {
+      if (el?.shadowRoot) roots.push(el.shadowRoot);
+    }
+  }
+  for (const selector of selectors) {
+    for (const scope of roots) {
+      const hit = scope?.querySelector?.(selector);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+const scrollGuardDepth = new WeakMap();
+
+function findScrollAncestor(el) {
+  if (!el) return null;
+  const direct = typeof el.closest === "function" ? el.closest(".bwv-scroll") : null;
+  if (direct) return direct;
+  let cur = el.parentElement || null;
+  while (cur) {
+    if (cur.scrollHeight > cur.clientHeight && cur.clientHeight > 0) return cur;
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
+function enterScrollGuard(scroller) {
+  if (!scroller) return;
+  const next = (scrollGuardDepth.get(scroller) || 0) + 1;
+  scrollGuardDepth.set(scroller, next);
+  if (scroller.dataset) scroller.dataset.bwvScrollGuard = "true";
+}
+
+function leaveScrollGuard(scroller) {
+  if (!scroller) return;
+  const next = Math.max(0, (scrollGuardDepth.get(scroller) || 0) - 1);
+  if (next === 0) {
+    scrollGuardDepth.delete(scroller);
+    if (scroller.dataset) delete scroller.dataset.bwvScrollGuard;
+  } else {
+    scrollGuardDepth.set(scroller, next);
+  }
+}
+
+/**
+ * Pins container and shadow <pre> heights and preserves ancestor scroll position
+ * around @pierre/diffs rerender() calls. Works around WebKit bug 308027, where
+ * swapping innerHTML inside `container-type: inline-size` columns collapses the
+ * interim layout and clamps the ancestor .bwv-scroll scrollTop toward 0.
+ */
+export function preserveScrollAroundRerender(container, instances, rebuild) {
+  const scroller = findScrollAncestor(container);
+  const savedTop = scroller ? scroller.scrollTop || 0 : 0;
+  const savedLeft = scroller ? scroller.scrollLeft || 0 : 0;
+
+  const pinned = [];
+  const pinNode = (node) => {
+    const height = node?.offsetHeight || 0;
+    if (!node?.style || height <= 0) return;
+    pinned.push({ node, prevMinHeight: node.style.minHeight || "" });
+    node.style.minHeight = `${height}px`;
+  };
+
+  pinNode(container);
+  for (const entry of instances || []) {
+    const pre = entry?.instance?.fileContainer?.shadowRoot?.querySelector?.("pre");
+    pinNode(pre);
+  }
+
+  enterScrollGuard(scroller);
+  try {
+    rebuild();
+    // Force interim layout materialization while height pins are active (WebKit bug 308027).
+    for (const { node } of pinned) void node.offsetHeight;
+  } catch (err) {
+    leaveScrollGuard(scroller);
+    throw err;
+  } finally {
+    for (const { node, prevMinHeight } of pinned) {
+      node.style.minHeight = prevMinHeight;
+    }
+  }
+
+  if (!scroller) return () => {};
+
+  const restore = () => {
+    if (Math.abs((scroller.scrollTop || 0) - savedTop) > 1) scroller.scrollTop = savedTop;
+    if (Math.abs((scroller.scrollLeft || 0) - savedLeft) > 1) scroller.scrollLeft = savedLeft;
+  };
+  restore();
+
+  if (typeof requestAnimationFrame !== "function") {
+    leaveScrollGuard(scroller);
+    return () => {};
+  }
+
+  let finished = false;
+  let userMoved = false;
+  let rafId = 0;
+
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    scroller.removeEventListener?.("wheel", onUserMove);
+    scroller.removeEventListener?.("pointerdown", onUserMove);
+    scroller.removeEventListener?.("touchstart", onUserMove);
+    leaveScrollGuard(scroller);
+  };
+
+  const onUserMove = () => {
+    userMoved = true;
+    finish();
+  };
+
+  scroller.addEventListener?.("wheel", onUserMove, { passive: true });
+  scroller.addEventListener?.("pointerdown", onUserMove, { passive: true });
+  scroller.addEventListener?.("touchstart", onUserMove, { passive: true });
+
+  rafId = requestAnimationFrame(() => {
+    rafId = 0;
+    if (!userMoved) restore();
+    finish();
+  });
+
+  return finish;
+}
+
 /** React component wrapping @pierre/diffs core FileDiff without bundling React or eagerly loading Pierre on startup. */
 export function createPierreDiffView(React) {
   const h = React.createElement;
 
-  function PierreDiffViewInner({ patch, filePath, diffStyle = "unified", onSelectLines, annotations, renderAnnotation }) {
+  function PierreDiffViewInner({
+    patch,
+    filePath,
+    diffStyle = "unified",
+    overflow = "scroll",
+    onSelectLines,
+    annotations,
+    renderAnnotation,
+    onRendered,
+  }) {
     const containerRef = React.useRef(null);
     const instancesRef = React.useRef([]);
     const annotationsRef = React.useRef(annotations);
@@ -333,12 +498,16 @@ export function createPierreDiffView(React) {
     renderAnnotationRef.current = renderAnnotation;
     const onSelectRef = React.useRef(onSelectLines);
     onSelectRef.current = onSelectLines;
+    const onRenderedRef = React.useRef(onRendered);
+    onRenderedRef.current = onRendered;
     const hasSelectHandler = Boolean(onSelectLines);
     const themeType = useColorMode(React);
     const themeTypeRef = React.useRef(themeType);
     themeTypeRef.current = themeType;
     const diffStyleRef = React.useRef(diffStyle);
     diffStyleRef.current = diffStyle;
+    const overflowRef = React.useRef(overflow);
+    overflowRef.current = overflow;
     const [failed, setFailed] = React.useState(false);
 
     React.useEffect(() => {
@@ -398,7 +567,8 @@ export function createPierreDiffView(React) {
               theme: PIERRE_THEME,
               themeType: themeTypeRef.current,
               diffStyle: diffStyleRef.current,
-              overflow: "scroll",
+              overflow: overflowRef.current,
+              unsafeCSS: overflowRef.current === "wrap" ? SPLIT_WRAP_GRID_CSS : undefined,
               disableFileHeader: parsedFiles.length === 1,
               enableLineSelection: hasSelectHandler,
               enableGutterUtility: hasSelectHandler,
@@ -418,6 +588,7 @@ export function createPierreDiffView(React) {
             instances.push({ instance, fileName: targetName });
           }
           instancesRef.current = instances;
+          onRenderedRef.current?.();
         })
         .catch(() => {
           if (!disposed) setFailed(true);
@@ -436,14 +607,28 @@ export function createPierreDiffView(React) {
     }, [patch, filePath, hasSelectHandler]);
 
     React.useEffect(() => {
-      for (const { instance } of instancesRef.current) {
+      const nextUnsafeCSS = overflow === "wrap" ? SPLIT_WRAP_GRID_CSS : undefined;
+      const toUpdate = instancesRef.current.filter(({ instance }) => {
         try {
-          if (instance.options?.diffStyle === diffStyle) continue;
-          instance.setOptions?.({ ...instance.options, diffStyle });
-          instance.rerender?.();
-        } catch {}
-      }
-    }, [diffStyle]);
+          return !(
+            instance.options?.diffStyle === diffStyle &&
+            instance.options?.overflow === overflow &&
+            instance.options?.unsafeCSS === nextUnsafeCSS
+          );
+        } catch {
+          return false;
+        }
+      });
+      if (toUpdate.length === 0) return undefined;
+      return preserveScrollAroundRerender(containerRef.current, toUpdate, () => {
+        for (const { instance } of toUpdate) {
+          try {
+            instance.setOptions?.({ ...instance.options, diffStyle, overflow, unsafeCSS: nextUnsafeCSS });
+            instance.rerender?.();
+          } catch {}
+        }
+      });
+    }, [diffStyle, overflow]);
 
     React.useEffect(() => {
       for (const { instance } of instancesRef.current) {
@@ -454,18 +639,32 @@ export function createPierreDiffView(React) {
     }, [themeType]);
 
     React.useEffect(() => {
-      const multiFile = instancesRef.current.length > 1;
-      for (const { instance, fileName } of instancesRef.current) {
-        try {
-          instance.setLineAnnotations?.(annotationsForFile(annotations, fileName, multiFile));
-          instance.rerender?.();
-        } catch {}
-      }
+      const instances = instancesRef.current;
+      if (instances.length === 0) return undefined;
+      const multiFile = instances.length > 1;
+      return preserveScrollAroundRerender(containerRef.current, instances, () => {
+        for (const { instance, fileName } of instances) {
+          try {
+            instance.setLineAnnotations?.(annotationsForFile(annotations, fileName, multiFile));
+            instance.rerender?.();
+          } catch {}
+        }
+      });
     }, [annotations]);
 
     if (!patch || !patch.trim()) return h("div", { className: "bwv-empty" }, "No changes to display.");
     if (failed) {
-      return h("pre", { className: "bwv-raw-diff", tabIndex: 0, role: "region", "aria-label": "Raw diff" }, patch);
+      return h(
+        "pre",
+        {
+          className: "bwv-raw-diff",
+          "data-wrap": overflow === "wrap" ? "true" : "false",
+          tabIndex: 0,
+          role: "region",
+          "aria-label": "Raw diff",
+        },
+        patch,
+      );
     }
     return h("div", { ref: containerRef, className: "bwv-pierre-host" });
   }

@@ -327,7 +327,7 @@ export function createPdfViewer(React) {
       },
       h(
         "div",
-        { className: "bwv-subbar" },
+        { className: "bwv-subbar bwv-subbar-wrap" },
         h(
           "div",
           { className: "bwv-row" },
@@ -382,7 +382,12 @@ export function createPdfViewer(React) {
         : null,
       error
         ? h("div", { className: "bwv-error", role: "alert" }, `Could not render page ${pageNum}: ${error}`)
-        : h("div", { className: "bwv-pdf-canvas-host" }, h("canvas", { ref: canvasRef, className: "bwv-pdf-canvas" })),
+        : null,
+      h(
+        "div",
+        { className: "bwv-pdf-canvas-host", style: error ? { display: "none" } : undefined },
+        h("canvas", { ref: canvasRef, className: "bwv-pdf-canvas" }),
+      ),
     );
   };
 }

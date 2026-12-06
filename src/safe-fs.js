@@ -24,6 +24,16 @@ async function resolveDirDirect(host, rawDir) {
   return resolved || "";
 }
 
+export async function existingDirectory(host, path) {
+  if (!host?.resolveDirectory) return "";
+  return host.resolveDirectory(path, { create: false }).catch(() => "");
+}
+
+export async function openFolderInFinder(host, directory) {
+  const child = await host.spawn("open-local", { args: ["folder", directory], cwd: "~" });
+  if (await child.exited !== 0) throw new Error("Finder could not open this folder.");
+}
+
 /** Caches host.resolveDirectory lookups briefly per host instance for root/worktree discovery. */
 export async function resolveDirCached(host, rawDir, { allowMissing = false } = {}) {
   const key = String(rawDir || "").trim();
@@ -57,7 +67,7 @@ export async function resolveSafeFilePath(host, rootDir, relPath) {
   // A root configured through an alias can have a different physical path.
   if (literalRoot && canonicalParent !== parent) canonicalRoot = await resolveDirDirect(host, root);
   if (!isPathInsideRoot(canonicalParent, canonicalRoot)) {
-    throw new Error(`Blocked symlink directory outside approved root: ${relPath}`);
+    throw new Error(`Blocked symlink directory outside workspace root: ${relPath}`);
   }
   return {
     canonicalRoot,
@@ -75,19 +85,8 @@ export async function canonicalizeRoots(host, roots) {
   return [...new Set(resolvedList.filter(Boolean))];
 }
 
-/** Checks whether candidateDir sits inside any user-approved root. */
-export async function checkRootApproval({ host, candidateDir, approvedRoots = [], extraRoots = [] }) {
-  if (!candidateDir) return { approved: false, canonical: "" };
-  const [canonical, approved] = await Promise.all([
-    resolveDirCached(host, candidateDir),
-    canonicalizeRoots(host, [...approvedRoots, ...extraRoots]),
-  ]);
-  const ok = approved.some((root) => isPathInsideRoot(canonical, root));
-  return { approved: ok, canonical };
-}
-
 /**
- * Infers the shared repositories parent folder (e.g. `/Users/willem/Development`)
+ * Infers the shared repositories parent folder (e.g. `/Users/example/Development`)
  * when all folders returned by `host.repositoryFolders` live directly inside one
  * dedicated subdirectory (at least 3 path segments deep, never `/` or `$HOME`).
  */
@@ -114,19 +113,18 @@ export function repositoryDiscoveryRoots(repoFolders) {
 /**
  * Resolves absolute paths observed in a channel's messages into canonical local
  * directories, keeping only directories trusted via explicit selection, signed-in
- * owner authorship, approved/extra roots, or Buzz's configured repositories folder.
+ * owner authorship, configured extra roots, or Buzz's configured repositories folder.
  */
 export async function resolveTrustedChannelFolders({
   host,
   entries = [],
-  approvedRoots = [],
   extraRoots = [],
   repoFolders = [],
   ownerPubkey = "",
 }) {
   if (!Array.isArray(entries) || entries.length === 0) return [];
-  const canonicalApproved = await canonicalizeRoots(host, [...approvedRoots, ...extraRoots]);
-  const trustedRoots = [...canonicalApproved, ...repositoryDiscoveryRoots(repoFolders)];
+  const canonicalExtra = await canonicalizeRoots(host, extraRoots);
+  const trustedRoots = [...canonicalExtra, ...repositoryDiscoveryRoots(repoFolders)];
 
   const resolvedList = await Promise.all(
     entries.map(async (entry) => {
@@ -140,9 +138,14 @@ export async function resolveTrustedChannelFolders({
         }
       }
       if (!dir) return "";
+      const mentionedByOwner = Boolean(
+        ownerPubkey &&
+          (entry?.pubkey === ownerPubkey ||
+            (Array.isArray(entry?.pubkeys) && entry.pubkeys.includes(ownerPubkey))),
+      );
       const isTrusted =
         Boolean(entry?.trusted) ||
-        Boolean(ownerPubkey && entry?.pubkey && entry.pubkey === ownerPubkey) ||
+        mentionedByOwner ||
         trustedRoots.some((root) => isPathInsideRoot(dir, root));
       return isTrusted ? dir : "";
     }),
@@ -153,43 +156,44 @@ export async function resolveTrustedChannelFolders({
 
 /**
  * Resolves candidate workspace folders once in parallel, discovers git worktrees inside
- * approved or trusted repository folders, upgrades candidate
- * labels, and optionally resolves an explicit opaque `wt_…` ref against them.
+ * configured or trusted repository folders, upgrades candidate labels, and optionally
+ * resolves an explicit opaque `wt_…` ref against them.
  */
 export async function discoverWorkspaceRoots({
   host,
   git,
   folders = [],
-  approvedRoots = [],
   extraRoots = [],
   trustedRoots = [],
+  exactDiscoveryFolders = [],
   initialRoot = "",
   requestedRef = "",
   discoverWorktrees,
+  findWorktreeByRef,
   repoRegistry,
 }) {
   const rawFolders = initialRoot ? [initialRoot, ...folders] : [...folders];
-  const [canonicalFolders, canonicalApproved] = await Promise.all([
+  const [canonicalFolders, canonicalExtra, canonicalExact] = await Promise.all([
     canonicalizeRoots(host, rawFolders),
-    canonicalizeRoots(host, [...approvedRoots, ...extraRoots]),
+    canonicalizeRoots(host, extraRoots),
+    canonicalizeRoots(host, exactDiscoveryFolders),
   ]);
-  const discoveryAllowed = [...canonicalApproved, ...repositoryDiscoveryRoots(trustedRoots)];
+  const discoveryAllowed = [...canonicalExtra, ...repositoryDiscoveryRoots(trustedRoots)];
+  const exactDiscovery = new Set(canonicalExact);
 
   const byDir = new Map();
-  const approvedFolders = [];
+  const discoveryFolders = [];
 
   for (const dir of canonicalFolders) {
     const name = baseName(dir);
     byDir.set(dir, { dir, name, branch: "", label: name, isMain: true });
-    if (discoveryAllowed.some((root) => isPathInsideRoot(dir, root))) {
-      approvedFolders.push(dir);
+    if (exactDiscovery.has(dir) || discoveryAllowed.some((root) => isPathInsideRoot(dir, root))) {
+      discoveryFolders.push(dir);
     }
   }
 
-  // Git supplies absolute worktree paths and discoverWorktrees deduplicates them.
-  // Selecting one still resolves it for approval before any file read or diff.
-  let worktrees = git && discoverWorktrees && approvedFolders.length
-    ? await discoverWorktrees(git, approvedFolders) : [];
+  let worktrees = git && discoverWorktrees && discoveryFolders.length
+    ? await discoverWorktrees(git, discoveryFolders) : [];
   const matches = (dir) => opaqueRepoId(dir) === requestedRef;
   let matchedRefDir = requestedRef && (repoRegistry?.lookup(requestedRef) || canonicalFolders.find(matches) ||
     worktrees.find((wt) => matches(wt.dir))?.dir || "");
@@ -201,13 +205,40 @@ export async function discoverWorkspaceRoots({
     }));
     matchedRefDir = worktrees.find((wt) => matches(wt.dir))?.dir || "";
   }
+  if (requestedRef && !matchedRefDir && git && findWorktreeByRef) {
+    // Resolve linked worktrees belonging to repositories in trustedRoots (or recently visited dirs)
+    // when a chat has no Canvas folders or the ref was not yet cached in repoRegistry.
+    const probeFolders = [...new Set([...(repoRegistry?.dirs?.() || []), ...trustedRoots])];
+    if (probeFolders.length > 0) {
+      const hit = await findWorktreeByRef(git, host, probeFolders, requestedRef);
+      if (hit?.matchedRefDir) {
+        matchedRefDir = hit.matchedRefDir;
+        const seen = new Set(worktrees.map((wt) => wt.dir));
+        for (const wt of hit.worktrees || []) {
+          if (!seen.has(wt.dir)) {
+            seen.add(wt.dir);
+            worktrees.push(wt);
+          }
+        }
+      }
+    }
+  }
+  if (requestedRef && !matchedRefDir) {
+    const buzzDir = await resolveDirCached(host, "~/.buzz", { allowMissing: true });
+    if (buzzDir && buzzDir.startsWith("/") && matches(buzzDir)) {
+      matchedRefDir = buzzDir;
+      if (!byDir.has(buzzDir)) {
+        const name = baseName(buzzDir);
+        byDir.set(buzzDir, { dir: buzzDir, name, branch: "", label: name, isMain: true });
+      }
+    }
+  }
   if (matchedRefDir) repoRegistry?.remember(requestedRef, matchedRefDir);
   for (const wt of worktrees) byDir.set(wt.dir, wt);
 
   return {
     roots: [...byDir.values()],
     worktrees,
-    approvedRoots: canonicalApproved,
     matchedRefDir,
   };
 }
@@ -222,18 +253,7 @@ export async function assertRegularFile(git, finalPath, { rejectExecutable = fal
     throw new Error("Git process access is required to verify file safety before reading.");
   }
   const raw = await git(
-    [
-      "-C",
-      dirName(finalPath),
-      "diff",
-      "--no-index",
-      "--raw",
-      "--no-ext-diff",
-      "--no-textconv",
-      "--",
-      "/dev/null",
-      `./${baseName(finalPath)}`,
-    ],
+    ["-C", dirName(finalPath), "file-mode", baseName(finalPath)],
     { acceptExitCodes: [0, 1], limit: 4096 },
   );
   const firstLine = raw.trim().split("\n")[0] || "";
@@ -249,24 +269,23 @@ export async function assertRegularFile(git, finalPath, { rejectExecutable = fal
 }
 
 /**
- * Single canonical local file reader shared by FilePanel, DiffPanel (.diff/.patch), and untracked diffs.
- * Enforces: root containment -> folder approval -> non-symlink regular-file check -> host.readFile.
+ * Single canonical local file reader shared by FilePanel and DiffPanel (.diff/.patch).
+ * Enforces root containment (for relative paths) and non-symlink regular-file checks before host.readFile.
  */
-export async function readApprovedLocalFile({
+export async function readLocalFile({
   host,
   git,
   rawPath,
+  allowDirectory = false,
   activeRoot,
   roots = [],
-  approvedRoots = [],
-  extraRoots = [],
 }) {
   if (!host?.readFile) {
     throw new Error("Local file viewing requires Buzz desktop.");
   }
 
   let finalPath;
-  let approvalRoot;
+  let rootDir;
   let canonicalParent;
 
   if (!isAbsoluteLocalPath(rawPath)) {
@@ -279,37 +298,42 @@ export async function readApprovedLocalFile({
     const resolved = await resolveSafeFilePath(host, baseRoot, rawPath);
     canonicalParent = resolved.canonicalParent;
     finalPath = resolved.finalPath;
-    approvalRoot = resolved.canonicalRoot;
+    rootDir = resolved.canonicalRoot;
   } else {
     canonicalParent = await resolveDirDirect(host, dirName(rawPath));
     if (!canonicalParent) throw new Error(`File directory not found: ${rawPath}`);
     finalPath = joinChild(canonicalParent, baseName(rawPath));
     const matchingRoot = roots.find((r) => isPathInsideRoot(canonicalParent, r.dir));
-    approvalRoot = matchingRoot && matchingRoot.dir !== canonicalParent
-      ? await resolveDirDirect(host, matchingRoot.dir) : canonicalParent;
+    const resolvedMatch = matchingRoot && matchingRoot.dir !== canonicalParent
+      ? await resolveDirDirect(host, matchingRoot.dir).catch(() => "")
+      : "";
+    rootDir = resolvedMatch && isPathInsideRoot(canonicalParent, resolvedMatch)
+      ? resolvedMatch
+      : canonicalParent;
   }
 
-  if (!approvalRoot || !isPathInsideRoot(canonicalParent, approvalRoot)) {
-    throw new Error(`Blocked file directory outside workspace root: ${rawPath}`);
-  }
-  const configured = [...approvedRoots, ...extraRoots];
-  // Both paths above already resolved the approval root on disk for this read.
-  const approved = configured.includes(approvalRoot) ||
-    (await canonicalizeRoots(host, configured)).some((root) => isPathInsideRoot(approvalRoot, root));
-  if (!approved) {
-    return {
-      status: "needs-approval",
-      approvalRoot,
-      path: finalPath,
-    };
-  }
+  // A normal file read stays on the fast path; probe for a folder only when the regular-file check fails.
+  const directoryResult = async () => {
+    const path = allowDirectory && await existingDirectory(host, finalPath);
+    if (!path) return null;
+    if (!isAbsoluteLocalPath(rawPath) && !isPathInsideRoot(path, rootDir)) {
+      throw new Error(`Blocked symlink directory outside workspace root: ${rawPath}`);
+    }
+    return { status: "folder", path, rootDir };
+  };
 
-  await assertRegularFile(git, finalPath);
+  try {
+    await assertRegularFile(git, finalPath);
+  } catch (error) {
+    const folder = await directoryResult();
+    if (folder) return folder;
+    throw error;
+  }
   const bytes = await host.readFile(finalPath, { cwd: canonicalParent });
   return {
     status: "ok",
     path: finalPath,
-    approvalRoot,
+    rootDir,
     bytes,
   };
 }

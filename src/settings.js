@@ -1,17 +1,28 @@
 export const SETTINGS_KEY = "buzz-willem-viewer.settings.v1";
 export const MAX_EXTRA_ROOTS = 40;
-export const MAX_APPROVED_ROOTS = 200;
+export const MIN_DIFF_RAIL_WIDTH = 140;
+export const MAX_DIFF_RAIL_WIDTH = 520;
+export const DEFAULT_DIFF_RAIL_WIDTH = 220;
+
+export function clampDiffRailWidth(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return DEFAULT_DIFF_RAIL_WIDTH;
+  return Math.min(MAX_DIFF_RAIL_WIDTH, Math.max(MIN_DIFF_RAIL_WIDTH, Math.round(num)));
+}
 
 export const DEFAULT_SETTINGS = Object.freeze({
   openWebLinksInViewer: true,
-  systemBrowserHosts: ["blockcell.sqprod.co"],
+  systemBrowserHosts: [],
   openLocalLinksInViewer: true,
   openBacktickTargets: true,
   addAgentDiffInstructions: true,
   showChatPatchButtons: true,
   defaultDiffStyle: "auto", // "auto" | "unified" | "split"
+  wrapDiffLines: false,
+  hideTestFiles: false,
+  diffRailWidth: DEFAULT_DIFF_RAIL_WIDTH,
+  diffRailCollapsed: false,
   extraRoots: [],
-  approvedRoots: [],
 });
 
 function sameStringArray(a, b) {
@@ -55,7 +66,6 @@ export function normalizeSettings(raw) {
       ? input.defaultDiffStyle
       : "auto";
   const extraRoots = cleanRoots(input.extraRoots, MAX_EXTRA_ROOTS);
-  const approvedRoots = cleanRoots(input.approvedRoots, MAX_APPROVED_ROOTS);
   const hosts = Array.isArray(input.systemBrowserHosts) ? input.systemBrowserHosts : DEFAULT_SETTINGS.systemBrowserHosts;
   const systemBrowserHosts = [...new Set(hosts.map(normalizeBrowserHost).filter(Boolean))];
   return {
@@ -81,8 +91,23 @@ export function normalizeSettings(raw) {
         ? input.showChatPatchButtons
         : DEFAULT_SETTINGS.showChatPatchButtons,
     defaultDiffStyle: style,
+    wrapDiffLines:
+      typeof input.wrapDiffLines === "boolean"
+        ? input.wrapDiffLines
+        : DEFAULT_SETTINGS.wrapDiffLines,
+    hideTestFiles:
+      typeof input.hideTestFiles === "boolean"
+        ? input.hideTestFiles
+        : DEFAULT_SETTINGS.hideTestFiles,
+    diffRailWidth:
+      typeof input.diffRailWidth === "number" && Number.isFinite(input.diffRailWidth)
+        ? clampDiffRailWidth(input.diffRailWidth)
+        : DEFAULT_SETTINGS.diffRailWidth,
+    diffRailCollapsed:
+      typeof input.diffRailCollapsed === "boolean"
+        ? input.diffRailCollapsed
+        : DEFAULT_SETTINGS.diffRailCollapsed,
     extraRoots,
-    approvedRoots,
   };
 }
 
@@ -110,9 +135,6 @@ export function createSettingsStore(storage = typeof localStorage !== "undefined
     if (sameStringArray(normalized.extraRoots, current.extraRoots)) {
       normalized.extraRoots = current.extraRoots;
     }
-    if (sameStringArray(normalized.approvedRoots, current.approvedRoots)) {
-      normalized.approvedRoots = current.approvedRoots;
-    }
     current = normalized;
     if (storage) {
       try {
@@ -133,28 +155,6 @@ export function createSettingsStore(storage = typeof localStorage !== "undefined
     },
     update(patch) {
       return save({ ...current, ...patch });
-    },
-    /** Approves a folder the person opened a link into; false when it can't be added. */
-    autoApprove(root) {
-      const trimmed = typeof root === "string" ? root.trim() : "";
-      if (!trimmed || current.approvedRoots.includes(trimmed)) return false;
-      return this.approveRoot(trimmed).ok === true;
-    },
-    approveRoot(root) {
-      const trimmed = typeof root === "string" ? root.trim() : "";
-      if (!trimmed || trimmed.includes("\0")) {
-        return { ok: false, error: "Invalid folder path." };
-      }
-      if (current.approvedRoots.includes(trimmed)) {
-        return { ok: true, settings: current };
-      }
-      if (current.approvedRoots.length >= MAX_APPROVED_ROOTS) {
-        return {
-          ok: false,
-          error: `Approved folder limit (${MAX_APPROVED_ROOTS}) reached. Revoke unused folders under Settings → Plugins → Willem Viewer before adding another.`,
-        };
-      }
-      return { ok: true, settings: save({ ...current, approvedRoots: [...current.approvedRoots, trimmed] }) };
     },
     reset() {
       return save(DEFAULT_SETTINGS);

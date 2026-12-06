@@ -4,27 +4,32 @@ import { loadBatchFilePatches, loadFilePatch, MAX_PATCH_BYTES } from "./git.js";
 const DEFAULT_MAX_CONCURRENT = 3;
 const MAX_CACHE_ENTRIES = 64;
 const MAX_CACHE_BYTES = 4 * 1024 * 1024;
-const MAX_BATCH_FILES = 6;
-const MAX_BATCH_PATCH_BYTES = 2 * MAX_PATCH_BYTES;
+const MAX_BATCH_FILES = 16;
+const MAX_BATCH_PATCH_BYTES = 4 * MAX_PATCH_BYTES;
 
-/** Only commit-to-commit SHA ranges (branch/range) are immutable and safe to cache across file switches. */
+const FULL_HEX_RE = /^[0-9a-f]{40,64}$/i;
+
+/** Only commit-to-commit SHA ranges (branch/range/commit) are immutable and safe to cache across file switches. */
 export function isImmutableComparison(comparison) {
-  return (
-    comparison?.refArgs?.length === 1 &&
-    /^[0-9a-f]{40,64}\.\.\.?[0-9a-f]{40,64}$/i.test(comparison.refArgs[0])
+  const args = comparison?.refArgs;
+  if (!Array.isArray(args)) return false;
+  if (args.length === 1) return /^[0-9a-f]{40,64}\.\.\.?[0-9a-f]{40,64}$/i.test(args[0]);
+  if (args.length === 2) return FULL_HEX_RE.test(args[0]) && FULL_HEX_RE.test(args[1]);
+  return false;
+}
+
+function isBatchableFile(file) {
+  return Boolean(
+    file &&
+      !file.untracked &&
+      !file.binary &&
+      !file.from &&
+      (file.status === "modified" || file.status === "added" || file.status === "deleted"),
   );
 }
 
 function isBatchableJob(job) {
-  return Boolean(
-    job &&
-      job.batchEligible &&
-      !job.full &&
-      !job.priority &&
-      !job.file?.untracked &&
-      !job.file?.binary &&
-      job.file?.status === "modified",
-  );
+  return Boolean(job && job.batchEligible && !job.full && !job.priority && isBatchableFile(job.file));
 }
 
 function toPatchState(res) {
@@ -38,7 +43,9 @@ function toPatchState(res) {
       error: "",
     };
   }
-  return { kind: "ready", patch: res.patch || "", error: "" };
+  const state = { kind: "ready", patch: res.patch || "", error: "" };
+  if (typeof res.additions === "number") state.additions = res.additions;
+  return state;
 }
 
 /**
@@ -252,7 +259,7 @@ export function createPatchQueue({
       gen: generation,
       full: Boolean(full),
       priority: Boolean(priority),
-      batchEligible: !priority && !full && !file.untracked && file.status === "modified",
+      batchEligible: !priority && !full && isBatchableFile(file),
     };
     if (priority) queue.unshift(job);
     else queue.push(job);

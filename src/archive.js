@@ -3,7 +3,19 @@ import { normalizePosixPath } from "./targets.js";
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: false });
 const MAX_EXTRACT_BYTES = 8 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES = 2000;
+const MAX_XLSX_SHEETS = 20;
+const MAX_XLSX_ROWS = 2000;
 const MAX_XLSX_COLS = 256;
+const MAX_XLSX_CELL_CHARS = 4096;
+const MAX_XLSX_TOTAL_CHARS = 2 * 1024 * 1024;
+const MAX_XLSX_TOTAL_CELLS = 100_000;
+const MAX_DOCX_BLOCKS = 500;
+const MAX_DOCX_TABLE_ROWS = 500;
+const MAX_DOCX_TABLE_COLS = 64;
+const MAX_DOCX_TOTAL_CELLS = 5_000;
+const MAX_DOCX_BLOCK_CHARS = 16_384;
+const MAX_DOCX_CELL_CHARS = 4_096;
+const MAX_DOCX_TOTAL_CHARS = 512 * 1024;
 
 async function decompressBounded(format, compressedBytes, maxBytes = MAX_EXTRACT_BYTES) {
   if (typeof DecompressionStream !== "function") {
@@ -177,7 +189,18 @@ function parseXmlDocument(xmlText) {
 }
 
 /** Extracts headings, paragraphs, and tables from a `.docx` file via ZIP + DOMParser. */
-export async function parseDocxPreview(bytes) {
+export async function parseDocxPreview(
+  bytes,
+  {
+    maxBlocks = MAX_DOCX_BLOCKS,
+    maxTableRows = MAX_DOCX_TABLE_ROWS,
+    maxTableCols = MAX_DOCX_TABLE_COLS,
+    maxTotalCells = MAX_DOCX_TOTAL_CELLS,
+    maxBlockChars = MAX_DOCX_BLOCK_CHARS,
+    maxCellChars = MAX_DOCX_CELL_CHARS,
+    maxTotalChars = MAX_DOCX_TOTAL_CHARS,
+  } = {},
+) {
   const entries = parseZipEntries(bytes);
   const docEntry = entries.find((e) => e.name === "word/document.xml");
   if (!docEntry) throw new Error("Missing word/document.xml inside DOCX archive.");
@@ -185,6 +208,9 @@ export async function parseDocxPreview(bytes) {
   const doc = parseXmlDocument(xmlText);
   const body = doc.getElementsByTagName("w:body")[0] || doc.documentElement;
   const blocks = [];
+  let totalCells = 0;
+  let totalChars = 0;
+  let truncated = false;
 
   const textOfParagraph = (pNode) => {
     const parts = [];
@@ -194,24 +220,73 @@ export async function parseDocxPreview(bytes) {
     return parts.join("").trim();
   };
 
+  const clampText = (value, maxItemChars) => {
+    let text = value;
+    if (text.length > maxItemChars) {
+      text = `${text.slice(0, maxItemChars)}…`;
+      truncated = true;
+    }
+    if (text.length > 0) {
+      const remaining = maxTotalChars - totalChars;
+      if (text.length > remaining) {
+        text = remaining > 0 ? `${text.slice(0, remaining)}…` : "";
+        truncated = true;
+        totalChars = maxTotalChars;
+      } else {
+        totalChars += text.length;
+      }
+    }
+    return text;
+  };
+
   for (const child of Array.from(body.childNodes)) {
     if (child.nodeType !== 1) continue;
     const tag = child.localName || child.nodeName.split(":").pop();
     if (tag === "p") {
-      const text = textOfParagraph(child);
-      if (!text) continue;
+      if (blocks.length >= maxBlocks || totalChars >= maxTotalChars) {
+        if (truncated) break;
+        if (textOfParagraph(child)) {
+          truncated = true;
+          break;
+        }
+        continue;
+      }
+      const rawText = textOfParagraph(child);
+      if (!rawText) continue;
+      const text = clampText(rawText, maxBlockChars);
       const pStyle = child.getElementsByTagName("w:pStyle")[0]?.getAttribute("w:val") || "";
       const hMatch = /^Heading(\d)$/i.exec(pStyle);
       blocks.push({ kind: hMatch ? "heading" : "paragraph", level: hMatch ? Number(hMatch[1]) : 0, text });
     } else if (tag === "tbl") {
+      const tableBlocked = blocks.length >= maxBlocks || totalCells >= maxTotalCells || totalChars >= maxTotalChars;
+      if (tableBlocked) {
+        if (!truncated && child.getElementsByTagName("w:tc").length > 0) {
+          truncated = true;
+        }
+        if ((blocks.length >= maxBlocks || totalChars >= maxTotalChars) && truncated) break;
+        continue;
+      }
       const rows = [];
       for (const tr of Array.from(child.getElementsByTagName("w:tr"))) {
+        if (rows.length >= maxTableRows || totalCells >= maxTotalCells || totalChars >= maxTotalChars) {
+          if (tr.getElementsByTagName("w:tc").length > 0) {
+            truncated = true;
+            break;
+          }
+          continue;
+        }
         const row = [];
         for (const tc of Array.from(tr.getElementsByTagName("w:tc"))) {
-          const cellText = Array.from(tc.getElementsByTagName("w:p"))
+          if (row.length >= maxTableCols || totalCells >= maxTotalCells || totalChars >= maxTotalChars) {
+            truncated = true;
+            break;
+          }
+          const rawCellText = Array.from(tc.getElementsByTagName("w:p"))
             .map(textOfParagraph)
             .filter(Boolean)
             .join(" ");
+          const cellText = clampText(rawCellText, maxCellChars);
+          totalCells++;
           row.push(cellText);
         }
         if (row.length > 0) rows.push(row);
@@ -219,6 +294,7 @@ export async function parseDocxPreview(bytes) {
       if (rows.length > 0) blocks.push({ kind: "table", rows });
     }
   }
+  blocks.truncated = truncated;
   return blocks;
 }
 
@@ -234,7 +310,17 @@ function colLettersToIndex(ref) {
 }
 
 /** Extracts sheet names and cell matrices from an `.xlsx` workbook via ZIP + DOMParser. */
-export async function parseXlsxSheets(bytes) {
+export async function parseXlsxSheets(
+  bytes,
+  {
+    maxSheets = MAX_XLSX_SHEETS,
+    maxRows = MAX_XLSX_ROWS,
+    maxCols = MAX_XLSX_COLS,
+    maxCellChars = MAX_XLSX_CELL_CHARS,
+    maxTotalChars = MAX_XLSX_TOTAL_CHARS,
+    maxTotalCells = MAX_XLSX_TOTAL_CELLS,
+  } = {},
+) {
   const entries = parseZipEntries(bytes);
   const byName = new Map(entries.map((e) => [e.name, e]));
 
@@ -285,17 +371,37 @@ export async function parseXlsxSheets(bytes) {
   }
 
   const sheets = [];
-  for (const def of sheetDefs.slice(0, 20)) {
+  let totalChars = 0;
+  let totalCells = 0;
+  let workbookTruncated = sheetDefs.length > maxSheets;
+
+  for (const def of sheetDefs.slice(0, maxSheets)) {
+    if (totalChars >= maxTotalChars || totalCells >= maxTotalCells) {
+      workbookTruncated = true;
+      break;
+    }
     const sheetDoc = parseXmlDocument(UTF8_DECODER.decode(await def.entry.loadBytes()));
     const rows = [];
-    let maxCols = 0;
-    const rowNodes = Array.from(sheetDoc.getElementsByTagName("row")).slice(0, 2000);
+    let maxColSeen = 0;
+    const allRowNodes = Array.from(sheetDoc.getElementsByTagName("row"));
+    let sheetTruncated = allRowNodes.length > maxRows;
+    const rowNodes = allRowNodes.slice(0, maxRows);
+    let budgetHit = false;
     for (const rowNode of rowNodes) {
       const row = [];
       for (const c of Array.from(rowNode.getElementsByTagName("c"))) {
         const ref = c.getAttribute("r") || "";
         const colIdx = ref ? colLettersToIndex(ref) : row.length;
-        if (colIdx < 0 || colIdx >= MAX_XLSX_COLS) continue;
+        if (colIdx < 0 || colIdx >= maxCols) {
+          if (colIdx >= maxCols) sheetTruncated = true;
+          continue;
+        }
+        if (totalCells >= maxTotalCells || totalChars >= maxTotalChars) {
+          sheetTruncated = true;
+          workbookTruncated = true;
+          budgetHit = true;
+          break;
+        }
         const type = c.getAttribute("t") || "";
         let val = "";
         if (type === "inlineStr") {
@@ -308,17 +414,33 @@ export async function parseXlsxSheets(bytes) {
           else if (type === "b") val = rawV === "1" ? "TRUE" : "FALSE";
           else val = rawV;
         }
+        if (val.length > maxCellChars) {
+          val = `${val.slice(0, maxCellChars)}…`;
+          sheetTruncated = true;
+        }
+        const remaining = maxTotalChars - totalChars;
+        if (val.length > remaining) {
+          val = remaining > 0 ? `${val.slice(0, remaining)}…` : "";
+          sheetTruncated = true;
+          workbookTruncated = true;
+          budgetHit = true;
+        }
+        totalChars += val.length;
+        totalCells++;
         row[colIdx] = val;
-        if (colIdx + 1 > maxCols) maxCols = colIdx + 1;
+        if (colIdx + 1 > maxColSeen) maxColSeen = colIdx + 1;
+        if (budgetHit) break;
       }
       if (row.length > 0) rows.push(row);
+      if (budgetHit) break;
     }
     for (const r of rows) {
-      for (let i = 0; i < maxCols; i++) {
+      for (let i = 0; i < maxColSeen; i++) {
         if (r[i] === undefined) r[i] = "";
       }
     }
-    sheets.push({ name: def.name, rows });
+    sheets.push({ name: def.name, rows, truncated: sheetTruncated || workbookTruncated });
   }
+  sheets.truncated = workbookTruncated || sheets.some((s) => s.truncated);
   return sheets;
 }

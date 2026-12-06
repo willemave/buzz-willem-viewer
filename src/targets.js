@@ -7,14 +7,18 @@ export {
 } from "./patch.js";
 export {
   clearLocalBranches,
+  commitShaTarget,
   findInlinePathRanges,
+  githubCommitShorthandUrl,
   githubRepoUrl,
+  isCommitShaCandidate,
   parseTrailingLineRef,
   rememberLocalBranch,
   resolveBacktickTarget,
 } from "./inline-links.js";
 
 export const DIFF_PREFIX = "viewer://diff";
+export const COMMIT_PREFIX = "viewer://commit";
 export const CHAT_DIFF_PREFIX = "viewer://chat-diff";
 export const ATTACHMENT_PREFIX = "viewer://attachment";
 export const FILE_PREFIX = "viewer://file";
@@ -283,7 +287,7 @@ export function fileExtension(filePath) {
 export function classifyPath(filePath) {
   const clean = stripLineAnchor(filePath).path;
   const name = baseName(clean).toLowerCase();
-  if (!name) return "unknown";
+  if (!name || clean.endsWith("/")) return "unknown";
   if (name.endsWith(".tar.gz")) return "archive";
   if (name === ".env" || name.startsWith(".env.")) return "kv";
   if (name.startsWith("dockerfile.") || name.startsWith("containerfile.")) return "code";
@@ -482,7 +486,7 @@ export function isPathInsideRoot(candidatePath, rootDir) {
 export function fileUrlToPath(fileUrl) {
   try {
     const parsed = new URL(fileUrl);
-    if (parsed.protocol !== "file:") return null;
+    if (parsed.protocol !== "file:" || parsed.hostname) return null;
     const decoded = decodeURIComponent(parsed.pathname);
     const hash = parsed.hash || "";
     return `${decoded}${hash}`;
@@ -491,7 +495,85 @@ export function fileUrlToPath(fileUrl) {
   }
 }
 
-export function buildDiffTarget({ ref, repo, mode, base, head, files, file, line } = {}) {
+const GITHUB_OWNER_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/;
+const GITHUB_REPO_NAME_RE = /^[A-Za-z0-9._-]{1,100}$/;
+const GITHUB_FULL_REPO_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9._-]{1,100}$/;
+const COMMIT_SHA_RE = /^[0-9a-f]{7,40}$/i;
+
+/** Parses `https://github.com/<owner>/<repo>/commit/<sha>` and `/pull/<n>/commits/<sha>` URLs. */
+export function parseGitHubCommitUrl(rawUrl) {
+  const value = String(rawUrl || "").trim();
+  if (!value) return null;
+  try {
+    const parsed = new URL(value);
+    if (
+      parsed.protocol !== "https:" ||
+      parsed.hostname.toLowerCase() !== "github.com" ||
+      parsed.port ||
+      parsed.username ||
+      parsed.password ||
+      /^#commitcomment-/i.test(parsed.hash)
+    ) {
+      return null;
+    }
+    const parts = parsed.pathname.split("/").filter(Boolean);
+    const [owner, rawRepo, surface, fourth, fifth, sixth] = parts;
+    if (!owner || !rawRepo || !GITHUB_OWNER_RE.test(owner) || !GITHUB_REPO_NAME_RE.test(rawRepo)) return null;
+    const repoName = rawRepo.replace(/\.git$/i, "");
+    if (!repoName || repoName === "." || repoName === "..") return null;
+    const repo = `${owner}/${repoName}`;
+
+    if (surface === "commit" && parts.length === 4 && COMMIT_SHA_RE.test(fourth || "")) {
+      const sha = fourth.toLowerCase();
+      return {
+        kind: "commit",
+        owner,
+        repoName,
+        repo,
+        sha,
+        url: `https://github.com/${repo}/commit/${sha}`,
+        raw: value,
+      };
+    }
+    if (
+      surface === "pull" &&
+      parts.length === 6 &&
+      /^[1-9]\d*$/.test(fourth || "") &&
+      Number(fourth) <= 0x7fffffff &&
+      fifth === "commits" &&
+      COMMIT_SHA_RE.test(sixth || "")
+    ) {
+      const prNumber = Number(fourth);
+      const sha = sixth.toLowerCase();
+      return {
+        kind: "commit",
+        owner,
+        repoName,
+        repo,
+        sha,
+        prNumber,
+        url: `https://github.com/${repo}/pull/${prNumber}/commits/${sha}`,
+        raw: value,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function buildCommitTarget({ sha, repo, ref, file } = {}) {
+  const params = new URLSearchParams();
+  const cleanSha = String(sha || "").trim().toLowerCase();
+  if (cleanSha) params.set("sha", cleanSha);
+  if (repo) params.set("repo", String(repo).trim());
+  if (ref) params.set("ref", String(ref).trim());
+  if (file) params.set("file", String(file).trim());
+  const qs = params.toString();
+  return qs ? `${COMMIT_PREFIX}?${qs}` : COMMIT_PREFIX;
+}
+
+export function buildDiffTarget({ ref, repo, mode, base, head, files, file, line, side } = {}) {
   const params = new URLSearchParams();
   if (ref) params.set("ref", ref);
   else if (repo) params.set("repo", repo);
@@ -500,7 +582,10 @@ export function buildDiffTarget({ ref, repo, mode, base, head, files, file, line
   if (head) params.set("head", head);
   if (Array.isArray(files) && files.length > 0) params.set("files", files.join(","));
   if (file) params.set("file", file);
-  if (line && Number.isFinite(Number(line)) && Number(line) > 0) params.set("line", String(line));
+  if (line && Number.isFinite(Number(line)) && Number(line) > 0) {
+    params.set("line", String(line));
+    if (side === "deletions") params.set("side", "deletions");
+  }
   const qs = params.toString();
   return qs ? `${DIFF_PREFIX}?${qs}` : DIFF_PREFIX;
 }
@@ -513,10 +598,13 @@ export function buildAttachmentTarget(id) {
   return `${ATTACHMENT_PREFIX}/${encodeURIComponent(String(id || ""))}`;
 }
 
-export function buildFileTarget({ path, ref, line, endLine } = {}) {
+const OPAQUE_REF_RE = /^wt_[0-9a-f]{12}$/;
+
+export function buildFileTarget({ path, ref, hintRef, line, endLine } = {}) {
   const params = new URLSearchParams();
   if (path) params.set("path", path);
   if (ref) params.set("ref", ref);
+  if (hintRef && OPAQUE_REF_RE.test(String(hintRef))) params.set("hintRef", String(hintRef));
   if (line && Number.isFinite(Number(line)) && Number(line) > 0) params.set("line", String(line));
   if (endLine && Number.isFinite(Number(endLine)) && Number(endLine) > 0) {
     params.set("endLine", String(endLine));
@@ -531,7 +619,7 @@ export function buildBrowserTarget(url) {
 }
 
 /** Parses any supported panel target URL into a structured discriminated union. */
-export function parseViewerTarget(rawUrl, { allowWeb = true, allowLocal = true } = {}) {
+export function parseViewerTarget(rawUrl, { allowWeb = true, allowLocal = true, literalPath = false } = {}) {
   const value = String(rawUrl || "").trim();
   if (!value) return null;
 
@@ -545,6 +633,8 @@ export function parseViewerTarget(rawUrl, { allowWeb = true, allowLocal = true }
         .map((s) => s.trim())
         .filter(Boolean);
       const lineParam = Number(q.get("line"));
+      const rawSide = q.get("side");
+      const side = rawSide === "deletions" || rawSide === "additions" ? rawSide : undefined;
       return {
         kind: "diff",
         ref: q.get("ref") || undefined,
@@ -555,6 +645,35 @@ export function parseViewerTarget(rawUrl, { allowWeb = true, allowLocal = true }
         files,
         file: q.get("file") || undefined,
         line: Number.isFinite(lineParam) && lineParam > 0 ? lineParam : undefined,
+        side,
+        raw: value,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  if (value.startsWith(`${COMMIT_PREFIX}?`)) {
+    try {
+      const parsed = new URL(value);
+      const q = parsed.searchParams;
+      const sha = (q.get("sha") || "").trim().toLowerCase();
+      if (!COMMIT_SHA_RE.test(sha)) return null;
+      const rawRepo = (q.get("repo") || "").trim().replace(/\.git$/i, "");
+      const repo =
+        rawRepo && GITHUB_FULL_REPO_RE.test(rawRepo) && !rawRepo.endsWith("/.") && !rawRepo.endsWith("/..")
+          ? rawRepo
+          : undefined;
+      const [owner, repoName] = repo ? repo.split("/") : [undefined, undefined];
+      return {
+        kind: "commit",
+        sha,
+        owner,
+        repoName,
+        repo,
+        ref: q.get("ref") || undefined,
+        file: q.get("file") || undefined,
+        url: repo ? `https://github.com/${repo}/commit/${sha}` : "",
         raw: value,
       };
     } catch {
@@ -590,10 +709,13 @@ export function parseViewerTarget(rawUrl, { allowWeb = true, allowLocal = true }
       const lineParam = Number(q.get("line"));
       const endLineParam = Number(q.get("endLine"));
       const fileKind = classifyPath(anchor.path);
+      const rawHintRef = q.get("hintRef") || "";
+      const hintRef = OPAQUE_REF_RE.test(rawHintRef) ? rawHintRef : undefined;
       return {
         kind: fileKind === "diff" ? "diff-file" : "file",
         path: anchor.path,
         ref: q.get("ref") || undefined,
+        hintRef,
         root: q.get("root") || undefined,
         fileKind,
         line: Number.isFinite(lineParam) && lineParam > 0 ? lineParam : anchor.line,
@@ -615,10 +737,17 @@ export function parseViewerTarget(rawUrl, { allowWeb = true, allowLocal = true }
     }
   }
 
-  if (allowLocal && isLocalFileTarget(value)) {
-    const unwrapped = /^file:\/\//i.test(value) ? fileUrlToPath(value) : value;
+  // Markdown destinations encode spaces and Unicode. Query-backed viewer and file URLs
+  // have their own decoders. Inline code can contain an actual percent-encoded filename.
+  const fileUrl = /^file:\/\//i.test(value);
+  const encoded = !literalPath && !fileUrl && value.includes("%");
+  if (allowLocal && isLocalFileTarget(encoded ? value.replace(/%[\da-f]{2}/gi, "x") : value)) {
+    const unwrapped = fileUrl ? fileUrlToPath(value) : value;
     if (!unwrapped) return null;
     const anchor = stripLineAnchor(unwrapped);
+    if (encoded) {
+      try { anchor.path = decodeURI(anchor.path); } catch { /* Literal percent in a local filename. */ }
+    }
     const fileKind = classifyPath(anchor.path);
     return {
       kind: fileKind === "diff" ? "diff-file" : "file",
@@ -630,8 +759,10 @@ export function parseViewerTarget(rawUrl, { allowWeb = true, allowLocal = true }
     };
   }
 
-  if (allowWeb && isBrowsableWebUrl(value)) {
-    return { kind: "browser", url: value, raw: value };
+  if (allowWeb) {
+    const commit = parseGitHubCommitUrl(value);
+    if (commit) return commit;
+    if (isBrowsableWebUrl(value)) return { kind: "browser", url: value, raw: value };
   }
 
   return null;

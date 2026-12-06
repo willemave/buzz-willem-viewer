@@ -50,6 +50,12 @@ export function createIcons(React) {
       ]),
     chevronDown: () => svg([h("path", { key: "a", d: "M4.5 6.2 8 9.8l3.5-3.6" })]),
     chevronRight: () => svg([h("path", { key: "a", d: "M6.2 4.5 9.8 8l-3.6 3.5" })]),
+    commit: () =>
+      svg([
+        h("circle", { key: "a", cx: 8, cy: 8, r: 2.5 }),
+        h("path", { key: "b", d: "M1.5 8h4" }),
+        h("path", { key: "c", d: "M10.5 8h4" }),
+      ]),
     diff: () =>
       svg(
         [

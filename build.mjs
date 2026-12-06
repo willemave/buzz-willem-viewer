@@ -1,5 +1,5 @@
 import * as esbuild from "esbuild";
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { deflateRawSync } from "node:zlib";
@@ -221,20 +221,21 @@ const trimShikiPlugin = {
       resolveDir: process.cwd(),
     }));
 
-    // Deduplicate hast-util-to-html across @pierre/diffs (9.0.5) and @shikijs/core (9.0.7).
+    // Deduplicate hast-util-to-html deterministically across @pierre/diffs (9.0.5) and @shikijs/core (9.0.7).
     let canonicalHastToHtml = null;
     build.onResolve({ filter: /^hast-util-to-html$/ }, async (args) => {
       if (args.pluginData?.deduped) return undefined;
       if (!canonicalHastToHtml) {
-        const resolved = await build.resolve(args.path, {
-          resolveDir: args.resolveDir,
-          kind: args.kind,
-          pluginData: { deduped: true },
-        });
-        if (resolved.path) canonicalHastToHtml = resolved.path;
-        return resolved;
+        canonicalHastToHtml = build
+          .resolve(args.path, {
+            resolveDir: realpathSync(resolve(process.cwd(), "node_modules/@pierre/diffs")),
+            kind: "import-statement",
+            pluginData: { deduped: true },
+          })
+          .then((resolved) => resolved.path || "");
       }
-      return { path: canonicalHastToHtml };
+      const resolvedPath = await canonicalHastToHtml;
+      return resolvedPath ? { path: resolvedPath } : undefined;
     });
 
     // Never ship Oniguruma WASM, @pierre/highlights, unused streaming/editor highlighters, or Shiki theme lists.

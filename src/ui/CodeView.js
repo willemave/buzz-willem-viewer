@@ -1,3 +1,4 @@
+import { isScrollerVisible, scrollStore, usePersistentScroll } from "../scroll-store.js";
 import { useDeferredFilter } from "./hooks.js";
 
 const COLOR_STYLE_CACHE = new Map();
@@ -15,6 +16,7 @@ function styleForColor(color) {
 export const CODE_ROW_HEIGHT_PX = 20;
 export const CODE_OVERSCAN_ROWS = 30;
 export const DEFAULT_VIEWPORT_HEIGHT_PX = 600;
+export const MAX_DISPLAY_LINE_CHARS = 8192;
 
 /**
  * Pure virtual-window calculation for fixed-height code lines.
@@ -77,6 +79,7 @@ export function createCodeView(React, sharedIcons) {
     anchorEndLine,
     onSelectLines,
     commented,
+    scrollKey = "",
     findOpen = false,
     onFindOpenChange,
   }) {
@@ -107,17 +110,20 @@ export function createCodeView(React, sharedIcons) {
       [],
     );
     const [viewportHeight, setViewportHeight] = React.useState(DEFAULT_VIEWPORT_HEIGHT_PX);
-    const [scrollState, setScrollState] = React.useState(() => ({
-      scrollTop:
-        anchorLine && anchorLine > 0
-          ? Math.max(
-              0,
-              (Math.min(anchorLine, Math.max(lines.length, 1)) - 1) * CODE_ROW_HEIGHT_PX -
-                Math.floor(DEFAULT_VIEWPORT_HEIGHT_PX / 2),
-            )
-          : 0,
-      hasScrolled: false,
-    }));
+    const [scrollState, setScrollState] = React.useState(() => {
+      if (anchorLine && anchorLine > 0) {
+        return {
+          scrollTop: Math.max(
+            0,
+            (Math.min(anchorLine, Math.max(lines.length, 1)) - 1) * CODE_ROW_HEIGHT_PX -
+              Math.floor(DEFAULT_VIEWPORT_HEIGHT_PX / 2),
+          ),
+          hasScrolled: false,
+        };
+      }
+      const saved = scrollKey ? scrollStore.get(scrollKey) : null;
+      return saved && saved.top > 0 ? { scrollTop: saved.top, hasScrolled: true } : { scrollTop: 0, hasScrolled: false };
+    });
 
     const applyAnchorScroll = React.useCallback((el, line, total) => {
       if (!el || !line || line <= 0 || total <= 0) return false;
@@ -159,6 +165,15 @@ export function createCodeView(React, sharedIcons) {
       const el = scrollRef.current;
       if (!anchorLine || anchorLine <= 0 || lines.length === 0) {
         pendingAnchorRef.current = null;
+        const saved = scrollKey && lines.length > 0 ? scrollStore.get(scrollKey) : null;
+        if (saved && (saved.top > 0 || saved.left > 0)) {
+          setScrollState({ scrollTop: saved.top, hasScrolled: true });
+          if (el) {
+            el.scrollTop = saved.top;
+            el.scrollLeft = saved.left;
+          }
+          return;
+        }
         setScrollState({ scrollTop: 0, hasScrolled: false });
         if (el) el.scrollTop = 0;
         return;
@@ -174,7 +189,17 @@ export function createCodeView(React, sharedIcons) {
         return;
       }
       applyAnchorScroll(el, anchorLine, lines.length);
-    }, [anchorLine, lines, applyAnchorScroll]);
+    }, [anchorLine, lines, applyAnchorScroll, scrollKey]);
+
+    usePersistentScroll(React, {
+      containerRef: scrollRef,
+      scrollKey,
+      enabled: Boolean(scrollKey && lines.length > 0),
+      restoreOnMount: !(anchorLine && anchorLine > 0),
+      onRestored: (el) => {
+        setScrollState({ scrollTop: el.scrollTop || 0, hasScrolled: true });
+      },
+    });
 
     const matchLines = React.useMemo(
       () => (findOpen && deferredFindQuery ? findMatchingLines(lines, deferredFindQuery) : []),
@@ -257,7 +282,9 @@ export function createCodeView(React, sharedIcons) {
             { className: "bwv-line-code" },
             lineTokens
               ? lineTokens.map((tok, ti) => h("span", { key: ti, style: styleForColor(tok.color) }, tok.content))
-              : lineText || " ",
+              : lineText.length > MAX_DISPLAY_LINE_CHARS
+                ? `${lineText.slice(0, MAX_DISPLAY_LINE_CHARS)}… (${(lineText.length - MAX_DISPLAY_LINE_CHARS).toLocaleString()} more chars)`
+                : lineText || " ",
           ),
         ),
       );
@@ -365,11 +392,13 @@ export function createCodeView(React, sharedIcons) {
           ref: scrollRef,
           className: "bwv-scroll bwv-scroll-flush",
           onScroll: (e) => {
-            pendingAnchorRef.current = null;
             const target = e.currentTarget;
+            if (!isScrollerVisible(target)) return;
+            pendingAnchorRef.current = null;
             if (scrollRafRef.current) return;
             scrollRafRef.current = requestAnimationFrame(() => {
               scrollRafRef.current = 0;
+              if (!isScrollerVisible(target)) return;
               const nextTop = target.scrollTop;
               setScrollState((prev) =>
                 Math.abs(prev.scrollTop - nextTop) >= CODE_ROW_HEIGHT_PX

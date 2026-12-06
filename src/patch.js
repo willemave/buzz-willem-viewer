@@ -41,11 +41,16 @@ export function summarizePatchFiles(patchText) {
   const sections = splitPatchByFile(patchText);
   for (const section of sections) {
     if (!section.path) continue;
+    const from = section.oldPath && section.oldPath !== section.path ? section.oldPath : undefined;
     const existing = byPath.get(section.path);
     if (existing) {
       existing.additions += section.additions;
       existing.deletions += section.deletions;
       existing.binary = existing.binary || section.binary;
+      if (from && !existing.from) existing.from = from;
+      if ((section.status === "renamed" || section.status === "copied") && existing.status === "modified") {
+        existing.status = section.status;
+      }
       existing.patch = `${existing.patch}\n${section.patch}`;
       continue;
     }
@@ -57,6 +62,7 @@ export function summarizePatchFiles(patchText) {
       binary: section.binary,
       patch: section.patch,
     };
+    if (from) entry.from = from;
     byPath.set(section.path, entry);
     files.push(entry);
   }
@@ -116,9 +122,15 @@ export function splitPatchByFile(patchText) {
         status = "added";
       } else if (line.startsWith("deleted file mode ")) {
         status = "deleted";
+      } else if (line.startsWith("rename from ")) {
+        status = "renamed";
+        oldPath = line.slice("rename from ".length).trim();
       } else if (line.startsWith("rename to ")) {
         status = "renamed";
         newPath = line.slice("rename to ".length).trim();
+      } else if (line.startsWith("copy from ")) {
+        status = "copied";
+        oldPath = line.slice("copy from ".length).trim();
       } else if (line.startsWith("copy to ")) {
         status = "copied";
         newPath = line.slice("copy to ".length).trim();

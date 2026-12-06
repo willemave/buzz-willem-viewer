@@ -1,12 +1,16 @@
 {
   "name": "buzz-willem-viewer",
+  "packageManager": "pnpm@11.8.0",
+  "engines": {
+    "node": "24.x"
+  },
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "description": "Side-panel worktree diff viewer (Pierre), Wry browser, universal file viewer, link decoration, and comment-to-chat for Buzz.",
   "scripts": {
     "build": "node build.mjs",
-    "check": "node --check plugin.js",
+    "check": "node build.mjs && node --check plugin.js && node --test test/*.test.mjs",
     "test": "node --test test/*.test.mjs"
   },
   "devDependencies": {

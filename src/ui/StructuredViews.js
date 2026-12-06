@@ -4,55 +4,113 @@ import { createIcons } from "./icons.js";
 export { useDeferredFilter };
 
 const MAX_CSV_PARSE_ROWS = 2000;
+const MAX_CSV_PARSE_COLS = 200;
+const MAX_CSV_PARSE_CELLS = 50_000;
 const CSV_PAGE_SIZE = 300;
 const MAX_JSONL_RECORDS = 10_000;
 const MAX_JSON_CHILDREN = 200;
 const WIDE_JSON_EXPAND_LIMIT = 20;
 const MAX_AUTO_EXPAND_DEPTH = 4;
 const MAX_AUTO_EXPAND_CHILDREN = 100;
+const MAX_AUTO_EXPAND_ROWS = 1500;
 
-/** Parses CSV/TSV text with RFC-4180 quote handling (mid-cell quotes stay literal) and truncation reporting. */
-export function parseCsvDetailed(text, delimiter = ",", maxRows = MAX_CSV_PARSE_ROWS) {
+/** Parses CSV/TSV text with RFC-4180 quote handling (mid-cell quotes stay literal) and row/column/cell budgets. */
+export function parseCsvDetailed(text, delimiter = ",", limits = {}) {
+  const maxRows = typeof limits === "number" ? limits : (limits.maxRows ?? MAX_CSV_PARSE_ROWS);
+  const maxCols = typeof limits === "number" ? MAX_CSV_PARSE_COLS : (limits.maxCols ?? MAX_CSV_PARSE_COLS);
+  const maxCells = typeof limits === "number" ? MAX_CSV_PARSE_CELLS : (limits.maxCells ?? MAX_CSV_PARSE_CELLS);
+
   const rows = [];
   let row = [];
   let cell = "";
   let inQuotes = false;
-  let truncated = false;
+  let atFieldStart = true;
+  let skippingRowCols = false;
+  let totalCells = 0;
+  let truncatedRows = false;
+  let truncatedCols = false;
+  let truncatedCells = false;
+
+  const pushCell = (val) => {
+    if (totalCells >= maxCells) {
+      truncatedCells = true;
+      return false;
+    }
+    row.push(val);
+    totalCells++;
+    return true;
+  };
 
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (inQuotes) {
       if (ch === '"' && text[i + 1] === '"') {
-        cell += '"';
+        if (!skippingRowCols) cell += '"';
         i++;
       } else if (ch === '"') {
         inQuotes = false;
-      } else {
+      } else if (!skippingRowCols) {
         cell += ch;
       }
-    } else if (ch === '"' && cell.length === 0) {
+    } else if (ch === '"' && atFieldStart) {
       inQuotes = true;
+      atFieldStart = false;
     } else if (ch === delimiter) {
-      row.push(cell);
-      cell = "";
+      if (!skippingRowCols) {
+        if (!pushCell(cell)) {
+          if (row.length > 0) rows.push(row);
+          row = [];
+          break;
+        }
+        cell = "";
+        if (row.length >= maxCols) {
+          truncatedCols = true;
+          skippingRowCols = true;
+        } else if (totalCells >= maxCells) {
+          truncatedCells = true;
+          rows.push(row);
+          row = [];
+          break;
+        }
+      }
+      atFieldStart = true;
     } else if (ch === "\n") {
-      row.push(cell);
+      if (!skippingRowCols) {
+        if (!pushCell(cell)) {
+          if (row.length > 0) rows.push(row);
+          row = [];
+          break;
+        }
+      }
       rows.push(row);
       row = [];
       cell = "";
-      if (rows.length >= maxRows) {
-        if (i + 1 < text.length) truncated = true;
-        break;
+      skippingRowCols = false;
+      atFieldStart = true;
+      if (i + 1 < text.length) {
+        if (rows.length >= maxRows) {
+          truncatedRows = true;
+          break;
+        }
+        if (totalCells >= maxCells) {
+          truncatedCells = true;
+          break;
+        }
       }
     } else if (ch !== "\r") {
-      cell += ch;
+      if (!skippingRowCols) cell += ch;
+      atFieldStart = false;
     }
   }
-  if (!truncated && (cell.length > 0 || row.length > 0)) {
-    row.push(cell);
-    rows.push(row);
+  if (!truncatedRows && !truncatedCells) {
+    if (skippingRowCols) {
+      if (row.length > 0) rows.push(row);
+    } else if (cell.length > 0 || row.length > 0 || !atFieldStart) {
+      if (pushCell(cell) || row.length > 0) rows.push(row);
+    }
   }
-  return { rows, truncated };
+  const truncated = truncatedRows || truncatedCols || truncatedCells;
+  return { rows, truncated, truncatedRows, truncatedCols, truncatedCells, totalCells };
 }
 
 export function parseCsv(text, delimiter = ",") {
@@ -262,6 +320,24 @@ export function shouldDefaultExpandJsonNode(depth, totalCount, parentCount = 0) 
   return false;
 }
 
+const jsonValueIds = new WeakMap();
+let nextJsonValueId = 1;
+
+function getJsonValueId(value) {
+  if (value === null || typeof value !== "object") return `p:${typeof value}:${String(value)}`;
+  let id = jsonValueIds.get(value);
+  if (!id) {
+    id = nextJsonValueId++;
+    jsonValueIds.set(value, id);
+  }
+  return `o:${id}`;
+}
+
+function countRenderedChildren(totalCount, pageSize) {
+  const shown = Math.min(totalCount, pageSize);
+  return shown + (totalCount > pageSize ? 1 : 0);
+}
+
 function shouldExpandForMode(mode, depth, totalCount, parentCount) {
   if (mode === "none") return depth === 0;
   if (mode === "all") {
@@ -270,13 +346,80 @@ function shouldExpandForMode(mode, depth, totalCount, parentCount) {
   return shouldDefaultExpandJsonNode(depth, totalCount, parentCount);
 }
 
+/**
+ * Precomputes which JSON container nodes start expanded under a shared visible-row budget.
+ * Reserves space for each branch's immediately mounted children (plus any "Show more" row)
+ * before opening it so aggregate DOM size stays bounded under Expand and search filtering.
+ */
+export function buildJsonExpandPlan(value, mode = "default", limits = {}) {
+  const maxRows = typeof limits === "number" ? limits : (limits.maxRows ?? MAX_AUTO_EXPAND_ROWS);
+  const pageSize = typeof limits === "number" ? MAX_JSON_CHILDREN : (limits.pageSize ?? MAX_JSON_CHILDREN);
+  const expanded = new WeakSet();
+
+  if (value === null || typeof value !== "object") {
+    return { expanded, visibleRows: 1, budgetExhausted: false, maxRows };
+  }
+
+  const enqueueChildren = (queue, node, keys, depth, totalCount) => {
+    const limit = Math.min(totalCount, pageSize);
+    if (keys === null) {
+      for (let i = 0; i < limit; i++) {
+        const child = node[i];
+        if (child !== null && typeof child === "object") {
+          queue.push({ node: child, depth, parentCount: totalCount });
+        }
+      }
+      return;
+    }
+    for (let i = 0; i < limit; i++) {
+      const child = node[keys[i]];
+      if (child !== null && typeof child === "object") {
+        queue.push({ node: child, depth, parentCount: totalCount });
+      }
+    }
+  };
+
+  const rootKeys = Array.isArray(value) ? null : Object.keys(value);
+  const rootCount = rootKeys === null ? value.length : rootKeys.length;
+  expanded.add(value);
+  let visibleRows = 1 + countRenderedChildren(rootCount, pageSize);
+
+  if (mode === "none") {
+    return { expanded, visibleRows, budgetExhausted: false, maxRows };
+  }
+
+  const queue = [];
+  enqueueChildren(queue, value, rootKeys, 1, rootCount);
+
+  let budgetExhausted = false;
+  for (let head = 0; head < queue.length; head++) {
+    const { node, depth, parentCount } = queue[head];
+    if (expanded.has(node)) continue;
+    const keys = Array.isArray(node) ? null : Object.keys(node);
+    const totalCount = keys === null ? node.length : keys.length;
+    if (!shouldExpandForMode(mode, depth, totalCount, parentCount)) continue;
+
+    const additionalRows = countRenderedChildren(totalCount, pageSize);
+    if (visibleRows + additionalRows > maxRows) {
+      budgetExhausted = true;
+      continue;
+    }
+
+    expanded.add(node);
+    visibleRows += additionalRows;
+    enqueueChildren(queue, node, keys, depth + 1, totalCount);
+  }
+
+  return { expanded, visibleRows, budgetExhausted, maxRows };
+}
+
 /** Lazy JSON tree: primitive leaves render without hooks; branch nodes allocate lazily on expand. */
 function createJsonTree(React) {
   const h = React.createElement;
 
   const JsonBranch = React.memo ? React.memo(JsonBranchInner) : JsonBranchInner;
 
-  function renderValue(name, value, depth, expandState, key, parentCount = 0) {
+  function renderValue(name, value, expandPlan, key, pageSize) {
     if (value === null || typeof value !== "object") {
       const cls =
         typeof value === "string"
@@ -288,21 +431,15 @@ function createJsonTree(React) {
         name !== undefined ? h("span", { className: "bwv-json-key" }, `${JSON.stringify(name)}: `) : null;
       return h("div", { key }, prefix, h("span", { className: cls }, JSON.stringify(value)));
     }
-    return h(JsonBranch, { key, name, value, depth, expandState, parentCount });
+    return h(JsonBranch, { key, name, value, expandPlan, pageSize });
   }
 
-  function JsonBranchInner({ name, value, depth, expandState, parentCount = 0 }) {
+  function JsonBranchInner({ name, value, expandPlan, pageSize = MAX_JSON_CHILDREN }) {
     const isArr = Array.isArray(value);
     const objectKeys = isArr ? null : Object.keys(value);
     const totalCount = isArr ? value.length : objectKeys.length;
-    const computedOpen = shouldExpandForMode(expandState?.mode || "default", depth, totalCount, parentCount);
-    const [open, setOpen] = React.useState(computedOpen);
-    const [visibleLimit, setVisibleLimit] = React.useState(MAX_JSON_CHILDREN);
-
-    React.useEffect(() => {
-      if (!expandState) return;
-      setOpen(shouldExpandForMode(expandState.mode, depth, totalCount, parentCount));
-    }, [expandState?.mode, expandState?.rev, depth, totalCount, parentCount]);
+    const [open, setOpen] = React.useState(() => Boolean(expandPlan?.expanded?.has(value)));
+    const [visibleLimit, setVisibleLimit] = React.useState(pageSize);
 
     const prefix =
       name !== undefined ? h("span", { className: "bwv-json-key" }, `${JSON.stringify(name)}: `) : null;
@@ -315,13 +452,13 @@ function createJsonTree(React) {
       if (isArr) {
         const limit = Math.min(value.length, visibleLimit);
         for (let i = 0; i < limit; i++) {
-          items.push(renderValue(undefined, value[i], depth + 1, expandState, `i:${i}`, totalCount));
+          items.push(renderValue(undefined, value[i], expandPlan, `i:${i}`, pageSize));
         }
       } else {
         const limit = Math.min(objectKeys.length, visibleLimit);
         for (let i = 0; i < limit; i++) {
           const k = objectKeys[i];
-          items.push(renderValue(k, value[k], depth + 1, expandState, `k:${k}`, totalCount));
+          items.push(renderValue(k, value[k], expandPlan, `k:${k}`, pageSize));
         }
       }
       if (totalCount > visibleLimit) {
@@ -333,10 +470,10 @@ function createJsonTree(React) {
               key: "more",
               type: "button",
               className: "bwv-btn",
-              style: { height: "22px", marginTop: "4px", fontSize: "11px" },
-              onClick: () => setVisibleLimit((n) => n + MAX_JSON_CHILDREN),
+              style: { marginTop: "var(--space-1)" },
+              onClick: () => setVisibleLimit((n) => n + pageSize),
             },
-            `Show ${Math.min(remaining, MAX_JSON_CHILDREN)} more (${remaining} remaining)`,
+            `Show ${Math.min(remaining, pageSize)} more (${remaining} remaining)`,
           ),
         );
       }
@@ -362,8 +499,8 @@ function createJsonTree(React) {
     );
   }
 
-  return function JsonRoot({ value, expandState }) {
-    return renderValue(undefined, value, 0, expandState, "root");
+  return function JsonRoot({ value, expandPlan, pageSize = MAX_JSON_CHILDREN }) {
+    return renderValue(undefined, value, expandPlan, "root", pageSize);
   };
 }
 
@@ -373,17 +510,40 @@ export function createJsonViewer(React, sharedIcons) {
   const icons = sharedIcons || createIcons(React);
   const JsonRoot = createJsonTree(React);
 
-  return function JsonViewer({ data, format = "json", truncated = false, host }) {
+  return function JsonViewer({
+    data,
+    format = "json",
+    truncated = false,
+    host,
+    maxAutoExpandRows = MAX_AUTO_EXPAND_ROWS,
+    pageSize = MAX_JSON_CHILDREN,
+  }) {
     const [query, setQuery] = React.useState("");
     const deferredQuery = useDeferredFilter(React, query);
-    const [manualExpand, setManualExpand] = React.useState({ mode: "default", rev: 0 });
+    const [manualExpand, setManualExpand] = React.useState(null);
     const [copied, copyText] = useCopyFeedback(React, 1600);
 
     React.useEffect(() => {
-      setManualExpand((prev) => ({ mode: deferredQuery ? "all" : "default", rev: prev.rev + 1 }));
-    }, [deferredQuery]);
+      setManualExpand((prev) =>
+        prev && (prev.data !== data || prev.query !== deferredQuery) ? null : prev,
+      );
+    }, [data, deferredQuery]);
+
+    const activeManual =
+      manualExpand && manualExpand.data === data && manualExpand.query === deferredQuery
+        ? manualExpand
+        : null;
+    const effectiveMode = activeManual ? activeManual.mode : deferredQuery ? "all" : "default";
+    const viewKey = `${getJsonValueId(data)}\0${deferredQuery}\0${effectiveMode}\0${activeManual ? activeManual.rev : 0}`;
 
     const filtered = React.useMemo(() => filterJsonValue(data, deferredQuery), [data, deferredQuery]);
+    const expandPlan = React.useMemo(
+      () =>
+        filtered.matched
+          ? buildJsonExpandPlan(filtered.value, effectiveMode, { maxRows: maxAutoExpandRows, pageSize })
+          : null,
+      [filtered, effectiveMode, maxAutoExpandRows, pageSize],
+    );
     const summaryLabel = React.useMemo(() => summarizeJsonRoot(data, format), [data, format]);
 
     const handleCopyJson = async () => {
@@ -399,7 +559,7 @@ export function createJsonViewer(React, sharedIcons) {
       { className: "bwv-col" },
       h(
         "div",
-        { className: "bwv-subbar" },
+        { className: "bwv-subbar bwv-subbar-wrap" },
         h(
           "div",
           { className: "bwv-search-wrap" },
@@ -422,7 +582,13 @@ export function createJsonViewer(React, sharedIcons) {
             {
               type: "button",
               className: "bwv-btn bwv-btn-ghost",
-              onClick: () => setManualExpand((prev) => ({ mode: "all", rev: prev.rev + 1 })),
+              onClick: () =>
+                setManualExpand((prev) => ({
+                  data,
+                  query: deferredQuery,
+                  mode: "all",
+                  rev: (prev?.rev || 0) + 1,
+                })),
             },
             "Expand",
           ),
@@ -431,7 +597,13 @@ export function createJsonViewer(React, sharedIcons) {
             {
               type: "button",
               className: "bwv-btn bwv-btn-ghost",
-              onClick: () => setManualExpand((prev) => ({ mode: "none", rev: prev.rev + 1 })),
+              onClick: () =>
+                setManualExpand((prev) => ({
+                  data,
+                  query: deferredQuery,
+                  mode: "none",
+                  rev: (prev?.rev || 0) + 1,
+                })),
             },
             "Collapse",
           ),
@@ -455,11 +627,18 @@ export function createJsonViewer(React, sharedIcons) {
             `Showing first ${MAX_JSONL_RECORDS.toLocaleString()} JSONL records.`,
           )
         : null,
+      expandPlan?.budgetExhausted
+        ? h(
+            "div",
+            { className: "bwv-muted", style: { padding: "6px 10px 0" } },
+            `Expanded up to ${expandPlan.maxRows.toLocaleString()} rows; remaining branches stay collapsed until opened.`,
+          )
+        : null,
       filtered.matched
         ? h(
             "div",
             { className: "bwv-scroll bwv-json-tree" },
-            h(JsonRoot, { value: filtered.value, expandState: manualExpand }),
+            h(JsonRoot, { key: viewKey, value: filtered.value, expandPlan, pageSize }),
           )
         : h("div", { className: "bwv-empty" }, `No JSON keys or values match “${deferredQuery}”.`),
     );
@@ -490,7 +669,16 @@ export function createCsvView(React, sharedIcons) {
     const [pageLimit, setPageLimit] = React.useState(CSV_PAGE_SIZE);
 
     const parsed = React.useMemo(() => {
-      if (Array.isArray(providedRows)) return { rows: providedRows, truncated: false };
+      if (Array.isArray(providedRows)) {
+        return {
+          rows: providedRows,
+          truncated: false,
+          truncatedRows: false,
+          truncatedCols: false,
+          truncatedCells: false,
+          totalCells: 0,
+        };
+      }
       return parseCsvDetailed(text || "", delimiter);
     }, [providedRows, text, delimiter]);
 
@@ -501,6 +689,18 @@ export function createCsvView(React, sharedIcons) {
 
     const header = parsed.rows[0] || [];
     const dataRows = React.useMemo(() => parsed.rows.slice(1), [parsed.rows]);
+    const colCount = React.useMemo(
+      () => parsed.rows.reduce((max, r) => Math.max(max, r.length), 0),
+      [parsed.rows],
+    );
+    const truncationNotice = React.useMemo(() => {
+      if (!parsed.truncated) return "";
+      const limits = [];
+      if (parsed.truncatedRows) limits.push(`first ${MAX_CSV_PARSE_ROWS.toLocaleString()} rows`);
+      if (parsed.truncatedCols) limits.push(`first ${MAX_CSV_PARSE_COLS.toLocaleString()} columns per row`);
+      if (parsed.truncatedCells) limits.push(`first ${MAX_CSV_PARSE_CELLS.toLocaleString()} cells`);
+      return limits.length > 0 ? `Preview truncated to ${limits.join(", ")}.` : "Preview truncated.";
+    }, [parsed.truncated, parsed.truncatedRows, parsed.truncatedCols, parsed.truncatedCells]);
 
     const filteredRows = React.useMemo(() => {
       const q = deferredFilter.toLowerCase();
@@ -546,14 +746,14 @@ export function createCsvView(React, sharedIcons) {
         h(
           "span",
           { className: "bwv-meta" },
-          `${filteredRows.length.toLocaleString()}${parsed.truncated ? "+" : ""} rows · ${header.length} cols`,
+          `${filteredRows.length.toLocaleString()}${parsed.truncatedRows || parsed.truncatedCells ? "+" : ""} rows · ${colCount}${parsed.truncatedCols ? "+" : ""} cols`,
         ),
       ),
-      parsed.truncated
+      truncationNotice
         ? h(
             "div",
             { className: "bwv-muted", style: { padding: "6px 10px 0" } },
-            `Parsed first ${MAX_CSV_PARSE_ROWS.toLocaleString()} rows.`,
+            truncationNotice,
           )
         : null,
       h(

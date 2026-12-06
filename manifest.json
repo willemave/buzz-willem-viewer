@@ -8,23 +8,66 @@
   },
   "discovery": {
     "category": "developer-tools-and-integrations",
-    "tags": ["diff", "browser", "viewer", "worktrees", "markdown", "pdf", "json"]
+    "tags": [
+      "diff",
+      "browser",
+      "viewer",
+      "worktrees",
+      "markdown",
+      "pdf",
+      "json"
+    ]
   },
   "host": {
     "files": true,
     "processes": [
       {
-        "id": "git",
-        "program": "git"
+        "id": "git-read",
+        "program": "env",
+        "args": [
+          "-i",
+          "PATH=/usr/bin:/bin",
+          "LC_ALL=C",
+          "GIT_ALLOW_PROTOCOL=",
+          "GIT_NO_LAZY_FETCH=1",
+          "GIT_TERMINAL_PROMPT=0",
+          "/bin/sh",
+          "-c",
+          "# Buzz limits each fixed argument to 1024 bytes. Only the four manifest arguments are shell source.\nscript=\"$1\n$2\n$3\n$4\"\nshift 4\neval \"$script\"",
+          "git-read",
+          "git_read() { exec /usr/bin/git --no-pager --no-optional-locks -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.quotePath=false -C \"$dir\" \"$@\"; }\nread_revision() {\n  case \"$1\" in\n    --show-toplevel)\n      case \"$2\" in\n        --abbrev-ref) git_read rev-parse --show-toplevel --abbrev-ref HEAD ;;\n        --revs-only) git_read rev-parse --show-toplevel --revs-only HEAD ;;\n        *) git_read rev-parse --show-toplevel ;;\n      esac ;;\n    --abbrev-ref) git_read rev-parse --abbrev-ref HEAD ;;\n    --verify)\n      shift\n      [ \"$1\" = -q ] && shift\n      [ \"$1\" = --end-of-options ] && shift\n      [ \"$#\" -eq 1 ] || exit 64\n      git_read rev-parse --verify -q --end-of-options \"$1\" ;;\n    *) exit 64 ;;\n  esac\n}\nlist_files() {\n  for arg do\n    case \"$arg\" in\n      --) break ;;\n      -z|--others|--cached|--exclude-standard) ;;\n      *) exit 64 ;;\n    esac\n  done\n  git_read ls-files \"$@\"\n}",
+          "read_diff() {\n  /usr/bin/git -C \"$dir\" rev-parse --git-dir >/dev/null || exit 65\n  for arg do\n    case \"$arg\" in\n      --) break ;;\n      --patch|--src-prefix=a/|--dst-prefix=b/|--no-ext-diff|--no-textconv|--no-color|--no-renames|-M|-z|--cached|--raw|--numstat) ;;\n      ''|*[!0-9a-f.]*) exit 64 ;;\n    esac\n  done\n  keys=$(/usr/bin/git -C \"$dir\" config --name-only --get-regexp '^filter\\..*\\.(clean|process|required)$') || [ \"$?\" = 1 ] || exit 65\n  set -- diff --no-ext-diff --no-textconv \"$@\"\n  set -f\n  IFS='\n'\n  for key in $keys; do\n    case \"$key\" in *[!a-zA-Z0-9_.-]*) echo 'Unsupported Git filter name' >&2; exit 65 ;; esac\n    case \"$key\" in\n      filter.*.clean|filter.*.process) set -- -c \"$key=\" \"$@\" ;;\n      filter.*.required) set -- -c \"$key=false\" \"$@\" ;;\n      *) exit 65 ;;\n    esac\n  done\n  git_read \"$@\"\n}",
+          "read_file_mode() {\n  [ \"$#\" = 1 ] || exit 64\n  case \"$dir\" in /*) ;; *) exit 64 ;; esac\n  case \"$1\" in ''|.|..|*/*) exit 64 ;; esac\n  cd \"$dir\" || exit 65\n  p=\"./$1\"\n  if [ -L \"$p\" ]; then\n    printf ':000000 120000 0000000 0000000 A\\t%s\\n' \"$p\"\n  elif [ -f \"$p\" ]; then\n    if [ -x \"$p\" ]; then\n      printf ':000000 100755 0000000 0000000 A\\t%s\\n' \"$p\"\n    else\n      printf ':000000 100644 0000000 0000000 A\\t%s\\n' \"$p\"\n    fi\n  else\n    exit 65\n  fi\n}\nprobe_paths() {\n  [ \"$#\" = 0 ] || exit 64\n  case \"$dir\" in /?*/*?) ;; *) exit 64 ;; esac\n  case \"$dir\" in *//*|*/../*|*/..|*/./*|*/.) exit 64 ;; esac\n  cd \"$dir\" || exit 65\n  n=0\n  while IFS= read -r rel || [ -n \"$rel\" ]; do\n    [ \"$n\" -lt 256 ] || break\n    n=$((n + 1))\n    case \"$rel\" in ''|/*|..|../*|*/..|*/../*|.|./*|*/.|*/./*) continue ;; esac\n    p=\"./$rel\"\n    if [ -f \"$p\" ] && [ ! -L \"$p\" ]; then\n      printf '%s\\n' \"$rel\"\n    fi\n  done\n}",
+          "[ \"$#\" -ge 3 ] && [ \"$1\" = -C ] && [ -n \"$2\" ] || exit 64\ndir=$2\nshift 2\ncase \"$1\" in\n  file-mode) shift; read_file_mode \"$@\"; exit $? ;;\n  probe) shift; probe_paths \"$@\"; exit $? ;;\nesac\nexport HOME=~\ncase \"$1\" in\n  rev-parse) shift; read_revision \"$@\" ;;\n  ls-files) shift; list_files \"$@\" ;;\n  diff) shift; read_diff \"$@\" ;;\n  show)\n    [ \"$#\" = 2 ] || exit 64\n    case \"$2\" in ''|*[!0-9a-fA-F]*) exit 64 ;; esac\n    git_read show -s --format='%H%x00%P%x00%an%x00%ae%x00%aI%x00%s%x00%b' \"$2\" -- ;;\n  worktree) git_read worktree list --porcelain -z ;;\n  symbolic-ref) git_read symbolic-ref --short refs/remotes/origin/HEAD ;;\n  remote) git_read remote get-url origin ;;\n  hash-object) git_read hash-object -t tree --stdin ;;\n  for-each-ref)\n    case \"$2\" in\n      --sort=-committerdate) git_read for-each-ref --sort=-committerdate '--format=%(refname:short)' refs/heads refs/remotes ;;\n      *) git_read for-each-ref '--format=%(refname:short)' refs/heads ;;\n    esac ;;\n  *) exit 64 ;;\nesac"
+        ]
       },
       {
-        "id": "open",
-        "program": "open"
+        "id": "open-local",
+        "program": "env",
+        "args": [
+          "-i",
+          "PATH=/usr/bin:/bin",
+          "documents=pdf txt md csv tsv json yaml yml xml log diff patch png jpg jpeg gif webp heic bmp tiff mp3 wav m4a mp4 mov webm docx pptx xlsx rtf",
+          "sources=js jsx cjs mjs ts tsx css scss go rs py rb c h cc cpp hpp java kt swift sh toml ini sql graphql proto jsonl ndjson vue svelte",
+          "package_check=ObjC.import(\"AppKit\"); $.NSWorkspace.sharedWorkspace.isFilePackageAtPath($.NSFileManager.defaultManager.currentDirectoryPath)",
+          "/bin/sh",
+          "-c",
+          "[ \"$#\" = 2 ] || exit 64\npath=$2\ncase \"$path\" in /*) ;; *) exit 64 ;; esac\ncase \"$1\" in\n  folder)\n    cd -P \"$path\" || exit 65\n    package=$(/usr/bin/osascript -l JavaScript -e \"$package_check\") || exit 65\n    case \"$package\" in\n      true) exec /usr/bin/open -R -- . ;;\n      false) exec /usr/bin/open -b com.apple.finder -- . ;;\n      *) exit 65 ;;\n    esac ;;\n  file)\n    [ -f \"$path\" ] && [ ! -L \"$path\" ] && [ ! -x \"$path\" ] || exit 64 ;;\n  *) exit 64 ;;\nesac\nattrs=$(/usr/bin/xattr \"$path\") || exit 65\ncase \"$attrs\" in\n  *com.apple.FinderInfo*|*com.apple.ResourceFork*|*com.apple.LaunchServices.OpenWith*) echo 'Use Finder to open this document.' >&2; exit 65 ;;\nesac\next=$(printf '%s' \"${path##*.}\" | tr '[:upper:]' '[:lower:]')\nfor type in $documents; do\n  [ \"$ext\" = \"$type\" ] && exec /usr/bin/open -- \"$path\"\ndone\nfor type in $sources; do\n  [ \"$ext\" = \"$type\" ] && exec /usr/bin/open -t -- \"$path\"\ndone\necho 'Use Finder to open this file type.' >&2\nexit 65",
+          "open-local"
+        ]
       },
       {
         "id": "github-reference",
-        "program": "gh",
-        "args": ["issue", "view", "--json", "url", "--jq", ".url", "--"]
+        "program": "env",
+        "args": [
+          "-i",
+          "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+          "GH_PROMPT_DISABLED=1",
+          "/bin/sh",
+          "-c",
+          "export HOME=~\ncase \"$#\" in\n  1)\n    case \"$1\" in *[!a-zA-Z0-9_./:-]*) exit 64 ;; esac\n    printf '%s\\n' \"$1\" | /usr/bin/grep -Eq '^https://github[.]com/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+/issues/[1-9][0-9]*$' || exit 64\n    exec gh issue view --json url --jq .url -- \"$1\" ;;\n  3)\n    [ \"$1\" = commit ] || exit 64\n    case \"$2\" in */.|*/..|*[!a-zA-Z0-9_.-/]*) exit 64 ;; esac\n    case \"$3\" in *[!0-9a-fA-F]*) exit 64 ;; esac\n    printf '%s\\n' \"$2\" | /usr/bin/grep -Eq '^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$' || exit 64\n    printf '%s\\n' \"$3\" | /usr/bin/grep -Eq '^[0-9a-fA-F]{7,40}$' || exit 64\n    exec gh api --method GET --hostname github.com \"repos/$2/commits/$3\" ;;\n  *) exit 64 ;;\nesac",
+          "github-reference"
+        ]
       }
     ]
   }

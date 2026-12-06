@@ -6,11 +6,12 @@ import {
   createRepoRegistry,
 } from "./composer-bridge.js";
 import { createGitRunner, validateGitRef, watchWorkspaceFolders } from "./git.js";
+import { bareFileCandidateName } from "./inline-links.js";
 import { cleanupPdfWorker } from "./pdf-viewer.js";
 import { disposeHighlighter } from "./pierre.js";
 import { createRepoIndex } from "./repo-index.js";
 import { createSettingsStore } from "./settings.js";
-import { resolveGitHubNumber } from "./inline-links.js";
+import { installViewerLinkActivation, linkTitle } from "./link-activation.js";
 import {
   baseName,
   browserDestination,
@@ -21,23 +22,28 @@ import {
   buildFileTarget,
   classifyAttachment,
   clearLocalBranches,
+  commitShaTarget,
   countPatchFiles,
   extractChatDiffs,
   findInlinePathRanges,
+  githubCommitShorthandUrl,
   isAbsoluteLocalPath,
-  isBrowsableWebUrl,
   isViewableAttachment,
+  parseGitHubCommitUrl,
   parseViewerTarget,
   resolveBacktickTarget,
+  stripLineAnchor,
 } from "./targets.js";
 import { createAttachmentPanel } from "./ui/AttachmentPanel.js";
 import { createBrowserPanel } from "./ui/BrowserPanel.js";
+import { createCommitPanel } from "./ui/CommitPanel.js";
 import { clearAllCommentStores } from "./ui/comments.js";
 import { createDiffPanel } from "./ui/DiffPanel.js";
 import { createDocumentStage } from "./ui/DocumentView.js";
 import { createFilePanel } from "./ui/FilePanel.js";
 import { createIcons } from "./ui/icons.js";
 import { createSettingsCard } from "./ui/SettingsCard.js";
+import { scrollStore } from "./scroll-store.js";
 import { injectViewerStyles } from "./ui/styles.js";
 
 const AGENT_DIFF_INSTRUCTIONS = [
@@ -45,32 +51,6 @@ const AGENT_DIFF_INSTRUCTIONS = [
   "Do not paste raw absolute machine checkout paths into chat links; `viewer_diff_link` mints an opaque local reference automatically.",
   "Use repository-relative Markdown links for referenced files (for example `[file.ts](src/file.ts#L10-L25)`) so clicking opens them in the side viewer.",
 ].join("\n");
-
-const BADGE_LABELS = Object.freeze({
-  diff: "DIFF",
-  "chat-diff": "DIFF",
-  "diff-file": "DIFF",
-  attachment: "FILE",
-  markdown: "MD",
-  pdf: "PDF",
-  html: "HTML",
-  json: "JSON",
-  csv: "CSV",
-  svg: "SVG",
-  notebook: "IPYNB",
-  log: "LOG",
-  xml: "XML",
-  kv: "CFG",
-  archive: "ZIP",
-  docx: "DOCX",
-  xlsx: "XLSX",
-  image: "IMG",
-  video: "VIDEO",
-  audio: "AUDIO",
-  code: "CODE",
-  unknown: "FILE",
-  browser: "WEB",
-});
 
 const INLINE_WRAPPER_TAGS = new Set(["SPAN", "STRONG", "B", "EM", "I", "MARK", "DEL", "S", "SMALL"]);
 const INLINE_PHRASING_TAGS = new Set([
@@ -112,39 +92,19 @@ function readSiblingText(el, direction, maxChars) {
   return direction === "before" ? out.slice(-maxChars) : out.slice(0, maxChars);
 }
 
+const ATTACHMENT_LABELS = Object.freeze({
+  markdown: "Markdown file", pdf: "PDF file", html: "HTML file", svg: "SVG image",
+  notebook: "Notebook", log: "Log file", archive: "Archive", docx: "Word document",
+  xlsx: "Spreadsheet", diff: "Diff file",
+});
+
 function attachmentTypeLabel(fileKind, fileName) {
-  switch (fileKind) {
-    case "markdown":
-      return "Markdown file";
-    case "pdf":
-      return "PDF file";
-    case "html":
-      return "HTML file";
-    case "svg":
-      return "SVG image";
-    case "notebook":
-      return "Notebook";
-    case "log":
-      return "Log file";
-    case "xml":
-      return /\.plist$/i.test(fileName) ? "Property list" : "XML file";
-    case "kv":
-      return /(?:^|\/)\.env(?:\.|$)|\.env$/i.test(fileName) ? "Env file" : "Config file";
-    case "archive":
-      return "Archive";
-    case "docx":
-      return "Word document";
-    case "xlsx":
-      return "Spreadsheet";
-    case "json":
-      return /\.(?:jsonl|ndjson)$/i.test(fileName) ? "JSONL file" : "JSON file";
-    case "csv":
-      return /\.tsv$/i.test(fileName) ? "TSV file" : "CSV file";
-    case "diff":
-      return "Diff file";
-    default:
-      return /\.txt$/i.test(fileName) ? "Text file" : "Code file";
-  }
+  if (ATTACHMENT_LABELS[fileKind]) return ATTACHMENT_LABELS[fileKind];
+  if (fileKind === "xml") return /\.plist$/i.test(fileName) ? "Property list" : "XML file";
+  if (fileKind === "kv") return /(?:^|\/)\.env(?:\.|$)|\.env$/i.test(fileName) ? "Env file" : "Config file";
+  if (fileKind === "json") return /\.(?:jsonl|ndjson)$/i.test(fileName) ? "JSONL file" : "JSON file";
+  if (fileKind === "csv") return /\.tsv$/i.test(fileName) ? "TSV file" : "CSV file";
+  return /\.txt$/i.test(fileName) ? "Text file" : "Code file";
 }
 
 function createRuntimeStore(initial) {
@@ -175,7 +135,7 @@ export function apply(ctx) {
   const repoRegistry = createRepoRegistry();
   const repoIndex = createRepoIndex();
   const channelFolders = createChannelFolderTracker();
-  const backtickBindings = new WeakMap();
+  const linkBindings = new WeakMap();
   let githubPulls;
 
   // Reactive capability store so panels immediately adopt replaced or retired host/browser/relay state.
@@ -242,72 +202,19 @@ export function apply(ctx) {
     syncRelayScope();
     const unsubRelay = ctx.relay?.subscribe?.(syncRelayScope);
 
-    // One delegated click/keydown handler for all enhanced inline backtick links (zero per-element listeners).
-    let activation = 0;
-    const supersede = (event) => {
-      if (event.key === "Escape" || ((!event.key || event.key === "Enter" || event.key === " ") &&
-        event.target?.closest?.('a, button, [role="button"], [role="tab"], [role="link"]'))) activation++;
-    };
-    const openBoundTarget = async (binding, element) => {
-      const current = activation;
-      let target = binding.target;
-      if (binding.numberedReference && binding.opener.current.canOpen?.(target) !== false) {
-        target = await resolveGitHubNumber(target, githubPulls, runtimeStore.snapshot().host);
-        if (current !== activation || !element.isConnected || backtickBindings.get(element) !== binding) return;
-      }
-      if (binding.opener.current.open?.(target) !== false) return;
-      if (!isBrowsableWebUrl(target)) return;
-      // Programmatic panel opens return false for external URLs. Use the same anchor as ordinary chat links.
-      const link = document.createElement("a");
-      link.href = target;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-    };
-    const onDelegatedClick = (event) => {
-      if (event.defaultPrevented) return;
-      const codeEl = event.target?.closest?.("code.bwv-inline-code-link");
-      if (!codeEl) return;
-      const binding = backtickBindings.get(codeEl);
-      if (!binding) return;
-      const selection = codeEl.ownerDocument?.getSelection?.();
-      if (selection && !selection.isCollapsed) return;
-      event.preventDefault();
-      event.stopPropagation();
-      void openBoundTarget(binding, codeEl);
-    };
-    const onDelegatedKeyDown = (event) => {
-      if (event.key !== "Enter" && event.key !== " ") return;
-      const codeEl = event.target?.closest?.("code.bwv-inline-code-link");
-      if (!codeEl) return;
-      const binding = backtickBindings.get(codeEl);
-      if (!binding) return;
-      event.preventDefault();
-      event.stopPropagation();
-      void openBoundTarget(binding, codeEl);
-    };
-    if (typeof document !== "undefined") {
-      document.addEventListener("click", supersede, true);
-      document.addEventListener("keydown", supersede, true);
-      document.addEventListener("click", onDelegatedClick);
-      document.addEventListener("keydown", onDelegatedKeyDown);
-    }
+    const stopLinks = typeof document !== "undefined" && installViewerLinkActivation({
+      bindings: linkBindings, runtime: runtimeStore.snapshot, github: () => githubPulls,
+      ctx, repoRegistry, repoIndex, channelFolders, settingsStore,
+    });
 
     return () => {
-      if (typeof document !== "undefined") {
-        activation++;
-        document.removeEventListener("click", supersede, true);
-        document.removeEventListener("keydown", supersede, true);
-        document.removeEventListener("click", onDelegatedClick);
-        document.removeEventListener("keydown", onDelegatedKeyDown);
-      }
+      if (stopLinks) stopLinks();
       unsubRelay?.();
       stopWatchingCanvas?.();
       removeStyles();
       cleanupPdfWorker();
       clearAllCommentStores();
+      scrollStore.flush();
       clearLocalBranches();
       repoIndex.clear();
       channelFolders.clear();
@@ -335,6 +242,7 @@ export function apply(ctx) {
   const deps = { ...baseDeps, DocumentStage };
 
   const DiffPanel = createDiffPanel(React, deps);
+  const CommitPanel = createCommitPanel(React, deps);
   const FilePanel = createFilePanel(React, deps);
   const AttachmentPanel = createAttachmentPanel(React, deps);
   const BrowserPanel = createBrowserPanel(React, deps);
@@ -351,13 +259,15 @@ export function apply(ctx) {
       runtimeStore.snapshot,
     );
 
+    const channelId = context?.channelId || channelContext?.channelId;
     const parsed = React.useMemo(
-      () => parseViewerTarget(target, { allowWeb: true, allowLocal: openLocalLinks }),
+      () => parseLink(target, { allowLocal: openLocalLinks }),
       [target, openLocalLinks],
     );
 
     const tabTitle = React.useMemo(() => {
       if (!parsed || parsed.kind === "browser") return undefined;
+      if (parsed.kind === "commit") return `Commit · ${parsed.sha.slice(0, 7)}`;
       if (parsed.kind === "diff") return parsed.file ? `Diff · ${baseName(parsed.file)}` : "Changes";
       if (parsed.kind === "chat-diff") return "Chat diff";
       if (parsed.kind === "attachment") return attachmentStore.get(parsed.id)?.name || "File";
@@ -370,15 +280,26 @@ export function apply(ctx) {
     ctx.panels.useTabTitle?.(tabTitle);
 
     const scope = channelContext?.scope || runtime.scope || ctx.relay?.snapshot?.()?.scope;
-    const channelId = context?.channelId || channelContext?.channelId;
     const threadRootId = channelContext?.threadId || context?.rootId;
+    const explicitThread = Boolean(channelContext?.threadId);
     const conversation = React.useMemo(
-      () => ({ scope, channelId, threadRootId }),
-      [scope, channelId, threadRootId],
+      () => ({ scope, channelId, threadRootId, explicitThread }),
+      [scope, channelId, threadRootId, explicitThread],
     );
 
     if (!parsed) {
       return h("div", { className: "bwv-empty" }, `Unsupported viewer target: ${target}`);
+    }
+    if (parsed.kind === "commit") {
+      return h(CommitPanel, {
+        key: target,
+        target,
+        parsed,
+        conversation,
+        host: runtime.host,
+        git: runtime.git,
+        open: context?.open,
+      });
     }
     if (parsed.kind === "diff" || parsed.kind === "chat-diff" || parsed.kind === "diff-file") {
       return h(DiffPanel, {
@@ -465,10 +386,18 @@ export function apply(ctx) {
     inline: false,
     channelPlacement: "tab",
     channelLauncher: ChannelViewerLauncher,
-    matches: (url) => {
-      const settings = settingsStore.snapshot();
-      return Boolean(parseViewerTarget(url, { allowWeb: false, allowLocal: settings.openLocalLinksInViewer }));
-    },
+    matches: matchesLocalLink,
+    component: ViewerRouter,
+  });
+
+  // 1b. Commit diff panel (order -10): specializes buzz.github for GitHub commit URLs.
+  ctx.panels.register({
+    id: "commit",
+    title: "Commit",
+    order: -10,
+    keepOpen: true,
+    inline: false,
+    matches: (url) => Boolean(parseGitHubCommitUrl(url)),
     component: ViewerRouter,
   });
 
@@ -500,28 +429,32 @@ export function apply(ctx) {
     });
   });
 
+  function parseLink(url, options) {
+    return parseViewerTarget(url, options);
+  }
+
+  function matchesLocalLink(url) {
+    return Boolean(parseLink(url, { allowWeb: false, allowLocal: settingsStore.snapshot().openLocalLinksInViewer }));
+  }
+
   // 3. Link decorator for viewer/file links (order 0).
   ctx.conversation.registerLink({
     id: "viewer-local-link",
+    className: "bwv-local-link",
     title: "Viewer file & diff link",
     order: 0,
-    matches: (url) => {
-      const settings = settingsStore.snapshot();
-      return Boolean(
-        parseViewerTarget(url, { allowWeb: false, allowLocal: settings.openLocalLinksInViewer }),
-      );
-    },
+    matches: matchesLocalLink,
     component: ({ url }) => {
       const parsed = React.useMemo(
-        () => parseViewerTarget(url, { allowWeb: false, allowLocal: true }),
+        () => parseLink(url, { allowWeb: false }),
         [url],
       );
-      const badge =
-        parsed?.kind === "file"
-          ? BADGE_LABELS[parsed.fileKind] || "FILE"
-          : BADGE_LABELS[parsed?.kind] || "VIEW";
       const label =
-        parsed?.kind === "diff"
+        parsed?.kind === "commit"
+          ? parsed.repo
+            ? `${parsed.repo}@${parsed.sha.slice(0, 7)}`
+            : `Commit ${parsed.sha.slice(0, 7)}`
+          : parsed?.kind === "diff"
           ? parsed.file
             ? `Diff: ${baseName(parsed.file)}`
             : parsed.files?.length
@@ -534,21 +467,35 @@ export function apply(ctx) {
               : parsed?.path
                 ? `${baseName(parsed.path)}${parsed.line ? `:L${parsed.line}` : ""}`
                 : url;
-      return h(
-        "span",
-        { className: "bwv-link-chip" },
-        h("span", null, label),
-        h("span", { className: "bwv-link-badge" }, badge),
-      );
+      return h("span", { className: "bwv-link-chip" }, label);
     },
   });
 
-  // 4. Inline bare-path & contextual PR #123 detector in plain prose (native inline <a> for WKWebView geometry).
+  // 4. Inline bare-path, commit SHA & contextual PR #123 detector in plain prose (native inline <a> for WKWebView geometry).
   // Must be a plain function (not a React.memo object) because Buzz requires typeof entry.component === "function".
   function InlinePathLink({ text, content, open }) {
+    const channelId = content?.message?.channelId;
     const prMatch = /^PR\s*#(\d+)$/i.exec(text);
-    if (prMatch) return h(InlinePullRequest, { text, number: prMatch[1], channelId: content.message?.channelId, open });
-    return inlineAnchor(text, open);
+    if (prMatch) return h(InlinePullRequest, { text, number: prMatch[1], channelId, open });
+    const commitShorthand = githubCommitShorthandUrl(text);
+    if (commitShorthand) return inlineAnchor(text, open, commitShorthand, channelId, "commit");
+    if (/^[0-9a-f]{7,40}$/.test(text)) return h(InlineCommitSha, { text, channelId, open });
+    if (!text.includes("/")) return h(InlineBareFile, { text, channelId, open });
+    return inlineAnchor(text, open, null, channelId, "file");
+  }
+
+  function InlineBareFile({ text, channelId, open }) {
+    const clean = stripLineAnchor(text).path;
+    const found = React.useSyncExternalStore(
+      repoIndex.subscribe,
+      () => Boolean(repoIndex.lookup(channelId)?.hasFile(clean)),
+      () => false,
+    );
+    React.useEffect(() => {
+      if (!found && channelId) repoIndex.noteMissingCandidate(channelId);
+    }, [found, channelId, clean]);
+    if (!found) return text;
+    return inlineAnchor(text, open, null, channelId, "file");
   }
 
   function InlinePullRequest({ text, number, channelId, open }) {
@@ -557,23 +504,32 @@ export function apply(ctx) {
     );
     if (!repo) return text;
     const url = `https://github.com/${repo}/pull/${number}`;
-    return inlineAnchor(text, open, url);
+    return inlineAnchor(text, open, url, channelId, "browser");
   }
 
-  function inlineAnchor(text, open, url) {
+  function InlineCommitSha({ text, channelId, open }) {
+    const target = React.useSyncExternalStore(
+      repoIndex.subscribe,
+      () => commitShaTarget(text, { repoIndex: repoIndex.lookup(channelId) }),
+      () => "",
+    );
+    if (!target) return text;
+    return inlineAnchor(text, open, target, channelId, "commit");
+  }
+
+  function inlineAnchor(text, open, url, channelId, kind) {
+    const isWeb = Boolean(url && /^https?:\/\//i.test(url));
+    const effectiveKind = kind || (isWeb ? "browser" : "file");
     return h(
       "a",
       {
         href: url || buildFileTarget({ path: text }),
-        target: url ? "_blank" : undefined,
-        rel: url ? "noopener noreferrer" : undefined,
+        target: isWeb ? "_blank" : undefined,
+        rel: isWeb ? "noopener noreferrer" : undefined,
         className: "bwv-inline-path",
-        title: url ? `Open ${url}` : `Open ${text} in side viewer`,
-        onClick: (e) => {
-          if (url && (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)) return;
-          if (open(url || text) === false && url) return;
-          e.preventDefault();
-          e.stopPropagation();
+        title: linkTitle(effectiveKind, effectiveKind === "commit" ? text : url || text, isWeb),
+        ref: element => {
+          if (element) linkBindings.set(element, { target: url || text, open, channelId });
         },
         onKeyDown: (e) => {
           if (e.key === " ") {
@@ -591,9 +547,12 @@ export function apply(ctx) {
     id: "viewer-inline-path",
     title: "Inline file path",
     matches: (content) => {
-      if (!settingsStore.snapshot().openLocalLinksInViewer) return [];
-      const index = repoIndex.lookup(content.message?.channelId);
-      return findInlinePathRanges(content.text, { repoIndex: index });
+      const snap = repoIndex.lookup(content.message?.channelId);
+      return findInlinePathRanges(content.text, {
+        repoIndex: snap,
+        allowLocal: settingsStore.snapshot().openLocalLinksInViewer,
+        allowPendingBare: !snap || Boolean(snap.isStale?.()),
+      });
     },
     component: InlinePathLink,
   });
@@ -651,7 +610,15 @@ export function apply(ctx) {
     id: "viewer-inline-backticks",
     title: "Clickable inline backticked paths & URLs",
     placement: "message",
-    component: function InlineBacktickEnhancer({ message, open, canOpen }) {
+    component: function InlineBacktickEnhancer({
+      scope,
+      channelId,
+      threadRootId,
+      messageLayout,
+      message,
+      open,
+      canOpen,
+    }) {
       const flagKey = React.useSyncExternalStore(
         settingsStore.subscribe,
         () => {
@@ -671,12 +638,33 @@ export function apply(ctx) {
       );
 
       React.useEffect(() => {
-        channelFolders.observeMessage(message);
+        channelFolders.observeMessage(message, { repoRegistry });
       }, [message?.id, message?.channelId, message?.pubkey, message?.createdAt, content]);
+
+      React.useEffect(() => {
+        composerBridge.observeMessage({
+          scope: scope || runtimeStore.snapshot().scope,
+          channelId: channelId || message?.channelId,
+          threadRootId,
+          messageLayout,
+          message,
+        });
+      }, [scope, channelId, threadRootId, messageLayout, message?.id, message?.channelId, message?.threadRootId, message?.replyCount]);
 
       const anchorRef = React.useRef(null);
       const opener = React.useRef(null);
       opener.current = { open, canOpen };
+      const needsMarker = hasBackticks || content.includes("/") || content.includes(".") || content.includes("viewer://");
+      React.useLayoutEffect(() => {
+        const row = anchorRef.current?.closest("[data-message-id]");
+        if (!row) return;
+        linkBindings.set(row, {
+          open: target => opener.current.open(target),
+          channelId: message?.channelId,
+          messageContent: content,
+        });
+        return () => linkBindings.delete(row);
+      }, [needsMarker, message?.id, message?.channelId, content]);
       const boundRef = React.useRef(new Map());
       const rafRef = React.useRef(0);
 
@@ -715,8 +703,10 @@ export function apply(ctx) {
             if (codeEl.closest("[data-message-id]") !== rowEl) continue;
 
             const text = codeEl.textContent || "";
+            const trimmedText = text.trim();
             const needsBefore =
-              text.includes("/") && !text.includes("://") && !text.startsWith("/") && !text.startsWith(".");
+              (text.includes("/") && !text.includes("://") && !text.startsWith("/") && !text.startsWith(".")) ||
+              /^[0-9a-f]{7,40}$/.test(trimmedText);
             const beforeText = needsBefore ? readSiblingText(codeEl, "before", 64) : "";
             const afterText = readSiblingText(codeEl, "after", 32);
             const existing = bound.get(codeEl);
@@ -734,13 +724,18 @@ export function apply(ctx) {
                 codeEl.classList.add("bwv-inline-code-link");
                 codeEl.setAttribute("role", "button");
                 codeEl.setAttribute("tabindex", "0");
-                codeEl.setAttribute("title", `Open ${existing.title}`);
+                codeEl.setAttribute("title", existing.title);
               }
               continue;
             }
 
             const hit = resolveBacktickTarget(text, { allowLocal, beforeText, afterText, repoIndex: index });
-            if (!hit) continue;
+            if (!hit) {
+              if (allowLocal && index && message?.channelId && bareFileCandidateName(text)) {
+                repoIndex.noteMissingCandidate(message.channelId);
+              }
+              continue;
+            }
             seen.add(codeEl);
 
             if (existing) {
@@ -755,7 +750,8 @@ export function apply(ctx) {
             codeEl.classList.add("bwv-inline-code-link");
             codeEl.setAttribute("role", "button");
             codeEl.setAttribute("tabindex", "0");
-            codeEl.setAttribute("title", `Open ${hit.title}`);
+            const title = linkTitle(hit.kind, hit.title, /^https?:\/\//i.test(hit.target));
+            codeEl.setAttribute("title", title);
             const binding = {
               text,
               beforeText,
@@ -763,11 +759,13 @@ export function apply(ctx) {
               allowLocal,
               indexVersion,
               target: hit.target,
-              title: hit.title,
+              title,
               numberedReference: hit.numberedReference,
-              opener,
+              channelId: message?.channelId,
+              open: target => opener.current.open(target),
+              canOpen: target => opener.current.canOpen?.(target),
               undo: () => {
-                backtickBindings.delete(codeEl);
+                linkBindings.delete(codeEl);
                 codeEl.classList.remove("bwv-inline-code-link");
                 if (prevRole === null) codeEl.removeAttribute("role");
                 else codeEl.setAttribute("role", prevRole);
@@ -778,7 +776,7 @@ export function apply(ctx) {
               },
             };
             bound.set(codeEl, binding);
-            backtickBindings.set(codeEl, binding);
+            linkBindings.set(codeEl, binding);
           }
 
           for (const [el, rec] of bound.entries()) {
@@ -798,7 +796,7 @@ export function apply(ctx) {
         return undefined;
       }, [hasBackticks, message?.id, message?.channelId, content, allowLocal, indexVersion]);
 
-      if (!hasBackticks) return null;
+      if (!needsMarker) return null;
       return h("span", { ref: anchorRef, hidden: true, "aria-hidden": "true" });
     },
   });
@@ -877,11 +875,6 @@ export function apply(ctx) {
       }, [props.scope, props.channelId, props.threadRootId, props.disabled]);
 
       const runtime = React.useSyncExternalStore(runtimeStore.subscribe, runtimeStore.snapshot, runtimeStore.snapshot);
-      const approvedRoots = React.useSyncExternalStore(
-        settingsStore.subscribe,
-        () => settingsStore.snapshot().approvedRoots,
-        () => settingsStore.snapshot().approvedRoots,
-      );
       const extraRoots = React.useSyncExternalStore(
         settingsStore.subscribe,
         () => settingsStore.snapshot().extraRoots,
@@ -902,13 +895,12 @@ export function apply(ctx) {
           ctx,
           git,
           host,
-          approvedRoots,
           extraRoots,
           repoRegistry,
           channelFolders,
         });
         return undefined;
-      }, [props.channelId, props.scope, runtime.host, runtime.git, runtime.session, runtime.scope, approvedRoots, extraRoots, channelFoldersVersion]);
+      }, [props.channelId, props.scope, runtime.host, runtime.git, runtime.session, runtime.scope, extraRoots, channelFoldersVersion]);
 
       return null;
     },
@@ -961,6 +953,9 @@ export function apply(ctx) {
             ? await activeHost.resolveDirectory(repo, { create: false }).catch(() => repo)
             : repo;
           const ref = repoRegistry.refFor(canonical);
+          if (_context?.channelId) {
+            channelFolders.remember(_context.channelId, canonical, { trusted: true });
+          }
           const mode = typeof args?.mode === "string" ? args.mode : "working";
           const base = typeof args?.base === "string" && args.base.trim() ? validateGitRef(args.base.trim()) : undefined;
           const head = typeof args?.head === "string" && args.head.trim() ? validateGitRef(args.head.trim()) : undefined;

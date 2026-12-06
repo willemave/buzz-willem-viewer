@@ -4,6 +4,16 @@ import { formatBytes, sanitizeHtmlForSandbox, UTF8_DECODER } from "./DocumentVie
 import { useDeferredFilter } from "./hooks.js";
 
 const ANSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
+const MAX_NOTEBOOK_CELLS = 50;
+const MAX_NOTEBOOK_OUTPUTS_PER_CELL = 10;
+const MAX_NOTEBOOK_LIVE_IFRAMES = 10;
+
+function isNotebookHtmlOutput(out) {
+  if (!out || typeof out !== "object") return false;
+  if (out.output_type === "stream" || out.output_type === "error") return false;
+  const data = out.data || {};
+  return !data["image/png"] && !data["image/jpeg"] && Boolean(data["text/html"]);
+}
 
 /** Interactive image / SVG stage with Fit/100%/zoom, checkerboard/light/dark background, and dimensions. */
 export function createImageStage(React) {
@@ -38,10 +48,10 @@ export function createImageStage(React) {
       { className: "bwv-col" },
       h(
         "div",
-        { className: "bwv-subbar" },
+        { className: "bwv-subbar bwv-subbar-wrap" },
         h(
           "div",
-          { className: "bwv-row" },
+          { className: "bwv-row bwv-subbar-wrap" },
           h(
             "button",
             {
@@ -471,11 +481,17 @@ export function parseXmlToTree(text) {
   }
 }
 
-/** Jupyter Notebook (`.ipynb`) renderer using Buzz Markdown + monospace code cells + safe outputs. */
-export function createNotebookView(React, { ctx }) {
+/** Jupyter Notebook (`.ipynb`) renderer using Buzz Markdown + monospace code cells + bounded safe outputs. */
+export function createNotebookView(React, { ctx, sanitizeHtml = sanitizeHtmlForSandbox } = {}) {
   const h = React.createElement;
 
-  return function NotebookView({ text, openLink }) {
+  return function NotebookView({
+    text,
+    openLink,
+    maxCells = MAX_NOTEBOOK_CELLS,
+    maxOutputsPerCell = MAX_NOTEBOOK_OUTPUTS_PER_CELL,
+    maxLiveIframes = MAX_NOTEBOOK_LIVE_IFRAMES,
+  }) {
     const parsed = React.useMemo(() => {
       try {
         const nb = JSON.parse(text);
@@ -486,15 +502,89 @@ export function createNotebookView(React, { ctx }) {
       }
     }, [text]);
 
+    const initialView = () => ({
+      text,
+      visibleCells: maxCells,
+      outputsByCell: {},
+      manualIframes: [],
+    });
+    const [viewState, setViewState] = React.useState(initialView);
+
+    React.useEffect(() => {
+      setViewState((prev) => (prev.text === text ? prev : initialView()));
+    }, [text, maxCells]);
+
     if (!parsed) {
       return h("div", { className: "bwv-error", role: "alert" }, "Invalid Jupyter notebook JSON.");
     }
 
-    const HostMarkdown = ctx.conversation?.ui?.Markdown;
+    const activeView = viewState.text === text ? viewState : initialView();
+    const totalCells = parsed.cells.length;
+    const cellLimit = Math.min(totalCells, activeView.visibleCells);
+
+    const visibleHtmlKeys = [];
+    const visibleHtmlSet = new Set();
+    for (let idx = 0; idx < cellLimit; idx++) {
+      const cell = parsed.cells[idx];
+      if (!cell || typeof cell !== "object" || cell.cell_type === "markdown") continue;
+      if (!Array.isArray(cell.outputs) || cell.outputs.length === 0) continue;
+      const outLimit = Math.min(cell.outputs.length, activeView.outputsByCell[idx] ?? maxOutputsPerCell);
+      for (let oi = 0; oi < outLimit; oi++) {
+        if (isNotebookHtmlOutput(cell.outputs[oi])) {
+          const htmlKey = `${idx}:${oi}`;
+          visibleHtmlKeys.push(htmlKey);
+          visibleHtmlSet.add(htmlKey);
+        }
+      }
+    }
+
+    const liveIframeSet = new Set();
+    const activeManual = activeView.manualIframes.filter((k) => visibleHtmlSet.has(k));
+    const manualStart = Math.max(0, activeManual.length - maxLiveIframes);
+    for (let i = manualStart; i < activeManual.length; i++) {
+      liveIframeSet.add(activeManual[i]);
+    }
+    for (let i = 0; i < visibleHtmlKeys.length && liveIframeSet.size < maxLiveIframes; i++) {
+      liveIframeSet.add(visibleHtmlKeys[i]);
+    }
+
+    const updateView = (updater) => {
+      setViewState((prev) => {
+        const base = prev.text === text ? prev : initialView();
+        return updater(base);
+      });
+    };
+
+    const showMoreCells = () => {
+      updateView((base) => ({ ...base, visibleCells: base.visibleCells + maxCells }));
+    };
+
+    const showMoreOutputs = (cellIdx) => {
+      updateView((base) => ({
+        ...base,
+        outputsByCell: {
+          ...base.outputsByCell,
+          [cellIdx]: (base.outputsByCell[cellIdx] ?? maxOutputsPerCell) + maxOutputsPerCell,
+        },
+      }));
+    };
+
+    const openHtmlPreview = (htmlKey) => {
+      updateView((base) => {
+        const nextManual = base.manualIframes.filter((k) => k !== htmlKey);
+        nextManual.push(htmlKey);
+        if (nextManual.length > maxLiveIframes) {
+          nextManual.splice(0, nextManual.length - maxLiveIframes);
+        }
+        return { ...base, manualIframes: nextManual };
+      });
+    };
+
+    const HostMarkdown = ctx?.conversation?.ui?.Markdown;
     const kernel = parsed.metadata?.kernelspec?.display_name || parsed.metadata?.language_info?.name || "Python";
     const joinSource = (src) => (Array.isArray(src) ? src.join("") : String(src || ""));
 
-    const renderOutput = (out, oi) => {
+    const renderOutput = (cellIdx, out, oi) => {
       if (!out || typeof out !== "object") return null;
       if (out.output_type === "stream") {
         return h("pre", { key: oi, className: "bwv-nb-output" }, joinSource(out.text).replace(ANSI_RE, ""));
@@ -515,11 +605,28 @@ export function createNotebookView(React, { ctx }) {
         return h("img", { key: oi, className: "bwv-nb-img", src: `data:image/jpeg;base64,${b64}`, alt: "Cell output" });
       }
       if (data["text/html"]) {
+        const htmlKey = `${cellIdx}:${oi}`;
+        if (!liveIframeSet.has(htmlKey)) {
+          return h(
+            "div",
+            { key: oi, className: "bwv-nb-output bwv-row", style: { justifyContent: "space-between", gap: "var(--space-2)" } },
+            h("span", { className: "bwv-muted" }, `HTML preview paused (showing up to ${maxLiveIframes} live frames)`),
+            h(
+              "button",
+              {
+                type: "button",
+                className: "bwv-btn",
+                onClick: () => openHtmlPreview(htmlKey),
+              },
+              "Preview HTML",
+            ),
+          );
+        }
         return h("iframe", {
           key: oi,
           className: "bwv-nb-iframe",
           sandbox: "",
-          srcDoc: sanitizeHtmlForSandbox(joinSource(data["text/html"])),
+          srcDoc: sanitizeHtml(joinSource(data["text/html"])),
           title: "Notebook HTML output",
         });
       }
@@ -529,23 +636,50 @@ export function createNotebookView(React, { ctx }) {
       return null;
     };
 
-    return h(
-      "div",
-      { className: "bwv-scroll" },
-      h("div", { className: "bwv-muted", style: { marginBottom: "10px" } }, `${kernel} · ${parsed.cells.length} cells`),
-      parsed.cells.map((cell, idx) => {
-        if (!cell || typeof cell !== "object") return null;
-        const src = joinSource(cell.source);
-        if (cell.cell_type === "markdown") {
-          return h(
+    const renderedCells = [];
+    for (let idx = 0; idx < cellLimit; idx++) {
+      const cell = parsed.cells[idx];
+      if (!cell || typeof cell !== "object") continue;
+      const src = joinSource(cell.source);
+      if (cell.cell_type === "markdown") {
+        renderedCells.push(
+          h(
             "div",
             { key: idx, className: "bwv-nb-cell bwv-nb-md" },
             HostMarkdown
               ? h(HostMarkdown, { content: src, scale: "document", openLink })
               : h("pre", { className: "bwv-raw-diff" }, src),
+          ),
+        );
+        continue;
+      }
+      let outputsEl = null;
+      if (Array.isArray(cell.outputs) && cell.outputs.length > 0) {
+        const outLimit = Math.min(cell.outputs.length, activeView.outputsByCell[idx] ?? maxOutputsPerCell);
+        const renderedOutputs = [];
+        for (let oi = 0; oi < outLimit; oi++) {
+          renderedOutputs.push(renderOutput(idx, cell.outputs[oi], oi));
+        }
+        if (cell.outputs.length > outLimit) {
+          const remaining = cell.outputs.length - outLimit;
+          renderedOutputs.push(
+            h(
+              "button",
+              {
+                key: "more-outputs",
+                type: "button",
+                className: "bwv-btn",
+                style: { marginTop: "var(--space-1)" },
+                onClick: () => showMoreOutputs(idx),
+              },
+              `Show ${Math.min(remaining, maxOutputsPerCell)} more outputs (${remaining} remaining)`,
+            ),
           );
         }
-        return h(
+        outputsEl = h("div", { className: "bwv-nb-outputs" }, renderedOutputs);
+      }
+      renderedCells.push(
+        h(
           "div",
           { key: idx, className: "bwv-nb-cell bwv-nb-code" },
           h(
@@ -554,11 +688,32 @@ export function createNotebookView(React, { ctx }) {
             `In [${cell.execution_count ?? " "}]`,
           ),
           h("pre", { className: "bwv-raw-diff" }, src),
-          Array.isArray(cell.outputs) && cell.outputs.length > 0
-            ? h("div", { className: "bwv-nb-outputs" }, cell.outputs.map(renderOutput))
-            : null,
-        );
-      }),
+          outputsEl,
+        ),
+      );
+    }
+
+    const remainingCells = totalCells - cellLimit;
+    const cellSummary =
+      remainingCells > 0 ? `showing ${cellLimit} of ${totalCells} cells` : `${totalCells} cells`;
+
+    return h(
+      "div",
+      { className: "bwv-scroll" },
+      h("div", { className: "bwv-muted", style: { marginBottom: "10px" } }, `${kernel} · ${cellSummary}`),
+      renderedCells,
+      remainingCells > 0
+        ? h(
+            "button",
+            {
+              type: "button",
+              className: "bwv-btn",
+              style: { marginTop: "var(--space-2)" },
+              onClick: showMoreCells,
+            },
+            `Show ${Math.min(remainingCells, maxCells)} more cells (${remainingCells} remaining)`,
+          )
+        : null,
     );
   };
 }
@@ -708,7 +863,7 @@ export function createArchiveView(React, icons) {
 }
 
 /** Word `.docx` preview extracting headings, paragraphs, and tables cleanly. */
-export function createDocxView(React) {
+export function createDocxView(React, { parseDocx = parseDocxPreview } = {}) {
   const h = React.createElement;
 
   return function DocxView({ bytes, fileName }) {
@@ -719,7 +874,7 @@ export function createDocxView(React) {
       let cancelled = false;
       setBlocks(null);
       setError("");
-      parseDocxPreview(bytes)
+      parseDocx(bytes)
         .then((res) => {
           if (!cancelled) setBlocks(res);
         })
@@ -733,29 +888,47 @@ export function createDocxView(React) {
 
     if (error) return h("div", { className: "bwv-error", role: "alert" }, error);
     if (!blocks) return h("div", { className: "bwv-empty" }, `Reading ${fileName}…`);
-    if (blocks.length === 0) return h("div", { className: "bwv-empty" }, "No readable text found in document.");
+    if (blocks.length === 0 && !blocks.truncated) {
+      return h("div", { className: "bwv-empty" }, "No readable text found in document.");
+    }
 
+    const isTruncated = Boolean(blocks.truncated);
     return h(
       "div",
-      { className: "bwv-scroll bwv-docx" },
-      blocks.map((block, i) => {
-        if (block.kind === "heading") {
-          const tag = `h${Math.min(4, Math.max(1, block.level || 2))}`;
-          return h(tag, { key: i }, block.text);
-        }
-        if (block.kind === "table") {
-          return h(
-            "table",
-            { key: i, className: "bwv-csv-table", style: { margin: "10px 0" } },
+      { className: "bwv-col" },
+      isTruncated
+        ? h(
+            "div",
+            { className: "bwv-subbar", role: "status" },
             h(
-              "tbody",
-              null,
-              block.rows.map((r, ri) => h("tr", { key: ri }, r.map((cell, ci) => h("td", { key: ci }, cell)))),
+              "span",
+              { className: "bwv-muted" },
+              "Preview truncated to stay responsive — open in system app to view the full document.",
             ),
-          );
-        }
-        return h("p", { key: i }, block.text);
-      }),
+          )
+        : null,
+      h(
+        "div",
+        { className: "bwv-scroll bwv-docx" },
+        blocks.map((block, i) => {
+          if (block.kind === "heading") {
+            const tag = `h${Math.min(4, Math.max(1, block.level || 2))}`;
+            return h(tag, { key: i }, block.text);
+          }
+          if (block.kind === "table") {
+            return h(
+              "table",
+              { key: i, className: "bwv-csv-table", style: { margin: "10px 0" } },
+              h(
+                "tbody",
+                null,
+                block.rows.map((r, ri) => h("tr", { key: ri }, r.map((cell, ci) => h("td", { key: ci }, cell)))),
+              ),
+            );
+          }
+          return h("p", { key: i }, block.text);
+        }),
+      ),
     );
   };
 }
@@ -791,6 +964,7 @@ export function createXlsxView(React, { CsvView }) {
     if (sheets.length === 0) return h("div", { className: "bwv-empty" }, "No worksheets found.");
 
     const current = sheets[activeIdx] || sheets[0];
+    const isTruncated = Boolean(current?.truncated || sheets.truncated);
     return h(
       "div",
       { className: "bwv-col" },
@@ -809,6 +983,17 @@ export function createXlsxView(React, { CsvView }) {
                 },
                 s.name,
               ),
+            ),
+          )
+        : null,
+      isTruncated
+        ? h(
+            "div",
+            { className: "bwv-subbar", role: "status" },
+            h(
+              "span",
+              { className: "bwv-muted" },
+              "Preview truncated to stay responsive — open in system app to view the full workbook.",
             ),
           )
         : null,

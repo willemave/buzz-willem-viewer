@@ -3,15 +3,16 @@ import {
   collectChannelFolders,
   discoverGitRepos,
   discoverWorktrees,
+  findWorktreeByRef,
   listDiffFiles,
   listRefs,
 } from "../git.js";
 import { createPatchQueue, isImmutableComparison } from "../patch-queue.js";
 import {
   canonicalizeRoots,
-  checkRootApproval,
   discoverWorkspaceRoots,
-  readApprovedLocalFile,
+  readLocalFile,
+  resolveDirCached,
   resolveSafeFilePath,
 } from "../safe-fs.js";
 import {
@@ -22,9 +23,9 @@ import {
   opaqueRepoId,
   summarizePatchFiles,
 } from "../targets.js";
-import { createApprovalCards } from "./ApprovalCard.js";
 import { createDiffWorkspace } from "./DiffWorkspace.js";
 import { UTF8_DECODER } from "./DocumentView.js";
+import { createUnresolvedRefCard } from "./UnresolvedRefCard.js";
 import { useChannelFoldersVersion, useViewerSettings } from "./hooks.js";
 import { createIcons } from "./icons.js";
 
@@ -35,7 +36,6 @@ const emptyListState = (kind, extra) => ({
   files: [],
   label: "",
   comparison: null,
-  approvalRoot: "",
   error: "",
   ...extra,
 });
@@ -68,12 +68,19 @@ export function createDiffPanel(React, deps) {
   const h = React.createElement;
   const icons = deps.icons || createIcons(React);
   const DiffWorkspace = createDiffWorkspace(React, icons);
-  const { ApprovalCard, UnresolvedRefCard } = createApprovalCards(React);
+  const UnresolvedRefCard = createUnresolvedRefCard(React);
+  const setWrapDiffLines = (next) => deps.settingsStore.update({ wrapDiffLines: next });
+  const setHideTestFiles = (next) => deps.settingsStore.update({ hideTestFiles: next });
+  const setDiffRailWidth = (next) => deps.settingsStore.update({ diffRailWidth: next });
+  const setDiffRailCollapsed = (next) => deps.settingsStore.update({ diffRailCollapsed: next });
 
   /** Handles in-memory chat ```diff / ```patch blocks with zero Git or disk overhead. */
   function ChatDiffPanel({ target, parsed, conversation, host }) {
     const { settingsStore, composerBridge, chatDiffStore } = deps;
-    const { defaultDiffStyle } = useViewerSettings(React, settingsStore);
+    const { defaultDiffStyle, wrapDiffLines, hideTestFiles, diffRailWidth, diffRailCollapsed } = useViewerSettings(
+      React,
+      settingsStore,
+    );
     const entry = React.useMemo(() => chatDiffStore.get(parsed.id) || null, [chatDiffStore, parsed.id]);
     const files = React.useMemo(() => (entry ? summarizePatchFiles(entry.patch) : []), [entry]);
     const patchesByPath = React.useMemo(() => buildStaticPatchesMap(files), [files]);
@@ -95,6 +102,14 @@ export function createDiffPanel(React, deps) {
       bodyOverride,
       patchesByPath,
       defaultDiffStyle,
+      wrapDiffLines,
+      onWrapDiffLinesChange: setWrapDiffLines,
+      hideTestFiles,
+      onHideTestFilesChange: setHideTestFiles,
+      diffRailWidth,
+      onDiffRailWidthChange: setDiffRailWidth,
+      diffRailCollapsed,
+      onDiffRailCollapsedChange: setDiffRailCollapsed,
       onOpenFile: null,
       actionError: "",
       conversation,
@@ -105,11 +120,13 @@ export function createDiffPanel(React, deps) {
 
   /** Handles local `.diff` / `.patch` files on disk. */
   function DiffFilePanel({ target, parsed, conversation, host, git }) {
-    const { ctx, settingsStore, composerBridge, repoRegistry, channelFolders } = deps;
-    const { approvedRoots, extraRoots, defaultDiffStyle } = useViewerSettings(React, settingsStore);
+    const { ctx, settingsStore, composerBridge, repoRegistry, repoIndex, channelFolders } = deps;
+    const { extraRoots, defaultDiffStyle, wrapDiffLines, hideTestFiles, diffRailWidth, diffRailCollapsed } =
+      useViewerSettings(React, settingsStore);
 
     const isAbs = isAbsoluteLocalPath(parsed.path);
     const explicitRef = parsed.ref || "";
+    const hintRef = !explicitRef ? parsed.hintRef || "" : "";
     const initialRootRef = React.useRef(null);
     if (initialRootRef.current === null) {
       initialRootRef.current = (explicitRef && repoRegistry.lookup(explicitRef)) || parsed.root || "";
@@ -124,8 +141,6 @@ export function createDiffPanel(React, deps) {
       files: [],
       label: baseName(parsed.path),
       resolvedPath: "",
-      approvalRoot: "",
-      approvalDetail: "",
       error: "",
     });
     const [activeFile, setActiveFile] = React.useState("");
@@ -134,84 +149,117 @@ export function createDiffPanel(React, deps) {
     React.useEffect(() => {
       let cancelled = false;
       setSystemOpenError("");
-      setState((prev) => ({ ...prev, kind: "loading", error: "", approvalRoot: "", resolvedPath: "" }));
+      setState((prev) => ({ ...prev, kind: "loading", error: "", resolvedPath: "" }));
 
       (async () => {
-        const { folders, repoFolders } = await collectChannelFolders({
+        const { canvasFolders, mentionedFolders, folders, repoFolders } = await collectChannelFolders({
           ctx,
           host,
           channelId: conversation.channelId,
           scope: conversation.scope,
-          approvedRoots,
           extraRoots,
           channelFolders,
         });
         let activeRoot = userSelectedRoot || initialRoot;
         let knownRoots = [];
+        let res = null;
 
         if (isAbs) {
           const canonical = await canonicalizeRoots(host, folders);
           knownRoots = canonical.map((dir) => ({ dir, label: baseName(dir) }));
           if (!cancelled) setRoots(knownRoots);
-        } else {
-          const discovered = await discoverWorkspaceRoots({
+          res = await readLocalFile({
             host,
             git,
-            folders,
-            approvedRoots,
-            extraRoots,
-            trustedRoots: repoFolders,
-            initialRoot,
-            requestedRef: explicitRef,
-            discoverWorktrees,
-            repoRegistry,
+            rawPath: parsed.path,
+            activeRoot,
+            roots: knownRoots,
           });
-          if (cancelled) return;
-          knownRoots = discovered.roots;
-          setRoots(knownRoots);
-          if (explicitRef && !userSelectedRoot) {
-            if (discovered.matchedRefDir) {
-              activeRoot = discovered.matchedRefDir;
-            } else if (!initialRoot) {
-              setState({
-                kind: "unresolved-ref",
-                files: [],
-                label: baseName(parsed.path),
-                resolvedPath: "",
-                approvalRoot: "",
-                approvalDetail: "",
-                error: "",
-              });
-              return;
+        } else {
+          // Fast path: try strict/selected root, hintRef, repoIndex, direct chat folders, and ~/.buzz
+          // before enumerating all worktrees with discoverWorkspaceRoots.
+          const isStrict = Boolean(userSelectedRoot || (explicitRef && initialRoot) || (parsed.root && initialRoot));
+          const hintDir = !isStrict && hintRef ? repoRegistry.lookup(hintRef) || "" : "";
+          const tryQuickRead = async (dir, relPath = parsed.path) => {
+            if (!dir) return null;
+            try {
+              const read = await readLocalFile({ host, git, rawPath: relPath, activeRoot: dir, roots: knownRoots });
+              activeRoot = dir;
+              return read;
+            } catch (err) {
+              if (/^Blocked\b/i.test(err?.message || String(err))) throw err;
+              return null;
             }
-          } else if (!activeRoot) {
-            activeRoot = knownRoots[0]?.dir || "";
+          };
+
+          if (isStrict) {
+            knownRoots = [activeRoot, ...folders].filter(Boolean).map((dir) => ({ dir, label: baseName(dir) }));
+            if (!cancelled) setRoots(knownRoots);
+            res = await readLocalFile({ host, git, rawPath: parsed.path, activeRoot, roots: knownRoots });
+          } else if (!explicitRef) {
+            const indexed = repoIndex?.lookup(conversation.channelId)?.resolveFile(parsed.path, { preferDir: hintDir });
+            const quickDirs = [...new Set([hintDir, ...folders].filter(Boolean))];
+            knownRoots = quickDirs.map((dir) => ({ dir, label: baseName(dir) }));
+            if (hintDir && parsed.path.includes("/")) res = await tryQuickRead(hintDir);
+            if (!res && !cancelled && indexed) res = await tryQuickRead(indexed.dir, indexed.path);
+            if (!res && !cancelled) {
+              for (const dir of quickDirs) {
+                res = await tryQuickRead(dir);
+                if (res || cancelled) break;
+              }
+            }
+            if (!res && !cancelled && host?.resolveDirectory) {
+              const buzzDir = await resolveDirCached(host, "~/.buzz", { allowMissing: true });
+              if (buzzDir && buzzDir.startsWith("/")) res = await tryQuickRead(buzzDir);
+            }
+            if (res && !cancelled && knownRoots.length > 0) setRoots(knownRoots);
+          }
+
+          if (!res && !cancelled) {
+            const discovered = await discoverWorkspaceRoots({
+              host,
+              git,
+              folders,
+              extraRoots: canvasFolders,
+              trustedRoots: repoFolders,
+              exactDiscoveryFolders: mentionedFolders,
+              initialRoot,
+              requestedRef: explicitRef,
+              discoverWorktrees,
+              findWorktreeByRef,
+              repoRegistry,
+            });
+            if (cancelled) return;
+            knownRoots = discovered.roots;
+            setRoots(knownRoots);
+            if (explicitRef && !userSelectedRoot) {
+              if (discovered.matchedRefDir) {
+                activeRoot = discovered.matchedRefDir;
+              } else if (!initialRoot) {
+                setState({
+                  kind: "unresolved-ref",
+                  files: [],
+                  label: baseName(parsed.path),
+                  resolvedPath: "",
+                  error: "",
+                });
+                return;
+              }
+            } else if (!activeRoot) {
+              activeRoot = knownRoots[0]?.dir || "";
+            }
+            res = await readLocalFile({
+              host,
+              git,
+              rawPath: parsed.path,
+              activeRoot,
+              roots: knownRoots,
+            });
           }
         }
-
-        const res = await readApprovedLocalFile({
-          host,
-          git,
-          rawPath: parsed.path,
-          activeRoot,
-          roots: knownRoots,
-          approvedRoots,
-          extraRoots,
-        });
-        if (cancelled) return;
-        if (res.status === "needs-approval") {
-          if (settingsStore.autoApprove(res.approvalRoot)) return;
-          setState((prev) => ({
-            ...prev,
-            kind: "needs-approval",
-            files: [],
-            approvalRoot: res.approvalRoot,
-            approvalDetail: res.path,
-          }));
-          return;
-        }
-        if (!isAbs && res.approvalRoot) {
-          const matched = activeRoot || res.approvalRoot;
+        if (cancelled || !res) return;
+        if (!isAbs && res.rootDir) {
+          const matched = activeRoot || res.rootDir;
           setResolvedRoot(matched);
           repoRegistry.refFor(matched);
         }
@@ -222,8 +270,6 @@ export function createDiffPanel(React, deps) {
           files: summary,
           label: baseName(parsed.path),
           resolvedPath: res.path || "",
-          approvalRoot: "",
-          approvalDetail: "",
           error: "",
         });
         setActiveFile((prev) => (summary.some((f) => f.path === prev) ? prev : summary[0]?.path || ""));
@@ -244,6 +290,7 @@ export function createDiffPanel(React, deps) {
     }, [
       isAbs,
       explicitRef,
+      hintRef,
       initialRoot,
       parsed.path,
       userSelectedRoot,
@@ -251,9 +298,9 @@ export function createDiffPanel(React, deps) {
       conversation.scope,
       host,
       git,
-      approvedRoots,
       extraRoots,
       repoRegistry,
+      repoIndex,
       channelFolders,
       settingsStore,
       ctx,
@@ -274,19 +321,9 @@ export function createDiffPanel(React, deps) {
             roots,
             onSelectRoot: (dir) => setUserSelectedRoot(dir),
           })
-        : state.kind === "needs-approval"
-          ? h(ApprovalCard, {
-              title: "Approve folder before reading",
-              message: "Approve this folder once to view diff files inside it:",
-              root: state.approvalRoot,
-              detailLabel: "Target",
-              detail: state.approvalDetail,
-              actionLabel: "Approve folder & open",
-              onApprove: () => settingsStore.approveRoot(state.approvalRoot),
-            })
-          : state.kind === "error"
-            ? h("div", { className: "bwv-error", role: "alert" }, state.error)
-            : null;
+        : state.kind === "error"
+          ? h("div", { className: "bwv-error", role: "alert" }, state.error)
+          : null;
 
     return h(DiffWorkspace, {
       headerControls: h(
@@ -321,6 +358,14 @@ export function createDiffPanel(React, deps) {
       bodyOverride,
       patchesByPath,
       defaultDiffStyle,
+      wrapDiffLines,
+      onWrapDiffLinesChange: setWrapDiffLines,
+      hideTestFiles,
+      onHideTestFilesChange: setHideTestFiles,
+      diffRailWidth,
+      onDiffRailWidthChange: setDiffRailWidth,
+      diffRailCollapsed,
+      onDiffRailCollapsedChange: setDiffRailCollapsed,
       onOpenFile: null,
       actionError: systemOpenError,
       conversation,
@@ -332,7 +377,8 @@ export function createDiffPanel(React, deps) {
   /** Handles live Git worktree comparisons backed by createPatchQueue (AbortController + LRU cache). */
   function GitDiffPanel({ target, parsed, conversation, host, git, open }) {
     const { ctx, settingsStore, composerBridge, repoRegistry, repoIndex, channelFolders } = deps;
-    const { approvedRoots, extraRoots, defaultDiffStyle } = useViewerSettings(React, settingsStore);
+    const { extraRoots, defaultDiffStyle, wrapDiffLines, hideTestFiles, diffRailWidth, diffRailCollapsed } =
+      useViewerSettings(React, settingsStore);
     const channelFoldersVersion = useChannelFoldersVersion(React, channelFolders, conversation.channelId);
 
     const explicitRef = parsed.ref || "";
@@ -421,12 +467,11 @@ export function createDiffPanel(React, deps) {
       let cancelled = false;
       setDiscovering((prev) => (worktreesCountRef.current === 0 ? true : prev));
       (async () => {
-        const { canvasFolders, repoFolders, folders } = await collectChannelFolders({
+        const { canvasFolders, mentionedFolders, repoFolders, folders } = await collectChannelFolders({
           ctx,
           host,
           channelId: conversation.channelId,
           scope: conversation.scope,
-          approvedRoots,
           extraRoots,
           channelFolders,
         });
@@ -436,12 +481,13 @@ export function createDiffPanel(React, deps) {
           host,
           git,
           folders,
-          approvedRoots,
-          extraRoots,
+          extraRoots: canvasFolders,
           trustedRoots: repoFolders,
+          exactDiscoveryFolders: mentionedFolders,
           initialRoot: initialRepo,
           requestedRef: explicitRef,
           discoverWorktrees,
+          findWorktreeByRef,
           repoRegistry,
         });
         if (cancelled) return;
@@ -468,7 +514,6 @@ export function createDiffPanel(React, deps) {
         }
 
         setWorktrees(mergedWts);
-        if (mergedWts.length > 0) repoRegistry.rememberMany(mergedWts.map((wt) => wt.dir));
 
         if (explicitRef) {
           const matched =
@@ -476,6 +521,7 @@ export function createDiffPanel(React, deps) {
             mergedWts.find((wt) => opaqueRepoId(wt.dir) === explicitRef)?.dir ||
             "";
           if (matched) {
+            repoRegistry.remember(explicitRef, matched);
             if (!userPickedRepoRef.current) setSelectedRepo(matched);
             setUnresolvedRef(false);
           } else if (!userPickedRepoRef.current) {
@@ -510,44 +556,40 @@ export function createDiffPanel(React, deps) {
       refreshTick,
       host,
       git,
-      approvedRoots,
       extraRoots,
       repoRegistry,
       channelFolders,
       ctx,
     ]);
 
-    const needsApproval = listState.kind === "needs-approval";
-
-    // Clear cached refs when host or approval policy changes so newly approved repos never reuse stale results.
+    // Clear cached refs when host changes.
     React.useEffect(() => {
       refsCacheRef.current.clear();
-    }, [git, host, approvedRoots, extraRoots]);
+    }, [git, host]);
 
-    // 2. Load git refs ONLY when mode displays ref pickers ("branch" or "range") and repo is approved.
+    // 2. Load git refs ONLY when mode displays ref pickers ("branch" or "range").
     React.useEffect(() => {
       if (!git || !selectedRepo || (mode !== "branch" && mode !== "range")) {
         setRefs([]);
         setRefsLoaded(false);
         return undefined;
       }
-      if (needsApproval) return undefined;
       let cancelled = false;
       setRefsLoaded(false);
-      checkRootApproval({ host, candidateDir: selectedRepo, approvedRoots, extraRoots })
-        .then(async (res) => {
-          if (!res.approved) return { approved: false, found: [] };
-          const cacheKey = `${res.canonical}\0${refreshTick}`;
+      resolveDirCached(host, selectedRepo)
+        .then(async (canonical) => {
+          if (!canonical) return [];
+          const cacheKey = `${canonical}\0${refreshTick}`;
           const cached = refsCacheRef.current.get(cacheKey);
-          if (cached) return { approved: true, found: cached };
-          const found = await listRefs(git, res.canonical);
+          if (cached) return cached;
+          const found = await listRefs(git, canonical);
           if (found.length > 0) {
             if (refsCacheRef.current.size > 16) refsCacheRef.current.clear();
             refsCacheRef.current.set(cacheKey, found);
           }
-          return { approved: true, found };
+          return found;
         })
-        .then(({ found }) => {
+        .then((found) => {
           if (cancelled) return;
           setRefs(found);
           setRefsLoaded(true);
@@ -564,7 +606,7 @@ export function createDiffPanel(React, deps) {
       return () => {
         cancelled = true;
       };
-    }, [git, host, selectedRepo, mode, needsApproval, refreshTick, approvedRoots, extraRoots]);
+    }, [git, host, selectedRepo, mode, refreshTick]);
 
     // Derived gates so finishing background discovery/ref-loading never cancels an already-running diff load.
     const waitForDiscovery = !selectedRepo && discovering;
@@ -579,22 +621,13 @@ export function createDiffPanel(React, deps) {
         setListState(emptyListState("unresolved-ref"));
         return undefined;
       }
-      // Avoid flashing "Working tree" when switching to Compare refs before a base ref is selected.
-      if (rangeGate !== "ready") {
-        queueRef.current.reset(null);
-        setPatchesByPath(new Map());
-        setListState(
-          emptyListState(rangeGate === "empty" ? "ready" : "loading", {
-            label: rangeGate === "empty" ? "Select a base ref to compare" : "",
-          }),
-        );
-        return undefined;
-      }
 
       let cancelled = false;
       queueRef.current.reset(null);
       setPatchesByPath(new Map());
-      setListState(emptyListState("loading"));
+      if (rangeGate === "ready" || selectedRepo) {
+        setListState(emptyListState("loading"));
+      }
 
       (async () => {
         if (!git) throw new Error("Git process access requires Buzz desktop.");
@@ -602,16 +635,21 @@ export function createDiffPanel(React, deps) {
           setListState(emptyListState("ready", { label: "No workspace repository found" }));
           return;
         }
-        const approval = await checkRootApproval({ host, candidateDir: selectedRepo, approvedRoots, extraRoots });
-        if (cancelled) return;
-        if (!approval.approved) {
-          if (settingsStore.autoApprove(approval.canonical)) return;
-          setListState(emptyListState("needs-approval", { approvalRoot: approval.canonical }));
+        // Avoid flashing "Working tree" when switching to Compare refs before a base ref is selected.
+        if (rangeGate !== "ready") {
+          setListState(
+            emptyListState(rangeGate === "empty" ? "ready" : "loading", {
+              label: rangeGate === "empty" ? "Select a base ref to compare" : "",
+            }),
+          );
           return;
         }
+        const canonical = await resolveDirCached(host, selectedRepo);
+        if (cancelled) return;
+        if (!canonical) throw new Error(`Repository folder not found: ${selectedRepo}`);
 
-        repoRegistry.refFor(approval.canonical);
-        const result = await listDiffFiles(git, approval.canonical, {
+        repoRegistry.refFor(canonical);
+        const result = await listDiffFiles(git, canonical, {
           mode,
           base: mode === "branch" || mode === "range" ? baseRef || undefined : undefined,
           head: mode === "branch" || mode === "range" ? headRef || "HEAD" : undefined,
@@ -655,10 +693,7 @@ export function createDiffPanel(React, deps) {
       refreshTick,
       host,
       git,
-      approvedRoots,
-      extraRoots,
       repoRegistry,
-      settingsStore,
       parsed.file,
       filterFiles,
     ]);
@@ -689,7 +724,7 @@ export function createDiffPanel(React, deps) {
     const canonicalDir = listState.comparison?.dir || selectedRepo;
 
     const linkForFile = React.useCallback(
-      (filePath, line) => {
+      (filePath, line, side) => {
         if (!canonicalDir) return target;
         const includeHead = mode === "range" || (mode === "branch" && headRef && headRef !== "HEAD");
         return buildDiffTarget({
@@ -697,11 +732,13 @@ export function createDiffPanel(React, deps) {
           mode,
           base: mode === "branch" || mode === "range" ? baseRef || undefined : undefined,
           head: includeHead ? headRef || undefined : undefined,
+          files: filterFiles.length > 0 ? filterFiles : undefined,
           file: filePath || undefined,
           line,
+          side,
         });
       },
-      [canonicalDir, mode, baseRef, headRef, target],
+      [canonicalDir, mode, baseRef, headRef, filterFiles, target],
     );
 
     const shareableLink = React.useMemo(() => linkForFile(currentFile?.path), [linkForFile, currentFile?.path]);
@@ -833,25 +870,17 @@ export function createDiffPanel(React, deps) {
             roots: worktrees.map((wt) => ({ dir: wt.dir, label: wt.label })),
             onSelectRoot: (dir) => selectRepoExplicitly(dir),
           })
-        : listState.kind === "needs-approval"
-          ? h(ApprovalCard, {
-              title: "Approve folder before inspecting",
-              message: "Approve this folder once to view diffs inside it:",
-              root: listState.approvalRoot,
-              actionLabel: "Approve folder & open",
-              onApprove: () => settingsStore.approveRoot(listState.approvalRoot),
-            })
-          : listState.kind === "error"
-            ? h("div", { className: "bwv-error", role: "alert" }, listState.error)
-            : !discovering && listState.kind === "ready" && listState.files.length === 0 && !selectedRepo
-              ? h(
-                  "div",
-                  { className: "bwv-empty" },
-                  repoOptions.length > 0
-                    ? "No workspace folder is configured for this chat. Pick a repository above, or add one to the channel Canvas."
-                    : "No git repositories found in this chat or in your repositories folder. Add repo paths to the channel Canvas or under Settings → Plugins → Willem Viewer.",
-                )
-              : null;
+        : listState.kind === "error"
+          ? h("div", { className: "bwv-error", role: "alert" }, listState.error)
+          : !discovering && listState.kind === "ready" && listState.files.length === 0 && !selectedRepo
+            ? h(
+                "div",
+                { className: "bwv-empty" },
+                repoOptions.length > 0
+                  ? "No workspace folder is configured for this chat. Pick a repository above, or add one to the channel Canvas."
+                  : "No git repositories found in this chat or in your repositories folder. Add repo paths to the channel Canvas or under Settings → Plugins → Willem Viewer.",
+              )
+            : null;
 
     return h(DiffWorkspace, {
       headerControls,
@@ -863,12 +892,22 @@ export function createDiffPanel(React, deps) {
       activeFile,
       onSelectFile: setActiveFile,
       initialScrollFile: parsed.file,
+      initialScrollLine: parsed.line,
+      initialScrollSide: parsed.side,
       loadingFiles: (!selectedRepo && discovering) || listState.kind === "loading",
       bodyOverride,
       patchesByPath,
       onRequestPatch: requestPatch,
       onCancelPatches: cancelPatches,
       defaultDiffStyle,
+      wrapDiffLines,
+      onWrapDiffLinesChange: setWrapDiffLines,
+      hideTestFiles,
+      onHideTestFilesChange: setHideTestFiles,
+      diffRailWidth,
+      onDiffRailWidthChange: setDiffRailWidth,
+      diffRailCollapsed,
+      onDiffRailCollapsedChange: setDiffRailCollapsed,
       onOpenFile: handleOpenFile,
       onOpenSystem: handleOpenSystem,
       actionError: systemOpenError,

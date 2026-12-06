@@ -1,6 +1,21 @@
 import { formatCommentBlock } from "../composer-bridge.js";
-import { createPierreDiffView } from "../pierre.js";
-import { createCommentKit, diffAnnotations, lineRangeLabel, renderDiffAnnotation, useComments } from "./comments.js";
+import { createPierreDiffView, findDiffLineElement } from "../pierre.js";
+import { usePersistentScroll } from "../scroll-store.js";
+import {
+  clampDiffRailWidth,
+  DEFAULT_DIFF_RAIL_WIDTH,
+  MAX_DIFF_RAIL_WIDTH,
+  MIN_DIFF_RAIL_WIDTH,
+} from "../settings.js";
+import { isTestDiffFile } from "../test-files.js";
+import {
+  conversationCommentKey,
+  createCommentKit,
+  diffAnnotations,
+  lineRangeLabel,
+  renderDiffAnnotation,
+  useComments,
+} from "./comments.js";
 import { useCopyFeedback, useDeferredFilter } from "./hooks.js";
 import { createIcons } from "./icons.js";
 
@@ -16,6 +31,36 @@ const STATUS_LETTER = Object.freeze({
   copied: "C",
   modified: "M",
 });
+
+function resolveFileStats(file, patchState) {
+  if (file.binary || patchState?.kind === "binary") {
+    return { binary: true, known: true, additions: 0, deletions: 0 };
+  }
+  if (file.untracked) {
+    if (patchState?.kind === "ready" && typeof patchState.additions === "number") {
+      return { binary: false, known: true, additions: patchState.additions, deletions: 0 };
+    }
+    return { binary: false, known: false, additions: null, deletions: null };
+  }
+  return {
+    binary: false,
+    known: true,
+    additions: file.additions || 0,
+    deletions: file.deletions || 0,
+  };
+}
+
+function formatPickerLabel(file, stats) {
+  if (stats?.binary) return `${file.path} (binary)`;
+  if (!stats?.known) return file.path;
+  return `${file.path} (+${stats.additions} -${stats.deletions})`;
+}
+
+function splitTreePath(path) {
+  const slash = path.lastIndexOf("/");
+  if (slash < 0) return { name: path, dir: "" };
+  return { name: path.slice(slash + 1), dir: path.slice(0, slash) };
+}
 
 /**
  * Pure responsive diff workspace shared by GitDiffPanel and StaticDiffPanel.
@@ -33,6 +78,7 @@ export function createDiffWorkspace(React, sharedIcons) {
     collapsed,
     patchState,
     diffStyle,
+    overflow,
     annotations,
     renderAnnotation,
     onSelectLines,
@@ -40,6 +86,7 @@ export function createDiffWorkspace(React, sharedIcons) {
     onOpenFile,
     onOpenSystem,
     onRequestPatch,
+    onPatchRendered,
     observeSection,
     registerSectionRef,
   }) {
@@ -70,9 +117,17 @@ export function createDiffWorkspace(React, sharedIcons) {
       (sel) => onSelectLines({ ...sel, filePath: file.path }),
       [onSelectLines, file.path],
     );
+    const handleRendered = React.useCallback(
+      () => onPatchRendered?.(file.path),
+      [onPatchRendered, file.path],
+    );
 
+    const stats = resolveFileStats(file, patchState);
     const displayPath = file.from ? `${file.from} → ${file.path}` : file.path;
-    const estimatedPlaceholderHeight = Math.min(520, Math.max(48, ((file.additions || 0) + (file.deletions || 0)) * 20));
+    const estimatedPlaceholderHeight = Math.min(
+      520,
+      Math.max(48, ((stats.additions || 0) + (stats.deletions || 0)) * 20),
+    );
 
     const renderBody = () => {
       if (collapsed) return null;
@@ -115,9 +170,10 @@ export function createDiffWorkspace(React, sharedIcons) {
             h(
               "span",
               { className: "bwv-grow" },
-              patchState.full
-                ? `Diff exceeds ${limitLabel} — too large to render in full.`
-                : `Large diff (> ${limitLabel}) — skipped to keep scrolling smooth.`,
+              patchState.message ||
+                (patchState.full
+                  ? `Diff exceeds ${limitLabel} — too large to render in full.`
+                  : `Large diff (> ${limitLabel}) — skipped to keep scrolling smooth.`),
             ),
             !patchState.full && onRequestPatch
               ? h(
@@ -142,16 +198,20 @@ export function createDiffWorkspace(React, sharedIcons) {
                 )
               : null,
           ),
-          showTruncatedPreview && patchState.patch ? h("pre", { className: "bwv-raw-diff" }, patchState.patch) : null,
+          showTruncatedPreview && patchState.patch
+            ? h("pre", { className: "bwv-raw-diff", "data-wrap": overflow === "wrap" ? "true" : "false" }, patchState.patch)
+            : null,
         );
       }
       return h(PierreDiffView, {
         patch: patchState.patch || "",
         filePath: file.path,
         diffStyle,
+        overflow,
         onSelectLines: handleFileLines,
         annotations,
         renderAnnotation,
+        onRendered: handleRendered,
       });
     };
 
@@ -182,14 +242,14 @@ export function createDiffWorkspace(React, sharedIcons) {
             STATUS_LETTER[file.status] || "M",
           ),
           h("span", { className: "bwv-diff-file-path" }, displayPath),
-          file.binary
+          stats.binary
             ? h("span", { className: "bwv-meta" }, "binary")
-            : file.additions > 0 || file.deletions > 0
+            : stats.known && (stats.additions > 0 || stats.deletions > 0)
               ? h(
                   "span",
                   { className: "bwv-row", style: { gap: "4px", flexShrink: 0 } },
-                  file.additions > 0 ? h("span", { className: "bwv-stat-add" }, `+${file.additions}`) : null,
-                  file.deletions > 0 ? h("span", { className: "bwv-stat-del" }, `-${file.deletions}`) : null,
+                  stats.additions > 0 ? h("span", { className: "bwv-stat-add" }, `+${stats.additions}`) : null,
+                  stats.deletions > 0 ? h("span", { className: "bwv-stat-del" }, `-${stats.deletions}`) : null,
                 )
               : null,
         ),
@@ -234,20 +294,32 @@ export function createDiffWorkspace(React, sharedIcons) {
 
   return function DiffWorkspace({
     headerControls,
+    summaryBanner,
     shareableLink,
     linkForFile,
     commentScope,
     compareLabel,
     files,
+    filesMayBeTruncated = false,
     activeFile,
     onSelectFile,
     initialScrollFile,
+    initialScrollLine,
+    initialScrollSide,
     loadingFiles,
     bodyOverride,
     patchesByPath,
     onRequestPatch,
     onCancelPatches,
     defaultDiffStyle,
+    wrapDiffLines = false,
+    onWrapDiffLinesChange = null,
+    hideTestFiles = false,
+    onHideTestFilesChange = null,
+    diffRailWidth = DEFAULT_DIFF_RAIL_WIDTH,
+    onDiffRailWidthChange = null,
+    diffRailCollapsed = false,
+    onDiffRailCollapsedChange = null,
     onOpenFile,
     onOpenSystem,
     actionError,
@@ -256,16 +328,24 @@ export function createDiffWorkspace(React, sharedIcons) {
     host,
   }) {
     const panelRef = React.useRef(null);
+    const railRef = React.useRef(null);
     const scrollRef = React.useRef(null);
     const stackRef = React.useRef(null);
     const fileRefs = React.useRef(new Map());
     const scrollRafRef = React.useRef(0);
+    const dragCleanupRef = React.useRef(null);
     const pendingScrollRef = React.useRef(null);
     const scrolledInitialRef = React.useRef("");
     const prevAnnotationsByFileRef = React.useRef(new Map());
     // 0: narrow (<760), 1: split (760..879), 2: split + docked rail (>=880)
     const [widthBucket, setWidthBucket] = React.useState(0);
     const [styleOverride, setStyleOverride] = React.useState(null);
+    const [localWrapLines, setLocalWrapLines] = React.useState(Boolean(wrapDiffLines));
+    const [localHideTests, setLocalHideTests] = React.useState(Boolean(hideTestFiles));
+    const [localRailWidth, setLocalRailWidth] = React.useState(() => clampDiffRailWidth(diffRailWidth));
+    const [dragRailWidth, setDragRailWidth] = React.useState(null);
+    const [localRailCollapsed, setLocalRailCollapsed] = React.useState(Boolean(diffRailCollapsed));
+    const [dismissedAnchor, setDismissedAnchor] = React.useState("");
     const [drawerOpen, setDrawerOpen] = React.useState(false);
     const [treeQuery, setTreeQuery] = React.useState("");
     const deferredTreeQuery = useDeferredFilter(React, treeQuery);
@@ -294,6 +374,7 @@ export function createDiffWorkspace(React, sharedIcons) {
     React.useEffect(
       () => () => {
         if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
+        dragCleanupRef.current?.();
       },
       [],
     );
@@ -301,6 +382,7 @@ export function createDiffWorkspace(React, sharedIcons) {
     // Reset collapse state when switching to a different repo/comparison so new diffs open expanded.
     React.useEffect(() => {
       setCollapsedPaths(new Set());
+      setDismissedAnchor("");
       pendingScrollRef.current = null;
     }, [commentScope]);
 
@@ -347,28 +429,81 @@ export function createDiffWorkspace(React, sharedIcons) {
       };
     }, []);
 
-    const alignScrollTarget = React.useCallback((path) => {
+    const alignScrollTarget = React.useCallback((path, line, side) => {
       const scroller = scrollRef.current;
       const targetEl = fileRefs.current.get(path);
-      if (!scroller || !targetEl) return;
+      if (!scroller || !targetEl) return false;
+      const lineEl = line ? findDiffLineElement(targetEl, line, side) : null;
+      if (lineEl) {
+        const offset = Math.floor((scroller.clientHeight || 0) / 3);
+        const top =
+          lineEl.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop - offset;
+        scroller.scrollTop = Math.max(0, top);
+        return true;
+      }
       const top =
         targetEl.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
       scroller.scrollTop = Math.max(0, top);
+      return !line;
     }, []);
 
     const scrollFileIntoView = React.useCallback(
-      (path) => {
-        pendingScrollRef.current = { path, until: Date.now() + 2500 };
+      (path, line, side) => {
+        pendingScrollRef.current = { path, line: line || 0, side: side || "additions", until: Date.now() + 3000 };
         if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
         scrollRafRef.current = requestAnimationFrame(() => {
           scrollRafRef.current = 0;
-          alignScrollTarget(path);
+          alignScrollTarget(path, line, side);
         });
       },
       [alignScrollTarget],
     );
 
-    // Keep jumped-to file pinned in view while earlier patches expand above it in WKWebView,
+    const handlePatchRendered = React.useCallback(
+      (path) => {
+        const pending = pendingScrollRef.current;
+        if (!pending || pending.path !== path) return;
+        if (Date.now() > pending.until) {
+          pendingScrollRef.current = null;
+          return;
+        }
+        if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = requestAnimationFrame(() => {
+          scrollRafRef.current = 0;
+          alignScrollTarget(pending.path, pending.line, pending.side);
+        });
+      },
+      [alignScrollTarget],
+    );
+
+    const effectiveHideTests = onHideTestFilesChange ? Boolean(hideTestFiles) : localHideTests;
+    const pinnedAnchorFile = initialScrollFile && dismissedAnchor !== initialScrollFile ? initialScrollFile : "";
+    const toggleHideTests = React.useCallback(() => {
+      setDismissedAnchor(initialScrollFile || "");
+      const next = !effectiveHideTests;
+      if (onHideTestFilesChange) onHideTestFilesChange(next);
+      else setLocalHideTests(next);
+    }, [effectiveHideTests, initialScrollFile, onHideTestFilesChange]);
+
+    const { visibleFiles, testFileCount, hiddenTestPaths } = React.useMemo(() => {
+      let count = 0;
+      const hidden = [];
+      const visible = [];
+      for (const file of files) {
+        const isTest = isTestDiffFile(file);
+        if (isTest) count += 1;
+        if (effectiveHideTests && isTest && file.path !== pinnedAnchorFile) hidden.push(file.path);
+        else visible.push(file);
+      }
+      return { visibleFiles: visible, testFileCount: count, hiddenTestPaths: hidden };
+    }, [files, effectiveHideTests, pinnedAnchorFile]);
+    const hiddenTestCount = hiddenTestPaths.length;
+
+    React.useEffect(() => {
+      if (hiddenTestPaths.length > 0) onCancelPatches?.(hiddenTestPaths);
+    }, [hiddenTestPaths, onCancelPatches]);
+
+    // Keep jumped-to file/line pinned in view while earlier patches expand above it in WKWebView,
     // releasing immediately if the user starts scrolling manually.
     React.useEffect(() => {
       const scroller = scrollRef.current;
@@ -389,7 +524,7 @@ export function createDiffWorkspace(React, sharedIcons) {
                 pendingScrollRef.current = null;
                 return;
               }
-              alignScrollTarget(pending.path);
+              alignScrollTarget(pending.path, pending.line, pending.side);
             })
           : null;
       if (stack) ro?.observe(stack);
@@ -399,24 +534,34 @@ export function createDiffWorkspace(React, sharedIcons) {
         scroller.removeEventListener("touchstart", clearPending);
         ro?.disconnect();
       };
-    }, [alignScrollTarget, files.length, loadingFiles, bodyOverride]);
+    }, [alignScrollTarget, visibleFiles.length, loadingFiles, bodyOverride]);
 
-    // Jump directly to a deep-linked ?file=... section once when the panel opens.
+    // Jump directly to a deep-linked ?file=...&line=... section once when the panel opens.
     React.useEffect(() => {
-      if (!initialScrollFile || loadingFiles || bodyOverride || files.length === 0) return;
-      if (scrolledInitialRef.current === initialScrollFile) return;
-      const match = files.find((f) => f.path === initialScrollFile);
+      if (!initialScrollFile || loadingFiles || bodyOverride || visibleFiles.length === 0) return;
+      const anchorKey = `${initialScrollFile}:${initialScrollLine || ""}:${initialScrollSide || ""}`;
+      if (scrolledInitialRef.current === anchorKey) return;
+      const match = visibleFiles.find((f) => f.path === initialScrollFile);
       if (!match) return;
-      scrolledInitialRef.current = initialScrollFile;
+      scrolledInitialRef.current = anchorKey;
       if (!match.binary) onRequestPatch?.(match, { priority: true });
-      scrollFileIntoView(initialScrollFile);
-    }, [bodyOverride, files, initialScrollFile, loadingFiles, onRequestPatch, scrollFileIntoView]);
+      scrollFileIntoView(initialScrollFile, initialScrollLine, initialScrollSide);
+    }, [
+      bodyOverride,
+      visibleFiles,
+      initialScrollFile,
+      initialScrollLine,
+      initialScrollSide,
+      loadingFiles,
+      onRequestPatch,
+      scrollFileIntoView,
+    ]);
 
     const currentIndex = Math.max(
       0,
-      files.findIndex((f) => f.path === activeFile),
+      visibleFiles.findIndex((f) => f.path === activeFile),
     );
-    const currentFile = files[currentIndex];
+    const currentFile = visibleFiles[currentIndex];
 
     const effectiveDiffStyle =
       styleOverride ||
@@ -425,26 +570,133 @@ export function createDiffWorkspace(React, sharedIcons) {
         : widthBucket >= 1
           ? "split"
           : "unified");
-    const dockRail = widthBucket >= 2 && files.length > 1;
+    const effectiveWrapLines = onWrapDiffLinesChange ? Boolean(wrapDiffLines) : localWrapLines;
+    const effectiveOverflow = effectiveWrapLines ? "wrap" : "scroll";
+    const toggleWrapLines = () => {
+      const next = !effectiveWrapLines;
+      if (onWrapDiffLinesChange) onWrapDiffLinesChange(next);
+      else setLocalWrapLines(next);
+    };
+    const effectiveRailCollapsed = onDiffRailCollapsedChange ? Boolean(diffRailCollapsed) : localRailCollapsed;
+    const toggleRailCollapsed = () => {
+      const next = !effectiveRailCollapsed;
+      if (onDiffRailCollapsedChange) onDiffRailCollapsedChange(next);
+      else setLocalRailCollapsed(next);
+    };
+    const savedRailWidth = onDiffRailWidthChange ? clampDiffRailWidth(diffRailWidth) : localRailWidth;
+    const currentRailWidth = dragRailWidth ?? savedRailWidth;
+    const commitRailWidth = React.useCallback(
+      (nextWidth) => {
+        const clamped = clampDiffRailWidth(nextWidth);
+        if (onDiffRailWidthChange) onDiffRailWidthChange(clamped);
+        else setLocalRailWidth(clamped);
+      },
+      [onDiffRailWidthChange],
+    );
+
+    const startRailResize = React.useCallback(
+      (event) => {
+        if (event.pointerType === "mouse" && event.button !== 0) return;
+        event.preventDefault();
+        dragCleanupRef.current?.();
+        const doc = event.currentTarget?.ownerDocument || document;
+        const win = doc.defaultView || window;
+        const startX = event.clientX;
+        const measured = railRef.current?.getBoundingClientRect().width;
+        const startWidth = Number.isFinite(measured) && measured > 0 ? measured : currentRailWidth;
+        const panelWidth = panelRef.current?.clientWidth || 1000;
+        const maxWidth = Math.min(MAX_DIFF_RAIL_WIDTH, Math.max(MIN_DIFF_RAIL_WIDTH, Math.floor(panelWidth * 0.55)));
+        const clampLive = (w) => Math.min(maxWidth, Math.max(MIN_DIFF_RAIL_WIDTH, Math.round(w)));
+        let latestWidth = clampLive(startWidth);
+        setDragRailWidth(latestWidth);
+
+        const prevCursor = doc.body?.style.cursor || "";
+        const prevUserSelect = doc.body?.style.userSelect || "";
+        if (doc.body) {
+          doc.body.style.cursor = "col-resize";
+          doc.body.style.userSelect = "none";
+        }
+        const onMove = (moveEvent) => {
+          latestWidth = clampLive(startWidth + (moveEvent.clientX - startX));
+          setDragRailWidth(latestWidth);
+        };
+        const cleanup = () => {
+          win.removeEventListener("pointermove", onMove);
+          win.removeEventListener("pointerup", onEnd);
+          win.removeEventListener("pointercancel", onEnd);
+          if (doc.body) {
+            doc.body.style.cursor = prevCursor;
+            doc.body.style.userSelect = prevUserSelect;
+          }
+          if (dragCleanupRef.current === cleanup) dragCleanupRef.current = null;
+        };
+        const onEnd = () => {
+          cleanup();
+          setDragRailWidth(null);
+          commitRailWidth(latestWidth);
+        };
+        dragCleanupRef.current = cleanup;
+        win.addEventListener("pointermove", onMove);
+        win.addEventListener("pointerup", onEnd);
+        win.addEventListener("pointercancel", onEnd);
+      },
+      [commitRailWidth, currentRailWidth],
+    );
+
+    const handleRailKeyDown = React.useCallback(
+      (event) => {
+        if (event.key === "ArrowLeft") {
+          event.preventDefault();
+          commitRailWidth(currentRailWidth - 20);
+        } else if (event.key === "ArrowRight") {
+          event.preventDefault();
+          commitRailWidth(currentRailWidth + 20);
+        } else if (event.key === "Home") {
+          event.preventDefault();
+          commitRailWidth(MIN_DIFF_RAIL_WIDTH);
+        } else if (event.key === "End") {
+          event.preventDefault();
+          commitRailWidth(MAX_DIFF_RAIL_WIDTH);
+        }
+      },
+      [commitRailWidth, currentRailWidth],
+    );
+
+    const canDockRail = widthBucket >= 2 && visibleFiles.length > 1;
+    const dockRail = canDockRail && !effectiveRailCollapsed;
+
+    const statsByPath = React.useMemo(() => {
+      const map = new Map();
+      for (const f of visibleFiles) {
+        map.set(f.path, resolveFileStats(f, patchesByPath?.get(f.path)));
+      }
+      return map;
+    }, [visibleFiles, patchesByPath]);
 
     const totals = React.useMemo(() => {
       let add = 0;
       let del = 0;
-      for (const f of files) {
-        add += f.additions || 0;
-        del += f.deletions || 0;
+      let partial = false;
+      for (const f of visibleFiles) {
+        const stats = statsByPath.get(f.path);
+        if (!stats || !stats.known) {
+          partial = true;
+          continue;
+        }
+        add += stats.additions;
+        del += stats.deletions;
       }
-      return { add, del };
-    }, [files]);
+      return { add, del, partial };
+    }, [visibleFiles, statsByPath]);
 
     const filteredFiles = React.useMemo(() => {
       const q = deferredTreeQuery.toLowerCase();
-      if (!q) return files;
-      return files.filter((f) => f.path.toLowerCase().includes(q));
-    }, [files, deferredTreeQuery]);
+      if (!q) return visibleFiles;
+      return visibleFiles.filter((f) => f.path.toLowerCase().includes(q));
+    }, [visibleFiles, deferredTreeQuery]);
 
-    const allExpanded = files.length === 0 || files.every((f) => !collapsedPaths.has(f.path));
-    const allCollapsed = files.length > 0 && files.every((f) => collapsedPaths.has(f.path));
+    const allExpanded = visibleFiles.length === 0 || visibleFiles.every((f) => !collapsedPaths.has(f.path));
+    const allCollapsed = visibleFiles.length > 0 && visibleFiles.every((f) => collapsedPaths.has(f.path));
 
     const toggleFile = React.useCallback(
       (path) => {
@@ -466,15 +718,15 @@ export function createDiffWorkspace(React, sharedIcons) {
     }, []);
 
     const collapseAll = React.useCallback(() => {
-      const allPaths = files.map((f) => f.path);
+      const allPaths = visibleFiles.map((f) => f.path);
       onCancelPatches?.(allPaths);
       setCollapsedPaths(new Set(allPaths));
-    }, [files, onCancelPatches]);
+    }, [visibleFiles, onCancelPatches]);
 
     const jumpToFile = React.useCallback(
       (path) => {
         onSelectFile(path);
-        const match = files.find((f) => f.path === path);
+        const match = visibleFiles.find((f) => f.path === path);
         if (match && !match.binary && !patchesByPathRef.current?.get(path)) {
           onRequestPatch?.(match, { priority: true });
         }
@@ -486,13 +738,67 @@ export function createDiffWorkspace(React, sharedIcons) {
         });
         scrollFileIntoView(path);
       },
-      [files, onRequestPatch, onSelectFile, scrollFileIntoView],
+      [visibleFiles, onRequestPatch, onSelectFile, scrollFileIntoView],
     );
 
     const handleCopyLink = () => shareableLink && copyLink(host, `[View diff](${shareableLink})`);
 
-    // Scope comments to the whole comparison so reviewers can comment across multiple files at once.
-    const commentKey = `diff:${commentScope || shareableLink || compareLabel}`;
+    // Scope comments to the conversation and comparison so reviewers can comment across multiple files without leaking across chats.
+    const commentKey = conversationCommentKey(conversation, `diff:${commentScope || shareableLink || compareLabel}`);
+    const visibleFilesRef = React.useRef(visibleFiles);
+    visibleFilesRef.current = visibleFiles;
+
+    const readDiffScrollAnchor = React.useCallback((el) => {
+      if (!el) return null;
+      const scrollerTop = el.getBoundingClientRect().top;
+      let chosen = null;
+      for (const file of visibleFilesRef.current) {
+        const section = fileRefs.current.get(file.path);
+        if (!section) continue;
+        const rect = section.getBoundingClientRect();
+        if (rect.top <= scrollerTop + 4) {
+          chosen = { anchorPath: file.path, anchorOffset: Math.max(0, scrollerTop - rect.top) };
+        } else {
+          if (!chosen) chosen = { anchorPath: file.path, anchorOffset: 0 };
+          break;
+        }
+      }
+      return chosen;
+    }, []);
+
+    const applyDiffScrollAnchor = React.useCallback((el, entry) => {
+      if (!el || !entry?.anchorPath) return false;
+      const match = visibleFilesRef.current.find((f) => f.path === entry.anchorPath);
+      const section = match ? fileRefs.current.get(match.path) : null;
+      if (!match || !section) return false;
+      if (!match.binary && !patchesByPathRef.current?.get(match.path)) {
+        onRequestPatchRef.current?.(match, { priority: true });
+      }
+      const targetTop =
+        section.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop + (entry.anchorOffset || 0);
+      el.scrollTop = Math.max(0, targetTop);
+      el.scrollLeft = Math.max(0, entry.left || 0);
+      const patchState = patchesByPathRef.current?.get(match.path);
+      return match.binary || patchState?.kind === "ready" || patchState?.kind === "truncated" ? true : "pending";
+    }, []);
+
+    usePersistentScroll(React, {
+      containerRef: scrollRef,
+      settleRef: stackRef,
+      scrollKey: `diff:${commentKey}`,
+      enabled: !loadingFiles && !bodyOverride && visibleFiles.length > 0,
+      restoreOnMount: !initialScrollFile,
+      readAnchor: readDiffScrollAnchor,
+      applyAnchor: applyDiffScrollAnchor,
+    });
+
+    usePersistentScroll(React, {
+      containerRef: railRef,
+      selector: ".bwv-tree-list",
+      scrollKey: `diff-rail:${commentKey}`,
+      enabled: dockRail,
+    });
+
     const { store: commentStore, comments, activeId } = useComments(React, commentKey);
     const handleSelectLines = React.useCallback(
       (sel) => {
@@ -552,7 +858,7 @@ export function createDiffWorkspace(React, sharedIcons) {
           formatCommentBlock({
             kind: "diff",
             title: compareLabel,
-            url: linkForFile ? linkForFile(comment.filePath, comment.lines?.[0]) : shareableLink,
+            url: linkForFile ? linkForFile(comment.filePath, comment.lines?.[0], comment.side) : shareableLink,
             filePath: comment.filePath,
             lineRange: lineRangeLabel(comment.lines),
             quote: comment.quote?.exact,
@@ -564,16 +870,21 @@ export function createDiffWorkspace(React, sharedIcons) {
         scope: conversation.scope,
         channelId: conversation.channelId,
         threadRootId: conversation.threadRootId,
+        explicitThread: Boolean(conversation.explicitThread),
         text,
         host,
       });
       return Boolean(result.ok);
     };
 
-    const renderFileTree = (className) =>
+    const renderFileTree = (className, isDocked) =>
       h(
         "aside",
-        { className },
+        {
+          ref: isDocked ? railRef : undefined,
+          className,
+          style: isDocked ? { width: `${currentRailWidth}px` } : undefined,
+        },
         h(
           "div",
           { className: "bwv-tree-search" },
@@ -581,7 +892,7 @@ export function createDiffWorkspace(React, sharedIcons) {
             type: "search",
             className: "bwv-input",
             style: { width: "100%", boxSizing: "border-box" },
-            placeholder: `Filter ${files.length} files…`,
+            placeholder: filesMayBeTruncated ? `Filter ${visibleFiles.length} shown files…` : `Filter ${visibleFiles.length} files…`,
             value: treeQuery,
             onChange: (e) => setTreeQuery(e.target.value),
           }),
@@ -589,8 +900,10 @@ export function createDiffWorkspace(React, sharedIcons) {
         h(
           "div",
           { className: "bwv-tree-list" },
-          filteredFiles.map((f) =>
-            h(
+          filteredFiles.map((f) => {
+            const stats = statsByPath.get(f.path);
+            const { name, dir } = splitTreePath(f.path);
+            return h(
               "button",
               {
                 key: f.path,
@@ -605,20 +918,27 @@ export function createDiffWorkspace(React, sharedIcons) {
               },
               h(
                 "span",
-                { className: `bwv-status-badge bwv-status-${f.status}` },
+                { className: `bwv-status-badge bwv-status-${f.status}`, style: { marginTop: "1px" } },
                 STATUS_LETTER[f.status] || "M",
               ),
-              h("span", { className: "bwv-tree-path" }, f.path),
-              !f.binary && (f.additions > 0 || f.deletions > 0)
-                ? h(
-                    "span",
-                    { className: "bwv-row", style: { gap: "3px", flexShrink: 0 } },
-                    f.additions > 0 ? h("span", { className: "bwv-stat-add" }, `+${f.additions}`) : null,
-                    f.deletions > 0 ? h("span", { className: "bwv-stat-del" }, `-${f.deletions}`) : null,
-                  )
-                : null,
-            ),
-          ),
+              h(
+                "span",
+                { className: "bwv-tree-file" },
+                h("span", { className: "bwv-tree-name" }, name),
+                dir ? h("span", { className: "bwv-tree-dir" }, `\u200E${dir}\u200E`) : null,
+              ),
+              stats?.binary
+                ? h("span", { className: "bwv-meta" }, "binary")
+                : stats?.known && (stats.additions > 0 || stats.deletions > 0)
+                  ? h(
+                      "span",
+                      { className: "bwv-row", style: { gap: "3px", flexShrink: 0, marginTop: "2px" } },
+                      stats.additions > 0 ? h("span", { className: "bwv-stat-add" }, `+${stats.additions}`) : null,
+                      stats.deletions > 0 ? h("span", { className: "bwv-stat-del" }, `-${stats.deletions}`) : null,
+                    )
+                  : null,
+            );
+          }),
         ),
       );
 
@@ -628,10 +948,30 @@ export function createDiffWorkspace(React, sharedIcons) {
       if (files.length === 0) {
         return h("div", { className: "bwv-empty" }, `No changed files in ${compareLabel || "this comparison"}.`);
       }
+      if (visibleFiles.length === 0 && hiddenTestCount > 0) {
+        return h(
+          "div",
+          { className: "bwv-empty bwv-row", style: { flexWrap: "wrap", gap: "10px" } },
+          h(
+            "span",
+            null,
+            `All ${hiddenTestCount} changed ${hiddenTestCount === 1 ? "file is a test file" : "files are test files"}.`,
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              className: "bwv-btn",
+              onClick: toggleHideTests,
+            },
+            hiddenTestCount === 1 ? "Show test file" : `Show ${hiddenTestCount} test files`,
+          ),
+        );
+      }
       return h(
         "div",
         { ref: stackRef, className: "bwv-diff-stack" },
-        files.map((file, index) =>
+        visibleFiles.map((file, index) =>
           h(DiffFileSection, {
             key: file.path,
             file,
@@ -639,6 +979,7 @@ export function createDiffWorkspace(React, sharedIcons) {
             collapsed: collapsedPaths.has(file.path),
             patchState: patchesByPath?.get(file.path) || null,
             diffStyle: effectiveDiffStyle,
+            overflow: effectiveOverflow,
             annotations: annotationsByFile.get(file.path) || EMPTY_ANNOTATIONS,
             renderAnnotation,
             onSelectLines: handleSelectLines,
@@ -646,12 +987,27 @@ export function createDiffWorkspace(React, sharedIcons) {
             onOpenFile,
             onOpenSystem,
             onRequestPatch,
+            onPatchRendered: handlePatchRendered,
             observeSection,
             registerSectionRef,
           }),
         ),
       );
     };
+
+    const hideTestsLabel =
+      effectiveHideTests && hiddenTestCount > 0
+        ? `${hiddenTestCount} ${hiddenTestCount === 1 ? "test" : "tests"} hidden`
+        : "Hide tests";
+    const hideTestsTitle = effectiveHideTests
+      ? hiddenTestCount > 0
+        ? `Show ${hiddenTestCount} hidden test ${hiddenTestCount === 1 ? "file" : "files"}`
+        : testFileCount > 0
+          ? "Showing linked test file — click to show all test files"
+          : "Hiding test files (none in this diff) — click to show"
+      : testFileCount > 0
+        ? `Hide ${testFileCount} test ${testFileCount === 1 ? "file" : "files"}`
+        : "Hide test files in diffs";
 
     return h(
       "div",
@@ -680,18 +1036,26 @@ export function createDiffWorkspace(React, sharedIcons) {
         h(
           "div",
           { className: "bwv-row bwv-grow" },
-          !dockRail && files.length > 0
+          visibleFiles.length > 0
             ? h(
                 "button",
                 {
                   type: "button",
-                  className: `bwv-btn ${drawerOpen ? "bwv-btn-active" : ""}`,
-                  onClick: () => setDrawerOpen((v) => !v),
+                  className: `bwv-btn ${(canDockRail ? dockRail : drawerOpen) ? "bwv-btn-active" : ""}`,
+                  "aria-pressed": canDockRail ? dockRail : drawerOpen,
+                  title: canDockRail
+                    ? dockRail
+                      ? "Hide file list rail"
+                      : "Show file list rail"
+                    : drawerOpen
+                      ? "Close file list"
+                      : "Open file list",
+                  onClick: () => (canDockRail ? toggleRailCollapsed() : setDrawerOpen((v) => !v)),
                 },
-                `Files (${files.length})`,
+                filesMayBeTruncated ? `Files (${visibleFiles.length} shown)` : `Files (${visibleFiles.length})`,
               )
             : null,
-          files.length > 0
+          visibleFiles.length > 0
             ? h(
                 "select",
                 {
@@ -700,12 +1064,22 @@ export function createDiffWorkspace(React, sharedIcons) {
                   value: currentFile?.path || "",
                   onChange: (e) => jumpToFile(e.target.value),
                 },
-                files.map((f) =>
-                  h("option", { key: f.path, value: f.path }, `${f.path} (+${f.additions} -${f.deletions})`),
+                visibleFiles.map((f) =>
+                  h("option", { key: f.path, value: f.path }, formatPickerLabel(f, statsByPath.get(f.path))),
                 ),
               )
-            : h("span", { className: "bwv-muted" }, loadingFiles ? "Scanning changes…" : "Clean — 0 changed files"),
-          files.length > 1
+            : h(
+                "span",
+                { className: "bwv-muted" },
+                loadingFiles
+                  ? "Scanning changes…"
+                  : bodyOverride
+                    ? compareLabel || "Diff unavailable"
+                    : hiddenTestCount > 0
+                      ? `${hiddenTestCount} test ${hiddenTestCount === 1 ? "file" : "files"} hidden`
+                      : "Clean — 0 changed files",
+              ),
+          visibleFiles.length > 1
             ? h(
                 React.Fragment,
                 null,
@@ -715,7 +1089,7 @@ export function createDiffWorkspace(React, sharedIcons) {
                     type: "button",
                     className: "bwv-btn",
                     disabled: currentIndex <= 0,
-                    onClick: () => jumpToFile(files[currentIndex - 1].path),
+                    onClick: () => jumpToFile(visibleFiles[currentIndex - 1].path),
                     "aria-label": "Previous file",
                   },
                   "‹",
@@ -725,8 +1099,8 @@ export function createDiffWorkspace(React, sharedIcons) {
                   {
                     type: "button",
                     className: "bwv-btn",
-                    disabled: currentIndex >= files.length - 1,
-                    onClick: () => jumpToFile(files[currentIndex + 1].path),
+                    disabled: currentIndex >= visibleFiles.length - 1,
+                    onClick: () => jumpToFile(visibleFiles[currentIndex + 1].path),
                     "aria-label": "Next file",
                   },
                   "›",
@@ -736,20 +1110,34 @@ export function createDiffWorkspace(React, sharedIcons) {
         ),
         h(
           "div",
-          { className: "bwv-row" },
-          files.length > 0
+          { className: "bwv-row bwv-diff-toolbar-actions" },
+          visibleFiles.length > 0
             ? h(
                 "span",
-                { className: "bwv-row", style: { gap: "4px" } },
+                {
+                  className: "bwv-row bwv-diff-toolbar-stats",
+                  title:
+                    filesMayBeTruncated && totals.partial
+                      ? "Line totals are partial (displayed files only; some untracked files are uncounted)"
+                      : totals.partial
+                        ? "Line totals exclude unloaded, failed, or truncated untracked files"
+                        : filesMayBeTruncated
+                          ? "Line totals for displayed files only"
+                          : undefined,
+                },
                 h("span", { className: "bwv-stat-add" }, `+${totals.add}`),
                 h("span", { className: "bwv-stat-del" }, `-${totals.del}`),
+                totals.partial
+                  ? h("span", { className: "bwv-muted" }, "(partial)")
+                  : filesMayBeTruncated
+                    ? h("span", { className: "bwv-muted" }, "(shown)")
+                    : null,
               )
             : null,
-          files.length > 0
+          visibleFiles.length > 0
             ? h(
                 React.Fragment,
                 null,
-                h("span", { className: "bwv-sep", "aria-hidden": "true" }),
                 h(
                   "button",
                   {
@@ -759,7 +1147,7 @@ export function createDiffWorkspace(React, sharedIcons) {
                     onClick: expandAll,
                     title: "Expand all changed files",
                   },
-                  files.length > 1 ? "Expand all" : "Expand",
+                  visibleFiles.length > 1 ? "Expand all" : "Expand",
                 ),
                 h(
                   "button",
@@ -770,10 +1158,32 @@ export function createDiffWorkspace(React, sharedIcons) {
                     onClick: collapseAll,
                     title: "Collapse all changed files",
                   },
-                  files.length > 1 ? "Collapse all" : "Collapse",
+                  visibleFiles.length > 1 ? "Collapse all" : "Collapse",
                 ),
               )
             : null,
+          h(
+            "button",
+            {
+              type: "button",
+              className: `bwv-btn ${effectiveHideTests ? "bwv-btn-active" : "bwv-btn-ghost"}`,
+              "aria-pressed": effectiveHideTests,
+              onClick: toggleHideTests,
+              title: hideTestsTitle,
+            },
+            hideTestsLabel,
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              className: `bwv-btn ${effectiveWrapLines ? "bwv-btn-active" : "bwv-btn-ghost"}`,
+              "aria-pressed": effectiveWrapLines,
+              onClick: toggleWrapLines,
+              title: effectiveWrapLines ? "Disable line wrapping" : "Wrap long lines",
+            },
+            "Wrap",
+          ),
           h(
             "div",
             { className: "bwv-segmented", role: "tablist", "aria-label": "Diff layout" },
@@ -808,12 +1218,29 @@ export function createDiffWorkspace(React, sharedIcons) {
       h(
         "div",
         { className: "bwv-body" },
-        dockRail ? renderFileTree("bwv-tree-rail") : null,
-        !dockRail && drawerOpen && files.length > 0 ? renderFileTree("bwv-tree-drawer") : null,
+        dockRail ? renderFileTree("bwv-tree-rail", true) : null,
+        dockRail
+          ? h("div", {
+              className: "bwv-rail-resizer",
+              role: "separator",
+              "aria-orientation": "vertical",
+              "aria-label": "Resize file list",
+              "aria-valuemin": MIN_DIFF_RAIL_WIDTH,
+              "aria-valuemax": MAX_DIFF_RAIL_WIDTH,
+              "aria-valuenow": currentRailWidth,
+              "data-resizing": dragRailWidth !== null ? "true" : "false",
+              tabIndex: 0,
+              title: "Drag to resize file list · Double-click to reset",
+              onPointerDown: startRailResize,
+              onDoubleClick: () => commitRailWidth(DEFAULT_DIFF_RAIL_WIDTH),
+              onKeyDown: handleRailKeyDown,
+            })
+          : null,
+        !canDockRail && drawerOpen && visibleFiles.length > 0 ? renderFileTree("bwv-tree-drawer", false) : null,
         h(
           CommentSurface,
           { fileKey: commentKey, mode: "diff", send: sendDiffComments },
-          h("div", { ref: scrollRef, className: "bwv-scroll bwv-scroll-flush" }, renderMainBody()),
+          h("div", { ref: scrollRef, className: "bwv-scroll bwv-scroll-flush" }, summaryBanner, renderMainBody()),
         ),
       ),
       h(CommentSummary, { fileKey: commentKey, send: sendDiffComments }),
