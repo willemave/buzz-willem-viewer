@@ -1104,6 +1104,8 @@ test("built plugin.js: loads cleanly as ESM and registers all Buzz contributions
   assert.equal(browserPanel.order, 100);
   assert.equal(browserPanel.inline, false);
   assert.equal(browserPanel.matches("https://diffs.com"), true);
+  // GitHub comment links that Buzz's GitHub panel declines open in the signed-in system browser.
+  assert.equal(browserPanel.matches("https://github.com/acme/private/pull/7#discussion_r123"), false);
   const report = "https://reports.example.com/sites/report/?v=2#results";
   assert.equal(browserPanel.matches(report), true);
   assert.equal(viewerPanel.matches(buildBrowserTarget(report)), true);
