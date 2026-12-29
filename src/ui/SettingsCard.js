@@ -38,7 +38,7 @@ export function createSettingsCard(React, settingsStore) {
       toggleRow(
         "openWebLinksInViewer",
         "Open web links in side browser",
-        "Opens ordinary http(s) chat links in the native Wry side panel (Docs and GitHub keep their own panels).",
+        "Opens HTTPS and loopback HTTP chat links in the native Wry side panel (Docs and GitHub keep their own panels).",
       ),
       h(
         "label",

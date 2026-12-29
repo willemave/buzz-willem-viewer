@@ -9,27 +9,33 @@ import { createIcons } from "./icons.js";
 
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
-function isSafeAttachmentSource(raw) {
-  if (typeof raw !== "string") return false;
-  const value = raw.trim();
-  if (!value) return false;
-  if (value.startsWith("/") && !value.startsWith("//")) return true;
+// Mirrors Buzz's native media source and browser relay routes (attachment-source.ts).
+export function attachmentPreviewUrl(source, pageUrl = globalThis.location?.href) {
+  if (typeof source !== "string" || !source) return null;
   try {
-    const parsed = new URL(value);
-    if (parsed.username || parsed.password) return false;
-    if (parsed.protocol === "buzz-media:" || parsed.protocol === "blob:") return true;
-    if (parsed.protocol === "https:") return true;
-    if (
-      parsed.protocol === "http:" &&
-      (parsed.hostname === "buzz-media.localhost" ||
-        parsed.hostname === "localhost" ||
-        parsed.hostname === "127.0.0.1")
-    ) {
-      return true;
+    const url = new URL(source, pageUrl);
+    if (url.username || url.password) return null;
+    if (url.protocol === "blob:") return url.href;
+    const native = (url.protocol === "buzz-media:" && url.host === "localhost") ||
+      (url.protocol === "http:" && url.host === "buzz-media.localhost");
+    if (native) {
+      // Desktop tags native media reads with the channel or the image cache policy.
+      for (const [key, value] of url.searchParams) {
+        if (key !== "channel" && !(key === "cache" && value === "no-store")) return null;
+      }
+      if (url.hash) return null;
+      const encoded = url.pathname.slice(1);
+      const media = new URL(decodeURIComponent(encoded));
+      if (encodeURIComponent(media.href) !== encoded || media.protocol !== "https:") return null;
+      if (media.username || media.password || media.search || media.hash) return null;
+      return /^\/media\/[0-9a-f]{64}(?:\.(?:[a-z0-9]{1,8}|thumb\.(?:jpg|webp)))?$/.test(media.pathname)
+        ? url.href : null;
     }
-    return false;
+    if (!/^\/api\/relay(?:\/[^/]+)?\/media$/.test(url.pathname)) return null;
+    const page = new URL(pageUrl);
+    return url.protocol === page.protocol && url.host === page.host ? url.href : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -128,7 +134,8 @@ export function createAttachmentPanel(React, deps) {
         setError("Attachment source URL is unavailable.");
         return undefined;
       }
-      if (!isSafeAttachmentSource(entry.source)) {
+      const source = attachmentPreviewUrl(entry.source);
+      if (!source) {
         setLoading(false);
         setBytes(null);
         setError("Blocked unsupported attachment source URL.");
@@ -138,7 +145,7 @@ export function createAttachmentPanel(React, deps) {
       setLoading(true);
       setError("");
       setBytes(null);
-      fetch(entry.source, { signal: controller.signal })
+      fetch(source, { signal: controller.signal, redirect: "error" })
         .then((response) => {
           if (!response.ok) throw new Error(`Failed to fetch attachment (HTTP ${response.status}).`);
           return readBoundedResponseBytes(response, MAX_ATTACHMENT_BYTES, controller.signal);

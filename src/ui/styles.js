@@ -150,6 +150,13 @@ export const VIEWER_CSS = `
 }
 .bwv-tree-search { padding: 6px; border-bottom: 1px solid var(--border-standard); }
 .bwv-tree-list { flex: 1 1 auto; overflow: auto; padding: 4px; }
+.bwv-tree-more { padding: 6px 8px; font-size: var(--text-caption); }
+.bwv-diff-more { display: flex; align-items: center; gap: 10px; padding: 12px 0; }
+.bwv-base-hint {
+  display: flex; align-items: center; gap: 10px; margin: 8px 12px; padding: 8px 12px;
+  border: 1px solid var(--border-standard); border-radius: 8px;
+  font-size: var(--text-caption); color: var(--text-metadata);
+}
 .bwv-tree-item {
   display: flex; align-items: flex-start; gap: 6px; width: 100%; padding: 5px 6px; border: 0;
   border-radius: var(--radius-chip); background: transparent; color: inherit; text-align: left; cursor: pointer;

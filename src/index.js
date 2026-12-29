@@ -5,7 +5,7 @@ import {
   createComposerBridge,
   createRepoRegistry,
 } from "./composer-bridge.js";
-import { createGitRunner, validateGitRef, watchWorkspaceFolders } from "./git.js";
+import { createGitRunner, gitDirArg, validateGitRef, watchWorkspaceFolders } from "./git.js";
 import { bareFileCandidateName } from "./inline-links.js";
 import { cleanupPdfWorker } from "./pdf-viewer.js";
 import { disposeHighlighter } from "./pierre.js";
@@ -49,6 +49,7 @@ import { injectViewerStyles } from "./ui/styles.js";
 const AGENT_DIFF_INSTRUCTIONS = [
   "When you make code changes or discuss a diff, call `viewer_diff_link` to get a clickable `[View diff](viewer://diff?ref=...)` link for the Buzz side viewer.",
   "Do not paste raw absolute machine checkout paths into chat links; `viewer_diff_link` mints an opaque local reference automatically.",
+  "For a pull request's branch diff, pass the PR's own base branch as `base` (for example `gh pr view --json baseRefName`). After a stacked parent merges, link against the default branch instead of the old parent branch.",
   "Use repository-relative Markdown links for referenced files (for example `[file.ts](src/file.ts#L10-L25)`) so clicking opens them in the side viewer.",
 ].join("\n");
 
@@ -262,7 +263,7 @@ export function apply(ctx) {
     const channelId = context?.channelId || channelContext?.channelId;
     const parsed = React.useMemo(
       () => parseLink(target, { allowLocal: openLocalLinks }),
-      [target, openLocalLinks],
+      [target, openLocalLinks, channelId],
     );
 
     const tabTitle = React.useMemo(() => {
@@ -290,9 +291,10 @@ export function apply(ctx) {
     if (!parsed) {
       return h("div", { className: "bwv-empty" }, `Unsupported viewer target: ${target}`);
     }
+    const localPanelKey = JSON.stringify([scope, channelId, target]);
     if (parsed.kind === "commit") {
       return h(CommitPanel, {
-        key: target,
+        key: localPanelKey,
         target,
         parsed,
         conversation,
@@ -303,7 +305,7 @@ export function apply(ctx) {
     }
     if (parsed.kind === "diff" || parsed.kind === "chat-diff" || parsed.kind === "diff-file") {
       return h(DiffPanel, {
-        key: target,
+        key: localPanelKey,
         target,
         parsed,
         conversation,
@@ -323,7 +325,7 @@ export function apply(ctx) {
     }
     if (parsed.kind === "file") {
       return h(FilePanel, {
-        key: target,
+        key: localPanelKey,
         parsed,
         conversation,
         host: runtime.host,
@@ -801,59 +803,38 @@ export function apply(ctx) {
     },
   });
 
-  // 5c. Attached viewable files via Buzz's native FileCard preview.
-  if (typeof ctx.conversation.registerAttachment === "function") {
-    ctx.conversation.registerAttachment({
-      id: "viewer-file-attachment",
-      title: "File attachment viewer",
-      matches: isViewableAttachment,
-      component: function FileAttachmentCard({ attachment, source, message, FileCard, open, onRemove }) {
-        const fileKind = classifyAttachment(attachment) || "code";
-        const fileName = attachment?.name || "attachment";
-        const typeLabel = attachmentTypeLabel(fileKind, fileName);
-        const handlePreview = () => {
-          const id = `${message?.id || "att"}:${attachment?.url || source || fileName}`;
-          attachmentStore.put(id, {
-            name: fileName,
-            fileKind,
-            mime: attachment?.mime || "",
-            size: attachment?.size,
-            url: attachment?.url || "",
-            source,
-          });
-          open(buildAttachmentTarget(id));
-        };
+  // 5c. Attached viewable files via Buzz's native FileCard preview, in the message's preview rail.
+  ctx.conversation.registerAttachment({
+    id: "viewer-file-attachment",
+    title: "File attachment viewer",
+    rail: true,
+    matches: isViewableAttachment,
+    component: function FileAttachmentCard({ attachment, source, message, FileCard, open }) {
+      const fileKind = classifyAttachment(attachment) || "code";
+      const fileName = attachment?.name || "attachment";
+      const typeLabel = attachmentTypeLabel(fileKind, fileName);
+      const handlePreview = () => {
+        const id = `${message?.id || "att"}:${attachment?.url || source || fileName}`;
+        attachmentStore.put(id, {
+          name: fileName,
+          fileKind,
+          mime: attachment?.mime || "",
+          size: attachment?.size,
+          url: attachment?.url || "",
+          source,
+        });
+        open(buildAttachmentTarget(id));
+      };
 
-        if (FileCard) {
-          return h(FileCard, {
-            attachment,
-            source,
-            onOpenLink: open,
-            typeLabel,
-            onPreview: handlePreview,
-            ...(onRemove ? { onRemove } : {}),
-          });
-        }
-
-        return h(
-          "div",
-          { className: "bwv-row" },
-          h(
-            "button",
-            { type: "button", className: "bwv-msg-pill", onClick: handlePreview },
-            `${fileName} (${typeLabel})`,
-          ),
-          onRemove
-            ? h(
-                "button",
-                { type: "button", className: "bwv-btn", "aria-label": `Remove ${fileName}`, onClick: onRemove },
-                "×",
-              )
-            : null,
-        );
-      },
-    });
-  }
+      return h(FileCard, {
+        attachment,
+        source,
+        onOpenLink: open,
+        typeLabel,
+        onPreview: handlePreview,
+      });
+    },
+  });
 
   // 6. Invisible composer bridge + lazy workspace repo index warmer for the active channel.
   ctx.conversation.registerTool({
@@ -930,7 +911,11 @@ export function apply(ctx) {
               enum: ["working", "staged", "unstaged", "branch", "range"],
               description: "Diff comparison mode (default: working).",
             },
-            base: { type: "string", description: "Base ref for branch or range comparisons (e.g. main)." },
+            base: {
+              type: "string",
+              description:
+                "Base ref for branch or range comparisons (e.g. main). For a pull request, use its current base branch; omit it to use the repository's default branch.",
+            },
             head: { type: "string", description: "Head ref for branch or range comparisons (default: HEAD)." },
             files: {
               type: "array",
@@ -948,20 +933,19 @@ export function apply(ctx) {
           if (!repo || !isAbsoluteLocalPath(repo) || repo.includes("\0")) {
             throw new Error("repo must be an absolute local directory path");
           }
-          const activeHost = runtimeStore.snapshot().host;
-          const canonical = activeHost?.resolveDirectory
-            ? await activeHost.resolveDirectory(repo, { create: false }).catch(() => repo)
-            : repo;
-          const ref = repoRegistry.refFor(canonical);
-          if (_context?.channelId) {
-            channelFolders.remember(_context.channelId, canonical, { trusted: true });
-          }
           const mode = typeof args?.mode === "string" ? args.mode : "working";
           const base = typeof args?.base === "string" && args.base.trim() ? validateGitRef(args.base.trim()) : undefined;
           const head = typeof args?.head === "string" && args.head.trim() ? validateGitRef(args.head.trim()) : undefined;
           const files = Array.isArray(args?.files)
             ? args.files.filter((f) => typeof f === "string" && f.trim()).map((f) => f.trim())
             : [];
+          const { git, host } = runtimeStore.snapshot();
+          if (!git || !host?.resolveDirectory) throw new Error("Git worktree validation is unavailable.");
+          const top = (await git(["-C", gitDirArg(repo), "rev-parse", "--show-toplevel"])).replace(/\n$/, "");
+          if (!top.startsWith("/")) throw new Error("Git did not return a worktree root.");
+          const canonical = await host.resolveDirectory(top, { create: false });
+          if (!canonical?.startsWith("/")) throw new Error("Could not resolve the worktree root.");
+          const ref = repoRegistry.refFor(canonical);
           const url = buildDiffTarget({
             ref,
             mode,

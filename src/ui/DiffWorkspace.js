@@ -1,6 +1,6 @@
 import { formatCommentBlock } from "../composer-bridge.js";
 import { createPierreDiffView, findDiffLineElement } from "../pierre.js";
-import { usePersistentScroll } from "../scroll-store.js";
+import { scrollStore, usePersistentScroll } from "../scroll-store.js";
 import {
   clampDiffRailWidth,
   DEFAULT_DIFF_RAIL_WIDTH,
@@ -22,6 +22,9 @@ import { createIcons } from "./icons.js";
 const SPLIT_BREAKPOINT_PX = 760;
 const RAIL_BREAKPOINT_PX = 880;
 const EAGER_DIFF_FILES = 6;
+// Very large diffs render in steps so each patch batch re-renders a bounded number of sections and rail rows.
+const DIFF_RENDER_STEP = 200;
+const RAIL_RENDER_LIMIT = 500;
 const EMPTY_ANNOTATIONS = Object.freeze([]);
 
 const STATUS_LETTER = Object.freeze({
@@ -563,6 +566,22 @@ export function createDiffWorkspace(React, sharedIcons) {
     );
     const currentFile = visibleFiles[currentIndex];
 
+    const commentKey = conversationCommentKey(conversation, `diff:${commentScope || shareableLink || compareLabel}`);
+    const scrollKey = `diff:${commentKey}`;
+    const savedAnchor = React.useMemo(
+      () => initialScrollFile ? null : scrollStore.get(scrollKey)?.anchorPath,
+      [scrollKey, initialScrollFile],
+    );
+    const anchorIndex = savedAnchor ? visibleFiles.findIndex((file) => file.path === savedAnchor) : -1;
+    const [renderLimit, setRenderLimit] = React.useState(DIFF_RENDER_STEP);
+    React.useEffect(() => setRenderLimit(DIFF_RENDER_STEP), [commentScope]);
+    const initialScrollIndex = initialScrollFile ? visibleFiles.findIndex((f) => f.path === initialScrollFile) : -1;
+    const renderedCount = Math.min(
+      visibleFiles.length,
+      Math.max(renderLimit, currentIndex + 1, initialScrollIndex + 1, anchorIndex + 1),
+    );
+    const renderedFiles = renderedCount < visibleFiles.length ? visibleFiles.slice(0, renderedCount) : visibleFiles;
+
     const effectiveDiffStyle =
       styleOverride ||
       (defaultDiffStyle === "split" || defaultDiffStyle === "unified"
@@ -694,6 +713,7 @@ export function createDiffWorkspace(React, sharedIcons) {
       if (!q) return visibleFiles;
       return visibleFiles.filter((f) => f.path.toLowerCase().includes(q));
     }, [visibleFiles, deferredTreeQuery]);
+    const railFiles = filteredFiles.length > RAIL_RENDER_LIMIT ? filteredFiles.slice(0, RAIL_RENDER_LIMIT) : filteredFiles;
 
     const allExpanded = visibleFiles.length === 0 || visibleFiles.every((f) => !collapsedPaths.has(f.path));
     const allCollapsed = visibleFiles.length > 0 && visibleFiles.every((f) => collapsedPaths.has(f.path));
@@ -743,8 +763,6 @@ export function createDiffWorkspace(React, sharedIcons) {
 
     const handleCopyLink = () => shareableLink && copyLink(host, `[View diff](${shareableLink})`);
 
-    // Scope comments to the conversation and comparison so reviewers can comment across multiple files without leaking across chats.
-    const commentKey = conversationCommentKey(conversation, `diff:${commentScope || shareableLink || compareLabel}`);
     const visibleFilesRef = React.useRef(visibleFiles);
     visibleFilesRef.current = visibleFiles;
 
@@ -785,7 +803,7 @@ export function createDiffWorkspace(React, sharedIcons) {
     usePersistentScroll(React, {
       containerRef: scrollRef,
       settleRef: stackRef,
-      scrollKey: `diff:${commentKey}`,
+      scrollKey,
       enabled: !loadingFiles && !bodyOverride && visibleFiles.length > 0,
       restoreOnMount: !initialScrollFile,
       readAnchor: readDiffScrollAnchor,
@@ -900,7 +918,7 @@ export function createDiffWorkspace(React, sharedIcons) {
         h(
           "div",
           { className: "bwv-tree-list" },
-          filteredFiles.map((f) => {
+          railFiles.map((f) => {
             const stats = statsByPath.get(f.path);
             const { name, dir } = splitTreePath(f.path);
             return h(
@@ -939,6 +957,13 @@ export function createDiffWorkspace(React, sharedIcons) {
                   : null,
             );
           }),
+          filteredFiles.length > railFiles.length
+            ? h(
+                "div",
+                { className: "bwv-muted bwv-tree-more" },
+                `${filteredFiles.length - railFiles.length} more files. Filter to find them.`,
+              )
+            : null,
         ),
       );
 
@@ -971,7 +996,7 @@ export function createDiffWorkspace(React, sharedIcons) {
       return h(
         "div",
         { ref: stackRef, className: "bwv-diff-stack" },
-        visibleFiles.map((file, index) =>
+        renderedFiles.map((file, index) =>
           h(DiffFileSection, {
             key: file.path,
             file,
@@ -992,6 +1017,22 @@ export function createDiffWorkspace(React, sharedIcons) {
             registerSectionRef,
           }),
         ),
+        renderedCount < visibleFiles.length
+          ? h(
+              "div",
+              { className: "bwv-diff-more" },
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "bwv-btn",
+                  onClick: () => setRenderLimit(renderedCount + DIFF_RENDER_STEP),
+                },
+                `Show ${Math.min(DIFF_RENDER_STEP, visibleFiles.length - renderedCount)} more files`,
+              ),
+              h("span", { className: "bwv-muted" }, `${renderedCount} of ${visibleFiles.length} shown`),
+            )
+          : null,
       );
     };
 

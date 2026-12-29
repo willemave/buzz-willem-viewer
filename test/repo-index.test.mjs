@@ -129,13 +129,18 @@ test("the active checkout only refreshes the index when selection, trust, or obs
   tracker.subscribe(() => updates++);
   const message = { id: "m", channelId: "chat", pubkey: "owner", createdAt: 1, content: "See /tmp/one" };
   tracker.observeMessage(message);
+  const firstRoot = tracker.accessKeyFor("chat", "owner");
   tracker.observeMessage({ ...message, content: "See /tmp/two" });
+  const bothRoots = tracker.accessKeyFor("chat", "owner");
+  assert.notEqual(firstRoot, bothRoots);
   tracker.remember("chat", "/tmp/one");
   tracker.remember("chat", "/tmp/one/");
   assert.equal(updates, 3);
   tracker.remember("chat", "/tmp/two");
   tracker.remember("chat", "/tmp/one");
   assert.equal(updates, 5);
+  assert.equal(tracker.accessKeyFor("chat", "owner"), bothRoots);
+  assert.equal(tracker.accessKeyFor("chat", "other"), bothRoots);
   assert.deepEqual(tracker.entries("chat").map(({ path, trusted }) => [path, trusted]),
     [["/tmp/one", true], ["/tmp/two", true]]);
 });
@@ -192,7 +197,7 @@ test("the chat warmer and a click share a Canvas read and honor live changes, au
 
 test("repo-index raises large-repo cap, dedupes subdirs by toplevel, skips unrelated previous dirs and non-context metadata, and strips repo prefix", async () => {
   const repoA = "/Users/test/Development/java";
-  const repoB = "/Users/test/Development/agents";
+  const repoB = "/Users/test/Development/toolkit";
   const unrelated = "/Users/test/Development/unrelated";
   const host = {
     resolveDirectory: async (p) => p,
@@ -213,7 +218,7 @@ test("repo-index raises large-repo cap, dedupes subdirs by toplevel, skips unrel
           paths.push("svc/shared/App.java");
           return { stdout: paths.join("\0") + "\0", truncated: false };
         }
-        return { stdout: "buzz-plugins/src/git.js\0svc/shared/App.java\0", truncated: false };
+        return { stdout: "packages/src/git.js\0svc/shared/App.java\0", truncated: false };
       }
       case "for-each-ref":
         return "main\n";
@@ -233,7 +238,7 @@ test("repo-index raises large-repo cap, dedupes subdirs by toplevel, skips unrel
     createdAt: 10,
     content: [
       ...Array.from({ length: 15 }, (_, i) => `${repoA}/pkg-${i}`),
-      `${repoB}/buzz-plugins`,
+      `${repoB}/packages`,
     ].join(" "),
   });
   const ctx = { relay: { snapshot: () => ({ viewer: "owner", session: null }) } };
@@ -253,9 +258,9 @@ test("repo-index raises large-repo cap, dedupes subdirs by toplevel, skips unrel
     dir: repoA,
     path: "svc/219999/Service.java",
   });
-  assert.deepEqual(snap.resolveFile("agents/buzz-plugins/src/git.js"), {
+  assert.deepEqual(snap.resolveFile("toolkit/packages/src/git.js"), {
     dir: repoB,
-    path: "buzz-plugins/src/git.js",
+    path: "packages/src/git.js",
   });
   assert.deepEqual(snap.resolveFile("svc/shared/App.java", { preferDir: repoB }), {
     dir: repoB,
@@ -266,8 +271,8 @@ test("repo-index raises large-repo cap, dedupes subdirs by toplevel, skips unrel
     false,
     "unrelated repoRegistry dirs should not warm when chat has context folders",
   );
-  assert.deepEqual(repoPrefixMatches("agents/buzz-plugins/src/git.js", [repoA, repoB]), [
-    { dir: repoB, path: "buzz-plugins/src/git.js" },
+  assert.deepEqual(repoPrefixMatches("toolkit/packages/src/git.js", [repoA, repoB]), [
+    { dir: repoB, path: "packages/src/git.js" },
   ]);
 
   // Non-context fallback (only repoRegistry dirs) skips for-each-ref and remote get-url.
@@ -316,7 +321,7 @@ test("non-git directory cache records git 128 misses and skips them on subsequen
 
 test("message-local wt_ refs and longer paths disambiguate bare filenames and feed channelFolders", () => {
   const registry = createRepoRegistry();
-  const ref = registry.refFor("/Users/test/Development/agents-worktrees/feat-a");
+  const ref = registry.refFor("/Users/test/Development/toolkit-worktrees/feat-a");
   const msg =
     `Updated [View diff](viewer://diff?ref=${ref}&mode=working) touching ` +
     "`gen/proto/service.pb.go` — see `service.pb.go#L42` for the new RPC.";
@@ -327,14 +332,19 @@ test("message-local wt_ refs and longer paths disambiguate bare filenames and fe
   assert.ok(hints.paths.includes("gen/proto/service.pb.go"));
 
   const tracker = createChannelFolderTracker();
+  const accessBefore = tracker.accessKeyFor("ch", "owner");
   const changed = tracker.observeMessage(
     { id: "m1", channelId: "ch", pubkey: "agent", createdAt: 100, content: msg },
     { repoRegistry: registry },
   );
   assert.equal(changed, true);
   assert.deepEqual(tracker.entries("ch").map((e) => [e.path, e.trusted]), [
-    ["/Users/test/Development/agents-worktrees/feat-a", true],
+    ["/Users/test/Development/toolkit-worktrees/feat-a", false],
   ]);
+
+  assert.equal(tracker.accessKeyFor("ch", "owner"), accessBefore);
+  tracker.workspaceChanged("ch");
+  assert.notEqual(tracker.accessKeyFor("ch", "owner"), accessBefore);
 
   const parsedBare = parseViewerTarget("service.pb.go#L42");
   const enriched = enrichFileTargetFromMessage("service.pb.go#L42", parsedBare, msg, registry);

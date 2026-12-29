@@ -177,11 +177,10 @@ export function createFilePanel(React, deps) {
     const explicitRef = parsed.ref || "";
     const hintRef = !explicitRef ? parsed.hintRef || "" : "";
 
-    const initialRootRef = React.useRef(null);
-    if (initialRootRef.current === null) {
-      initialRootRef.current = (explicitRef && repoRegistry.lookup(explicitRef)) || parsed.root || "";
-    }
-    const initialRoot = initialRootRef.current;
+    const initialRoot = explicitRef ? "" : parsed.root || "";
+    const owner = ctx?.relay?.snapshot?.()?.viewer;
+    const accessKey = channelFolders?.accessKeyFor(conversation.channelId, owner);
+    const hintVersion = hintRef ? accessKey : "";
 
     const [roots, setRoots] = React.useState([]);
     const [quickRoots, setQuickRoots] = React.useState([]);
@@ -192,6 +191,7 @@ export function createFilePanel(React, deps) {
     const [userSelectedRoot, setUserSelectedRoot] = React.useState(initialRoot);
     const userPickedRootRef = React.useRef(false);
     const [unresolvedRef, setUnresolvedRef] = React.useState(false);
+    const unresolvedVersion = unresolvedRef ? channelFoldersVersion : 0;
     const [resolvedPath, setResolvedPath] = React.useState("");
     const [matchedFile, setMatchedFile] = React.useState(null);
     const [bytes, setBytes] = React.useState(null);
@@ -210,8 +210,6 @@ export function createFilePanel(React, deps) {
     // Retry failed lookups only when channelFoldersVersion advances after a failed attempt.
     const failedAtChannelVersionRef = React.useRef(null);
     const [channelRetryTick, setChannelRetryTick] = React.useState(0);
-    const unresolvedAtChannelVersionRef = React.useRef(null);
-    const [refRetryTick, setRefRetryTick] = React.useState(0);
     const discoveryRef = React.useRef({ key: "", host: null, git: null, promise: null });
 
     React.useEffect(() => {
@@ -235,24 +233,18 @@ export function createFilePanel(React, deps) {
       }
     }, [channelFoldersVersion, error]);
 
-    React.useEffect(() => {
-      const failedAt = unresolvedAtChannelVersionRef.current;
-      if (failedAt !== null && unresolvedRef && channelFoldersVersion > failedAt) {
-        unresolvedAtChannelVersionRef.current = null;
-        setRefRetryTick((n) => n + 1);
-      }
-    }, [channelFoldersVersion, unresolvedRef]);
-
     // Shared on-demand worktree discovery used by unresolved refs, cold misses, and the picker.
     const ensureWorkspaceRoots = React.useCallback(
       (seedRootOverride) => {
         if (isAbs) return Promise.resolve({ roots: [], matchedRefDir: "" });
-        const seedRoot = seedRootOverride ?? (initialRoot || activeRepoRootRef.current);
+        const pickedRoot = userPickedRootRef.current ? activeRepoRootRef.current : initialRoot;
+        const seedRoot = seedRootOverride ?? pickedRoot;
         const key = JSON.stringify([
           conversation.channelId,
           conversation.scope,
           explicitRef,
           seedRoot,
+          accessKey,
           extraRoots,
           channelFoldersVersionRef.current,
         ]);
@@ -289,6 +281,7 @@ export function createFilePanel(React, deps) {
         conversation.scope,
         explicitRef,
         initialRoot,
+        accessKey,
         extraRoots,
         host,
         git,
@@ -302,32 +295,21 @@ export function createFilePanel(React, deps) {
     React.useEffect(() => {
       if (isAbs || !explicitRef || initialRoot || userPickedRootRef.current) return undefined;
       let cancelled = false;
-      const startChannelVersion = channelFoldersVersionRef.current;
-      unresolvedAtChannelVersionRef.current = null;
       ensureWorkspaceRoots("")
         .then((result) => {
-          if (cancelled) return;
-          if (result.matchedRefDir) {
-            if (!userPickedRootRef.current) {
-              setUserSelectedRoot(result.matchedRefDir);
-            }
-            setUnresolvedRef(false);
-          } else if (!userPickedRootRef.current) {
-            setUserSelectedRoot("");
-            unresolvedAtChannelVersionRef.current = startChannelVersion;
-            setUnresolvedRef(true);
-          }
+          if (cancelled || userPickedRootRef.current) return;
+          setUserSelectedRoot(result.matchedRefDir);
+          setUnresolvedRef(!result.matchedRefDir);
         })
         .catch(() => {
-          if (!cancelled && !userPickedRootRef.current) {
-            unresolvedAtChannelVersionRef.current = startChannelVersion;
-            setUnresolvedRef(true);
-          }
+          if (cancelled || userPickedRootRef.current) return;
+          setUserSelectedRoot("");
+          setUnresolvedRef(true);
         });
       return () => {
         cancelled = true;
       };
-    }, [isAbs, explicitRef, initialRoot, refRetryTick, ensureWorkspaceRoots]);
+    }, [isAbs, explicitRef, initialRoot, unresolvedVersion, ensureWorkspaceRoots]);
 
     // 2. Read file directly without waiting on bulk worktree enumeration, preserving explicit ref, picker, and Canvas precedence.
     React.useEffect(() => {
@@ -378,7 +360,7 @@ export function createFilePanel(React, deps) {
       const rememberCheckout = (dir) => {
         if (!dir) return;
         repoRegistry.refFor(dir);
-        channelFolders?.remember(conversation.channelId, dir, { trusted: true });
+        channelFolders?.remember(conversation.channelId, dir, { trusted: userPickedRootRef.current });
       };
 
       const syncQuickRoots = (dirs) => {
@@ -434,7 +416,10 @@ export function createFilePanel(React, deps) {
         }
 
         // Relative path precedence: message-local hintRef, Canvas/extraRoots, then trusted remembered checkouts.
-        const hintDir = hintRef ? repoRegistry.lookup(hintRef) || "" : "";
+        const hintDir = hintRef ? (await discoverChannelRoots({
+          ctx, host, git, channelId: conversation.channelId, scope: conversation.scope,
+          extraRoots, channelFolders, repoRegistry, requestedRef: hintRef, refOnly: true,
+        })).matchedRefDir : "";
         const canvasFolders = await getWorkspaceFolders(ctx, conversation.channelId, extraRoots);
         const channelEntries = channelFolders ? channelFolders.entries(conversation.channelId) : [];
         const observedEntries = channelEntries.filter((entry) => !entry?.trusted && entry?.path);
@@ -549,7 +534,6 @@ export function createFilePanel(React, deps) {
             [
               ...fastRoots,
               ...observedDirs,
-              ...repoRegistry.dirs(),
               ...extraRoots,
               ...discoveredDirs,
             ].filter(Boolean),
@@ -653,6 +637,7 @@ export function createFilePanel(React, deps) {
       isAbs,
       explicitRef,
       hintRef,
+      hintVersion,
       unresolvedRef,
       userSelectedRoot,
       channelRetryTick,

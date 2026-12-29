@@ -60,7 +60,12 @@ export function createCommitPanel(React, deps) {
 
       (async () => {
         const index = repoIndex.lookup(conversation.channelId);
-        const explicitDir = parsed.ref ? repoRegistry.lookup(parsed.ref) || "" : "";
+        const workspace = {
+          ctx, host, git, scope: conversation.scope, channelId: conversation.channelId,
+          extraRoots, repoRegistry, channelFolders,
+        };
+        const refRoots = parsed.ref ? await discoverChannelRoots({ ...workspace, requestedRef: parsed.ref }) : null;
+        const explicitDir = refRoots?.matchedRefDir || "";
         const explicitRepo = parsed.repo || "";
         const channelRepo = index?.primaryGitHubRepo || "";
         const searchRepo = explicitRepo || channelRepo;
@@ -107,18 +112,8 @@ export function createCommitPanel(React, deps) {
           const extraDirs = [];
           const fallbackDirs = [];
           if (git) {
-            const { roots = [], repoFolders = [] } = await discoverChannelRoots({
-              ctx,
-              host,
-              git,
-              scope: conversation.scope,
-              channelId: conversation.channelId,
-              extraRoots,
-              repoRegistry,
-              channelFolders,
-            }).catch(() => ({ roots: [], repoFolders: [] }));
+            const { roots = [], repoFolders = [] } = refRoots || await discoverChannelRoots(workspace).catch(() => ({}));
             for (const root of roots) await addDir(root.dir, extraDirs);
-            for (const dir of repoRegistry.dirs?.() || []) await addDir(dir, extraDirs);
 
             const repoName = searchRepo ? searchRepo.split("/")[1]?.toLowerCase() || "" : "";
             const remainingRepos = [];
@@ -131,7 +126,7 @@ export function createCommitPanel(React, deps) {
                 remainingRepos.push(dir);
               }
             }
-            // Prefer shorter top-level repo names (e.g. `buzz-app`) before suffixed worktree clones.
+            // Prefer shorter top-level repo names (e.g. `sample-api`) before suffixed worktree clones.
             remainingRepos.sort((a, b) => baseName(a).length - baseName(b).length);
             for (const dir of remainingRepos) {
               if (!seenDirs.has(dir)) fallbackDirs.push(dir);

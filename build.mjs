@@ -4,8 +4,6 @@ import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { deflateRawSync } from "node:zlib";
 
-const require = createRequire(import.meta.url);
-
 const LANG_IDS = [
   "tsx",
   "json",
@@ -156,21 +154,6 @@ async function buildCompressedPierreThemesModule(pierreCollectionPath) {
   `;
 }
 
-async function compressPdfModule(specifier) {
-  const filePath = require.resolve(specifier);
-  const raw = readFileSync(filePath, "utf8");
-  const { code } = await esbuild.transform(raw, {
-    minify: true,
-    legalComments: "none",
-    target: ["safari16", "chrome115"],
-  });
-  const b64 = deflateBase64(code);
-  return `
-    import { importCompressedModule } from "./src/inflate.js";
-    export const __load = () => importCompressedModule(${JSON.stringify(b64)});
-  `;
-}
-
 const trimShikiPlugin = {
   name: "trim-shiki",
   setup(build) {
@@ -200,16 +183,6 @@ const trimShikiPlugin = {
         resolveDir: process.cwd(),
       };
     });
-
-    // Compress lazy pdfjs-dist modules (~1.54 MiB -> ~630 KiB, zero startup JS parse).
-    build.onResolve({ filter: /^pdfjs-dist\/build\/pdf(?:\.worker)?\.min\.mjs$/ }, (args) => ({
-      path: `virtual:pdfjs:${args.path}`,
-      namespace: "viewer-virtual",
-    }));
-    build.onLoad({ filter: /^virtual:pdfjs:/, namespace: "viewer-virtual" }, async (args) => ({
-      contents: await compressPdfModule(args.path.slice("virtual:pdfjs:".length)),
-      resolveDir: process.cwd(),
-    }));
 
     // Compressed, deduplicated lazy Shiki grammars (~683 KiB -> ~165 KiB).
     build.onResolve({ filter: /^shiki\/langs$/ }, () => ({

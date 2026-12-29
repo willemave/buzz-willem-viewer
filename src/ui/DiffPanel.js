@@ -6,6 +6,7 @@ import {
   findWorktreeByRef,
   listDiffFiles,
   listRefs,
+  resolveBaseRef,
 } from "../git.js";
 import { createPatchQueue, isImmutableComparison } from "../patch-queue.js";
 import {
@@ -28,6 +29,10 @@ import { UTF8_DECODER } from "./DocumentView.js";
 import { createUnresolvedRefCard } from "./UnresolvedRefCard.js";
 import { useChannelFoldersVersion, useViewerSettings } from "./hooks.js";
 import { createIcons } from "./icons.js";
+
+const LARGE_BRANCH_DIFF_FILES = 500;
+// Switch to the default base only when it shows at most a tenth as many files.
+const STALE_BASE_RATIO = 10;
 
 export { isImmutableComparison };
 
@@ -124,14 +129,13 @@ export function createDiffPanel(React, deps) {
     const { extraRoots, defaultDiffStyle, wrapDiffLines, hideTestFiles, diffRailWidth, diffRailCollapsed } =
       useViewerSettings(React, settingsStore);
 
+    const owner = ctx?.relay?.snapshot?.()?.viewer;
+    const channelVersion = useChannelFoldersVersion(React, channelFolders, conversation.channelId);
+    const accessKey = channelFolders?.accessKeyFor(conversation.channelId, owner);
     const isAbs = isAbsoluteLocalPath(parsed.path);
     const explicitRef = parsed.ref || "";
     const hintRef = !explicitRef ? parsed.hintRef || "" : "";
-    const initialRootRef = React.useRef(null);
-    if (initialRootRef.current === null) {
-      initialRootRef.current = (explicitRef && repoRegistry.lookup(explicitRef)) || parsed.root || "";
-    }
-    const initialRoot = initialRootRef.current;
+    const initialRoot = explicitRef ? "" : parsed.root || "";
 
     const [roots, setRoots] = React.useState([]);
     const [userSelectedRoot, setUserSelectedRoot] = React.useState("");
@@ -143,12 +147,20 @@ export function createDiffPanel(React, deps) {
       resolvedPath: "",
       error: "",
     });
+    const attemptedVersion = React.useRef(channelVersion);
+    const [retryVersion, setRetryVersion] = React.useState(0);
+    React.useEffect(() => {
+      if (attemptedVersion.current !== channelVersion && (state.kind === "error" || state.kind === "unresolved-ref")) {
+        setRetryVersion(channelVersion);
+      }
+    }, [channelVersion, state.kind]);
     const [activeFile, setActiveFile] = React.useState("");
     const [systemOpenError, setSystemOpenError] = React.useState("");
 
     React.useEffect(() => {
       let cancelled = false;
       setSystemOpenError("");
+      attemptedVersion.current = channelVersion;
       setState((prev) => ({ ...prev, kind: "loading", error: "", resolvedPath: "" }));
 
       (async () => {
@@ -178,8 +190,14 @@ export function createDiffPanel(React, deps) {
         } else {
           // Fast path: try strict/selected root, hintRef, repoIndex, direct chat folders, and ~/.buzz
           // before enumerating all worktrees with discoverWorkspaceRoots.
-          const isStrict = Boolean(userSelectedRoot || (explicitRef && initialRoot) || (parsed.root && initialRoot));
-          const hintDir = !isStrict && hintRef ? repoRegistry.lookup(hintRef) || "" : "";
+          const isStrict = Boolean(userSelectedRoot || initialRoot);
+          const discover = (requestedRef, refOnly = false) => discoverWorkspaceRoots({
+            host, git, folders, extraRoots: canvasFolders, trustedRoots: repoFolders,
+            exactDiscoveryFolders: mentionedFolders, initialRoot, requestedRef, refOnly,
+            discoverWorktrees, findWorktreeByRef, repoRegistry,
+          });
+          const hintRoots = !isStrict && hintRef ? await discover(hintRef, true) : null;
+          const hintDir = hintRoots?.matchedRefDir || "";
           const tryQuickRead = async (dir, relPath = parsed.path) => {
             if (!dir) return null;
             try {
@@ -216,19 +234,7 @@ export function createDiffPanel(React, deps) {
           }
 
           if (!res && !cancelled) {
-            const discovered = await discoverWorkspaceRoots({
-              host,
-              git,
-              folders,
-              extraRoots: canvasFolders,
-              trustedRoots: repoFolders,
-              exactDiscoveryFolders: mentionedFolders,
-              initialRoot,
-              requestedRef: explicitRef,
-              discoverWorktrees,
-              findWorktreeByRef,
-              repoRegistry,
-            });
+            const discovered = hintRoots && !hintDir ? hintRoots : await discover(explicitRef);
             if (cancelled) return;
             knownRoots = discovered.roots;
             setRoots(knownRoots);
@@ -291,6 +297,8 @@ export function createDiffPanel(React, deps) {
       isAbs,
       explicitRef,
       hintRef,
+      accessKey,
+      retryVersion,
       initialRoot,
       parsed.path,
       userSelectedRoot,
@@ -386,12 +394,7 @@ export function createDiffPanel(React, deps) {
     const filterKey = (parsed.files || []).join("\0");
     const filterFiles = React.useMemo(() => (filterKey ? filterKey.split("\0") : []), [filterKey]);
 
-    const initialRepoRef = React.useRef(null);
-    if (initialRepoRef.current === null) {
-      const fromRef = explicitRef ? repoRegistry.lookup(explicitRef) || "" : "";
-      initialRepoRef.current = fromRef || (isAbsoluteLocalPath(rawRepoParam) ? rawRepoParam : "");
-    }
-    const initialRepo = initialRepoRef.current;
+    const initialRepo = !explicitRef && isAbsoluteLocalPath(rawRepoParam) ? rawRepoParam : "";
 
     const [worktrees, setWorktrees] = React.useState([]);
     const worktreesCountRef = React.useRef(0);
@@ -403,7 +406,8 @@ export function createDiffPanel(React, deps) {
     const refsCacheRef = React.useRef(new Map());
     const [unresolvedRef, setUnresolvedRef] = React.useState(false);
     const [mode, setMode] = React.useState(parsed.mode || (parsed.base ? "branch" : "working"));
-    const [baseRef, setBaseRef] = React.useState(parsed.base || "");
+    const [baseSelection, setBaseSelection] = React.useState(() => ({ ref: parsed.base || "" }));
+    const { ref: baseRef, replacedBase } = baseSelection;
     const [headRef, setHeadRef] = React.useState(parsed.head || "HEAD");
     const [refs, setRefs] = React.useState([]);
     const [refsLoaded, setRefsLoaded] = React.useState(false);
@@ -445,7 +449,7 @@ export function createDiffPanel(React, deps) {
         }
         setSelectedRepo((prev) => {
           if (prev !== dir) {
-            setBaseRef("");
+            setBaseSelection({ ref: "" });
             setHeadRef("HEAD");
             setRefs([]);
             setRefsLoaded(false);
@@ -504,8 +508,7 @@ export function createDiffPanel(React, deps) {
         let fromFallbackRepos = false;
 
         if (mergedWts.length === 0 && git) {
-          const fallbackCandidates = [...new Set([...repoRegistry.dirs(), ...repoFolders])];
-          const fallbackRepos = await discoverGitRepos(git, fallbackCandidates);
+          const fallbackRepos = await discoverGitRepos(git, repoFolders);
           if (cancelled) return;
           if (fallbackRepos.length > 0) {
             mergedWts = fallbackRepos;
@@ -525,6 +528,7 @@ export function createDiffPanel(React, deps) {
             if (!userPickedRepoRef.current) setSelectedRepo(matched);
             setUnresolvedRef(false);
           } else if (!userPickedRepoRef.current) {
+            setSelectedRepo("");
             setUnresolvedRef(true);
           }
         } else if (rawRepoParam && !userPickedRepoRef.current) {
@@ -540,7 +544,12 @@ export function createDiffPanel(React, deps) {
         }
         setDiscovering(false);
       })().catch(() => {
-        if (!cancelled) setDiscovering(false);
+        if (cancelled) return;
+        if (explicitRef && !userPickedRepoRef.current) {
+          setSelectedRepo("");
+          setUnresolvedRef(true);
+        }
+        setDiscovering(false);
       });
 
       return () => {
@@ -594,7 +603,7 @@ export function createDiffPanel(React, deps) {
           setRefs(found);
           setRefsLoaded(true);
           if (mode === "range" && found.length > 0) {
-            setBaseRef((prev) => prev || found[0]);
+            setBaseSelection((prev) => prev.ref ? prev : { ref: found[0] });
           }
         })
         .catch(() => {
@@ -656,6 +665,27 @@ export function createDiffPanel(React, deps) {
           filterFiles,
         });
         if (cancelled) return;
+        if (mode === "branch" && baseRef && !baseSelection.explicit && result.files.length > LARGE_BRANCH_DIFF_FILES) {
+          try {
+            const defaultRef = await resolveBaseRef(git, canonical);
+            if (cancelled) return;
+            // HEAD~1 is only the last-resort fallback, so it is no better a base.
+            if (defaultRef !== baseRef && defaultRef !== "HEAD~1") {
+              const fromDefault = await listDiffFiles(git, canonical, { mode, base: defaultRef, head: headRef || "HEAD", filterFiles });
+              if (cancelled) return;
+              if (fromDefault.files.length * STALE_BASE_RATIO <= result.files.length) {
+                // A picker event can precede cleanup of this effect. Only replace the selection we probed.
+                setBaseSelection((current) => current === baseSelection
+                  ? { ref: "", replacedBase: { ref: baseRef, files: result.files.length, defaultRef } }
+                  : current);
+                return;
+              }
+            }
+          } catch {
+            // The optional comparison may be unavailable. Keep the diff we already loaded.
+            if (cancelled) return;
+          }
+        }
         queueRef.current.reset(result.comparison);
         setListState(
           emptyListState("ready", {
@@ -686,7 +716,7 @@ export function createDiffPanel(React, deps) {
       unresolvedRef,
       selectedRepo,
       mode,
-      baseRef,
+      baseSelection,
       headRef,
       rangeGate,
       filterKey,
@@ -722,6 +752,30 @@ export function createDiffPanel(React, deps) {
     }, []);
 
     const canonicalDir = listState.comparison?.dir || selectedRepo;
+
+    const chooseBase = (ref) => setBaseSelection({ ref, explicit: Boolean(ref) });
+
+    const summaryBanner =
+      replacedBase && mode === "branch" && !baseRef && listState.kind === "ready"
+        ? h(
+            "div",
+            { className: "bwv-base-hint" },
+            h(
+              "span",
+              null,
+              `Showing ${listState.files.length} files against ${replacedBase.defaultRef}. The linked base ${replacedBase.ref} showed ${replacedBase.files}, which usually means it was already merged.`,
+            ),
+            h(
+              "button",
+              {
+                type: "button",
+                className: "bwv-btn",
+                onClick: () => chooseBase(replacedBase.ref),
+              },
+              `Use ${replacedBase.ref}`,
+            ),
+          )
+        : null;
 
     const linkForFile = React.useCallback(
       (filePath, line, side) => {
@@ -822,7 +876,7 @@ export function createDiffPanel(React, deps) {
               className: "bwv-select",
               "aria-label": "Base ref",
               value: baseRef,
-              onChange: (e) => setBaseRef(e.target.value),
+              onChange: (e) => chooseBase(e.target.value),
             },
             mode === "branch" ? h("option", { value: "" }, "Auto base") : null,
             baseRef && !refs.includes(baseRef) ? h("option", { key: baseRef, value: baseRef }, baseRef) : null,
@@ -884,6 +938,7 @@ export function createDiffPanel(React, deps) {
 
     return h(DiffWorkspace, {
       headerControls,
+      summaryBanner,
       shareableLink,
       linkForFile,
       commentScope: `${selectedRepo || target}|${mode}|${baseRef}|${headRef}|${filterKey}`,

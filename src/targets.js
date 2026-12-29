@@ -394,6 +394,8 @@ export function browserDestination(raw, systemBrowserHosts = []) {
     const host = parsed.hostname.replace(/\.$/, "");
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
     if (parsed.username || parsed.password || host.endsWith(".invalid")) return null;
+    const loopback = host === "localhost" || host === "[::1]" || /^127(?:\.\d+){3}$/.test(host);
+    if (parsed.protocol === "http:" && !loopback) return "system";
     // The side browser has a private session without your GitHub login, so private repos 404 there.
     // Buzz's GitHub panel handles the GitHub links it can show; the rest go to the system browser.
     const github = host === "github.com" || host.endsWith(".github.com");

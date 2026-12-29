@@ -168,6 +168,7 @@ export async function discoverWorkspaceRoots({
   exactDiscoveryFolders = [],
   initialRoot = "",
   requestedRef = "",
+  refOnly = false,
   discoverWorktrees,
   findWorktreeByRef,
   repoRegistry,
@@ -192,11 +193,19 @@ export async function discoverWorkspaceRoots({
     }
   }
 
-  let worktrees = git && discoverWorktrees && discoveryFolders.length
-    ? await discoverWorktrees(git, discoveryFolders) : [];
   const matches = (dir) => opaqueRepoId(dir) === requestedRef;
-  let matchedRefDir = requestedRef && (repoRegistry?.lookup(requestedRef) || canonicalFolders.find(matches) ||
-    worktrees.find((wt) => matches(wt.dir))?.dir || "");
+  let matchedRefDir = requestedRef && (canonicalFolders.find(matches) || "");
+  if (requestedRef && !matchedRefDir) {
+    // A device-wide ref is only a locator. Check the physical path against this channel's roots.
+    const cached = repoRegistry?.lookup(requestedRef);
+    const dir = cached && await existingDirectory(host, cached);
+    if (dir && discoveryAllowed.some((root) => isPathInsideRoot(dir, root))) matchedRefDir = dir;
+  }
+  let worktrees = [];
+  if ((!refOnly || !matchedRefDir) && git && discoverWorktrees && discoveryFolders.length) {
+    worktrees = await discoverWorktrees(git, discoveryFolders);
+    if (requestedRef && !matchedRefDir) matchedRefDir = worktrees.find((wt) => matches(wt.dir))?.dir || "";
+  }
   if (requestedRef && !matchedRefDir) {
     // Older links can name the physical location of a checkout Git lists via an alias.
     worktrees = await Promise.all(worktrees.map(async (wt) => {
@@ -205,20 +214,16 @@ export async function discoverWorkspaceRoots({
     }));
     matchedRefDir = worktrees.find((wt) => matches(wt.dir))?.dir || "";
   }
-  if (requestedRef && !matchedRefDir && git && findWorktreeByRef) {
-    // Resolve linked worktrees belonging to repositories in trustedRoots (or recently visited dirs)
-    // when a chat has no Canvas folders or the ref was not yet cached in repoRegistry.
-    const probeFolders = [...new Set([...(repoRegistry?.dirs?.() || []), ...trustedRoots])];
-    if (probeFolders.length > 0) {
-      const hit = await findWorktreeByRef(git, host, probeFolders, requestedRef);
-      if (hit?.matchedRefDir) {
-        matchedRefDir = hit.matchedRefDir;
-        const seen = new Set(worktrees.map((wt) => wt.dir));
-        for (const wt of hit.worktrees || []) {
-          if (!seen.has(wt.dir)) {
-            seen.add(wt.dir);
-            worktrees.push(wt);
-          }
+  // Linked worktrees can live outside the configured repository directories.
+  if (requestedRef && !matchedRefDir && git && findWorktreeByRef && trustedRoots.length) {
+    const hit = await findWorktreeByRef(git, host, trustedRoots, requestedRef);
+    if (hit?.matchedRefDir) {
+      matchedRefDir = hit.matchedRefDir;
+      const seen = new Set(worktrees.map((wt) => wt.dir));
+      for (const wt of hit.worktrees || []) {
+        if (!seen.has(wt.dir)) {
+          seen.add(wt.dir);
+          worktrees.push(wt);
         }
       }
     }

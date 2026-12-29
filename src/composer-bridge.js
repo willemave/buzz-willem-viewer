@@ -434,7 +434,7 @@ export function createChannelFolderTracker() {
   function getChannel(channelId) {
     let state = byChannel.get(channelId);
     if (!state) {
-      state = { entries: [], version: 0 };
+      state = { entries: [], version: 0, workspaceVersion: 0 };
       byChannel.set(channelId, state);
       if (byChannel.size > MAX_CHANNELS) {
         const oldest = byChannel.keys().next().value;
@@ -479,7 +479,9 @@ export function createChannelFolderTracker() {
 
   return {
     workspaceChanged(channelId) {
-      getChannel(channelId).version++;
+      const state = getChannel(channelId);
+      state.workspaceVersion++;
+      state.version++;
       notify();
     },
     observeMessage(message, { repoRegistry } = {}) {
@@ -502,8 +504,9 @@ export function createChannelFolderTracker() {
       for (let i = paths.length - 1; i >= 0; i--) {
         if (upsert(channelId, paths[i], { pubkey, at })) changed = true;
       }
+      // A ref locates a directory without the authority of a user selection or an owner-written path.
       for (let i = refDirs.length - 1; i >= 0; i--) {
-        if (upsert(channelId, refDirs[i], { pubkey, trusted: true, at })) changed = true;
+        if (upsert(channelId, refDirs[i], { at })) changed = true;
       }
       if (changed) notify();
       return changed;
@@ -517,6 +520,15 @@ export function createChannelFolderTracker() {
     },
     entries(channelId) {
       return byChannel.get(channelId)?.entries.slice() || [];
+    },
+    accessKeyFor(channelId, owner) {
+      const state = byChannel.get(channelId);
+      // Message order affects lookup precedence, but only these entries can grant folder access.
+      const roots = (state?.entries || [])
+        .filter((entry) => entry.trusted || (owner && entry.pubkeys.includes(owner)))
+        .map((entry) => entry.path)
+        .sort();
+      return JSON.stringify([state?.workspaceVersion || 0, ...roots]);
     },
     versionFor(channelId) {
       return (channelId && byChannel.get(channelId)?.version) || 0;

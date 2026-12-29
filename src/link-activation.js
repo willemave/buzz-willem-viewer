@@ -66,14 +66,14 @@ async function matchingFolders(host, relativePath, roots) {
 }
 
 async function linkedFolder(parsed, options) {
-  const { host, ctx, repoRegistry, repoIndex, channelId, channelFolders, extraRoots } = options;
+  const { host, ctx, repoIndex, channelId, channelFolders, extraRoots } = options;
   if (!host?.resolveDirectory || !host.spawn) return "";
   if (isAbsoluteLocalPath(parsed.path)) return existingDirectory(host, parsed.path);
 
   // Explicit checkout links must never fall through to another checkout.
   if (parsed.ref || parsed.root) {
     const root = parsed.ref
-      ? repoRegistry.lookup(parsed.ref) || (await discoverChannelRoots({ ...options, requestedRef: parsed.ref })).matchedRefDir
+      ? (await discoverChannelRoots({ ...options, requestedRef: parsed.ref })).matchedRefDir
       : parsed.root;
     return root && (await matchingFolders(host, parsed.path, [root]))[0];
   }

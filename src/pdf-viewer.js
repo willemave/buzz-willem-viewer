@@ -52,10 +52,6 @@ function restoreOwnership(ownership = activeOwnership) {
   if (ownership === activeOwnership) activeOwnership = null;
 }
 
-async function unwrapLazy(mod) {
-  return typeof mod?.__load === "function" ? mod.__load() : mod;
-}
-
 /** Lazy-loads pdfjs-dist + its worker only when a PDF actually opens. */
 export async function loadPdfJs() {
   ensureUint8ToHex();
@@ -65,8 +61,8 @@ export async function loadPdfJs() {
     activeOwnership = ownership;
 
     pdfjsPromise = Promise.all([
-      import("pdfjs-dist/build/pdf.min.mjs").then(unwrapLazy),
-      import("pdfjs-dist/build/pdf.worker.min.mjs").then(unwrapLazy),
+      import("pdfjs-dist/build/pdf.min.mjs"),
+      import("pdfjs-dist/build/pdf.worker.min.mjs"),
     ]).then(
       ([pdfjsLib, pdfjsWorker]) => {
         if (gen !== loadGeneration) {
